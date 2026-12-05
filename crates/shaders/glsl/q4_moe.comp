@@ -20,7 +20,13 @@ layout(push_constant) uniform P {
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint nx = MODE == 0u ? p.k : p.ne * p.k, tok = MODE == 0u ? gl_WorkGroupID.y / p.ne : gl_WorkGroupID.y;
-    for (uint i = tid; i < nx; i += 256u) XS(i) = F32(p.x).v[tok * nx + i];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {   // nx <= 4096: up to 4 vec4 per lane, issued up front
+        uint i = 4u * (tid + 256u * j);
+        if (i < nx) {
+            vec4 v = V4(p.x).v[(tok * nx + i) / 4u];
+            XS(i) = v.x; XS(i + 1u) = v.y; XS(i + 2u) = v.z; XS(i + 3u) = v.w;
+        }
+    }
     barrier();
     uint ntask = p.k / 64u, tpr = min(gl_SubgroupSize, ntask), rpp = gl_SubgroupSize / tpr, passes = ntask / tpr;
     uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;

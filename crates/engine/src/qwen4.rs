@@ -1320,7 +1320,7 @@ impl Graph {
             let ntask = if mode == HC_DOWN { D / 64 } else { lin.k / 64 }; // hc down: split by stream
             let tpr = (if mode == HC_UP { sg / 4 } else { sg }).min(ntask);
             let per = (256 / sg) * (sg / tpr);
-            let rows = (n / (per * 256)).clamp(1, 8);
+            let rows = 1; // rows per subgroup: more workgroups in flight beat reusing the staged x (measured)
             let push = Push::new().u64(w).u64(x).u64(y + 4 * r0 as u64).u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]);
             let push = push.u32(n as u32).u32(lin.k as u32).u32(rows as u32).u32(D as u32).u32(256).f32(self.cfg.eps);
             let push = push.u32(st[0]).u32(st[1]).u32(ys);

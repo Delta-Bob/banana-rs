@@ -235,7 +235,7 @@ impl ExpertCache {
             let (l, p) = (&self.layers[i], &self.pools[fmt]);
             cmd.copy(&l.ram, e as u64 * l.blob, p.buf.as_ref().unwrap(), slot as u64 * p.slot, l.blob);
         }
-        cmd.barrier().end()?;
+        cmd.transfer_barrier().end()?;
         cmd.submit_wait()?;
         for &(fmt, slot, i, e) in moves {
             let p = &mut self.pools[fmt];

@@ -80,8 +80,20 @@ impl Cmd {
         self
     }
 
-    /// Makes all earlier shader and transfer writes visible to later shaders and transfers.
+    /// Makes all earlier shader writes visible to later shaders (compute only: a wider barrier costs a few
+    /// microseconds more on RADV, and decode records hundreds).
     pub fn barrier(&self) -> &Self {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+        unsafe { self.ctx.device.cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+        self
+    }
+
+    /// Makes all earlier shader and transfer writes visible to later shaders and transfers.
+    pub fn transfer_barrier(&self) -> &Self {
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)

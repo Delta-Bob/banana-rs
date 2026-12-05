@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     let rb = Buffer::new(&ctx, 4096, Mem::Readback)?;
     cmd.begin(false)?;
     cmd.dispatch(&nop, [1, 1, 1], &Push::new().u64(sparse.addr + GIB - 64).u32(0xC0FFEE).0);
-    cmd.barrier();
+    cmd.transfer_barrier();
     cmd.copy(&sparse, GIB - 64, &rb, 0, 4).host_barrier();
     cmd.end()?;
     cmd.submit_wait()?;

@@ -46,8 +46,13 @@ void main() {
         if (MODE == 1u) {
             // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products (its reduction then
             // overlaps the weight loads)
-            uint o = (t * 4u + s) * p.d;
-            for (uint i = tid; i < p.d; i += 256u) { float v = x.v[o + i]; ss[t] += v * v; XS(t * ks + i) = v * F32(p.a0).v[s * p.d + i]; }
+            uint o = (t * 4u + s) * p.d;   // d = 2048: 2 vec4 per lane, all loads issued up front
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                uint i = 4u * (tid + 256u * j);
+                vec4 v = V4(p.x).v[(o + i) / 4u], w = v * V4(p.a0).v[(s * p.d + i) / 4u];
+                ss[t] += dot(v, v);
+                XS(t * ks + i) = w.x; XS(t * ks + i + 1u) = w.y; XS(t * ks + i + 2u) = w.z; XS(t * ks + i + 3u) = w.w;
+            }
         } else if (MODE == 2u) {
             uint o = t * 4u * nl;
             for (uint i = tid; i < nl; i += 256u) {
@@ -56,7 +61,13 @@ void main() {
                 else if (gl_WorkGroupID.x == 0u) x.v[o + i] = v;
             }
         } else {
-            for (uint i = tid; i < p.k; i += 256u) XS(t * ks + i) = x.v[t * p.k + i];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {   // k <= 4096: up to 4 vec4 per lane, issued up front
+                uint i = 4u * (tid + 256u * j);
+                if (i < p.k) {
+                    vec4 v = V4(p.x).v[(t * p.k + i) / 4u];
+                    XS(t * ks + i) = v.x; XS(t * ks + i + 1u) = v.y; XS(t * ks + i + 2u) = v.z; XS(t * ks + i + 3u) = v.w;
+                }
+            }
         }
     }
     barrier();
