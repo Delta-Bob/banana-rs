@@ -1,81 +1,93 @@
 #version 460
-// Qwen4 gated delta net, one token, one workgroup per value head h (q/k head h % 16). From proj = [q 2048 | k 2048 |
-// v 4096 | z 4096 | beta 32 | alpha 32]:
-//  - 4-tap causal conv + SiLU over the head's q, k, v channels. The history is a ring of 4 rows indexed by
-//    pos % 4 (the current row included); q/k channels are shared by two value heads, which write the same values.
+// Qwen4 gated delta net for nt tokens in order (at pos = params[0] + t), one workgroup per value head h (q/k head
+// h % 16). From proj [t][12352] = [q 2048 | k 2048 | v 4096 | z 4096 | beta 32 | alpha 32]:
+//  - 4-tap causal conv + SiLU over the head's q, k, v channels. The history is a ring of 8 rows indexed by
+//    pos % 8 (the current row included; 8, not 4, so that a later token of the step never overwrites a row that
+//    another workgroup still reads for an earlier one); q/k channels are shared by two value heads, which write the same values.
 //  - q, k L2-normalized; beta = sigmoid(b), decay = exp(softplus(alpha + dt_bias) * A)
 //  - S (f32 [k 128][v 128], column j contiguous across threads) : S *= decay; delta = (v - S^T k) beta;
 //    S += k delta^T; o = S^T q / sqrt(128)
 //  - out[h] = rms(o) * norm * sigmoid(z)
 // 512 threads: thread (j, quarter) keeps S[32 quarter .. +32][j] in registers; partial sums meet in shared memory.
+// Speculative decoding: S after each token but the last also goes to checkpoint slot t (ck [nt - 1][32 heads]
+// [128][128]); a step whose previous one was cut short after token c starts from slot c (params[1] = c + 1;
+// 0: from the state). The conv ring needs no checkpoint for nt <= 2: a rejected token's row is rewritten before
+// any read.
 #extension GL_GOOGLE_include_directive : require
 #define WG_REDUCE
 #include "common.glsl"
 layout(local_size_x = 512) in;
 layout(push_constant) uniform P {
     uint64_t proj; uint64_t conv_w; uint64_t ring; uint64_t dt_bias; uint64_t a; uint64_t norm; uint64_t state;
-    uint64_t dst; uint64_t params; float eps;
+    uint64_t dst; uint64_t params; uint64_t ck; float eps; uint nt;
 } p;
 shared float qs[128], ks[128], part[4][128];
 
 float silu(float v) { return v / (1.0 + exp(-v)); }
 
-float conv(uint c, uint pos) {
+float conv(uint c, uint pos, F32 pr) {
     F32 ring = F32(p.ring);
-    ring.v[(pos & 3u) * 8192u + c] = F32(p.proj).v[c];
+    ring.v[(pos & 7u) * 8192u + c] = pr.v[c];
     vec4 w = V4(p.conv_w).v[c];
-    float acc = w.w * F32(p.proj).v[c];
-    acc += w.x * ring.v[((pos + 1u) & 3u) * 8192u + c];   // pos - 3
-    acc += w.y * ring.v[((pos + 2u) & 3u) * 8192u + c];   // pos - 2
-    acc += w.z * ring.v[((pos + 3u) & 3u) * 8192u + c];   // pos - 1
+    float acc = w.w * pr.v[c];
+    acc += w.x * ring.v[((pos + 5u) & 7u) * 8192u + c];   // pos - 3
+    acc += w.y * ring.v[((pos + 6u) & 7u) * 8192u + c];   // pos - 2
+    acc += w.z * ring.v[((pos + 7u) & 7u) * 8192u + c];   // pos - 1
     return silu(acc);
 }
 
 void main() {
     uint t = gl_LocalInvocationID.x, j = t & 127u, qt = t >> 7, h = gl_WorkGroupID.x, kh = h & 15u;
-    uint pos = RwU32(p.params).v[0];
-    float q = 0.0, k = 0.0, v = 0.0;
-    if (qt == 0u) {
-        q = conv(kh * 128u + j, pos);
-        k = conv(2048u + kh * 128u + j, pos);
-        v = conv(4096u + h * 128u + j, pos);
-    }
-    float rq = inversesqrt(wg_sum(q * q) + p.eps), rk = inversesqrt(wg_sum(k * k) + p.eps);
-    if (qt == 0u) { qs[j] = q * rq; ks[j] = k * rk; }
-    barrier();
-    F32 pr = F32(p.proj);
-    float beta = sigmoid(pr.v[12288u + h]);
-    float g = pr.v[12320u + h] + F32(p.dt_bias).v[h];
-    g = (g > 20.0 ? g : log(1.0 + exp(g))) * F32(p.a).v[h];
-    float decay = exp(g);
-
-    F32 st = F32(p.state + uint64_t(h) * 65536ul);
+    uint pos0 = RwU32(p.params).v[0], from = RwU32(p.params).v[1];
+    uint64_t hs = uint64_t(h) * 65536ul;
+    F32 st = F32(p.state + hs);
+    F32 src = from == 0u ? st : F32(p.ck + uint64_t(from - 1u) * 32ul * 65536ul + hs);
     float s[32];
-    float sk = 0.0;
-    [[unroll]] for (uint i = 0u; i < 32u; i++) {
-        uint kk = 32u * qt + i;
-        s[i] = st.v[kk * 128u + j] * decay;
-        sk += s[i] * ks[kk];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = src.v[(32u * qt + i) * 128u + j];
+    for (uint tok = 0u; tok < p.nt; tok++) {
+        uint pos = pos0 + tok;
+        F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
+        barrier();   // the previous token's reads of qs, ks, part are done
+        float q = 0.0, k = 0.0, v = 0.0;
+        if (qt == 0u) {
+            q = conv(kh * 128u + j, pos, pr);
+            k = conv(2048u + kh * 128u + j, pos, pr);
+            v = conv(4096u + h * 128u + j, pos, pr);
+        }
+        float rq = inversesqrt(wg_sum(q * q) + p.eps), rk = inversesqrt(wg_sum(k * k) + p.eps);
+        if (qt == 0u) { qs[j] = q * rq; ks[j] = k * rk; }
+        barrier();
+        float beta = sigmoid(pr.v[12288u + h]);
+        float g = pr.v[12320u + h] + F32(p.dt_bias).v[h];
+        g = (g > 20.0 ? g : log(1.0 + exp(g))) * F32(p.a).v[h];
+        float decay = exp(g);
+
+        float sk = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; i++) {
+            s[i] *= decay;
+            sk += s[i] * ks[32u * qt + i];
+        }
+        part[qt][j] = sk;
+        barrier();
+        sk = part[0][j] + part[1][j] + part[2][j] + part[3][j];
+        // every thread of column j needs v_j: the quarter-0 thread has it
+        barrier();
+        if (qt == 0u) part[0][j] = v;
+        barrier();
+        float delta = (part[0][j] - sk) * beta;
+        barrier();
+        F32 dst = tok + 1u == p.nt ? st : F32(p.ck + uint64_t(tok) * 32ul * 65536ul + hs);
+        float o = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; i++) {
+            uint kk = 32u * qt + i;
+            s[i] += ks[kk] * delta;
+            dst.v[kk * 128u + j] = s[i];
+            o += s[i] * qs[kk];
+        }
+        part[qt][j] = o;
+        barrier();
+        o = (part[0][j] + part[1][j] + part[2][j] + part[3][j]) * inversesqrt(128.0);
+        float r = inversesqrt(wg_sum(qt == 0u ? o * o : 0.0) / 128.0 + p.eps);
+        if (qt == 0u) F32(p.dst).v[tok * 4096u + h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
     }
-    part[qt][j] = sk;
-    barrier();
-    sk = part[0][j] + part[1][j] + part[2][j] + part[3][j];
-    // every thread of column j needs v_j: the quarter-0 thread has it
-    barrier();
-    if (qt == 0u) part[0][j] = v;
-    barrier();
-    float delta = (part[0][j] - sk) * beta;
-    barrier();
-    float o = 0.0;
-    [[unroll]] for (uint i = 0u; i < 32u; i++) {
-        uint kk = 32u * qt + i;
-        s[i] += ks[kk] * delta;
-        st.v[kk * 128u + j] = s[i];
-        o += s[i] * qs[kk];
-    }
-    part[qt][j] = o;
-    barrier();
-    o = (part[0][j] + part[1][j] + part[2][j] + part[3][j]) * inversesqrt(128.0);
-    float r = inversesqrt(wg_sum(qt == 0u ? o * o : 0.0) / 128.0 + p.eps);
-    if (qt == 0u) F32(p.dst).v[h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
 }

@@ -1,9 +1,11 @@
 #version 460
 // Qwen4 experts (TY = the format of the matrices used). An expert is a blob [gate rows | up rows | down rows] at
 // table[id] (VRAM, or host memory read over PCIe: same bytes either way).
-//  MODE 0 gate/up: act[e][i] = silu(G_e[i]·x) (U_e[i]·x) for expert id = ids[e], e = workgroup y; x [k]
-//  MODE 1 down:    y[r] = sum_e wts[e] (D_e[r]·act_e) over the ne experts, act [ne][k]. Lane cluster c of a
-//                  row does experts c, c + sg/tpr, ...; one subgroup sum, so the order is fixed.
+//  MODE 0 gate/up: act[e][i] = silu(G_e[i]·x_t) (U_e[i]·x_t) for expert id = ids[e], e = workgroup y, of token
+//                  t = e / ne (ne experts per token); x [t][k]
+//  MODE 1 down:    y[t][r] = sum_e wts[t][e] (D_e[r]·act_te) over token t's ne experts (t = workgroup y; act
+//                  [t][ne][k], ids [t][ne], wts [t][9] as q4_topk writes them). Lane cluster c of a row does
+//                  experts c, c + sg/tpr, ...; one subgroup sum, so the order is fixed.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 shared float xs[4160];
@@ -17,8 +19,8 @@ layout(push_constant) uniform P {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint nx = MODE == 0u ? p.k : p.ne * p.k;
-    for (uint i = tid; i < nx; i += 256u) XS(i) = F32(p.x).v[i];
+    uint nx = MODE == 0u ? p.k : p.ne * p.k, tok = MODE == 0u ? gl_WorkGroupID.y / p.ne : gl_WorkGroupID.y;
+    for (uint i = tid; i < nx; i += 256u) XS(i) = F32(p.x).v[tok * nx + i];
     barrier();
     uint ntask = p.k / 64u, tpr = min(gl_SubgroupSize, ntask), rpp = gl_SubgroupSize / tpr, passes = ntask / tpr;
     uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;
@@ -41,14 +43,14 @@ void main() {
             float acc = 0.0;
             if (r < p.n) {
                 for (uint e = sub; e < p.ne; e += rpp) {
-                    uint64_t row = U64(p.table).v[RwU32(p.ids).v[e]] + p.down + uint64_t(r) * rb;
+                    uint64_t row = U64(p.table).v[RwU32(p.ids).v[tok * p.ne + e]] + p.down + uint64_t(r) * rb;
                     float a = 0.0;
                     for (uint q = 0u; q < passes; q++) a += dot64(row, tl + q * tpr, e * p.k);
-                    acc += F32(p.wts).v[e] * a;
+                    acc += F32(p.wts).v[tok * 9u + e] * a;
                 }
             }
             acc = subgroupAdd(acc);
-            if (r < p.n && lane == 0u) F32(p.y).v[r] = acc;
+            if (r < p.n && lane == 0u) F32(p.y).v[tok * p.n + r] = acc;
         }
     }
 }

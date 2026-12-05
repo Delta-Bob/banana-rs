@@ -189,66 +189,8 @@ pub fn rms_norm(x: &[f32], w: Option<&[f32]>, eps: f32, out: &mut [f32]) {
     }
 }
 
-/// Row-wise RMS norm of a `[T, D]` matrix.
-pub fn rms_norm_rows(x: &[f32], d: usize, w: Option<&[f32]>, eps: f32) -> Vec<f32> {
-    let mut out = vec![0f32; x.len()];
-    out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| rms_norm(r, w, eps, o));
-    out
-}
-
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
-}
-
-pub fn softcap(x: f32, cap: f32) -> f32 {
-    (x / cap).tanh() * cap
-}
-
-/// Scales `v` down to L2 norm `threshold` if it is longer: `v * min(1, threshold / (‖v‖ + 1e-6))`.
-pub fn l2_clip(v: &mut [f32], threshold: f32) {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let s = (threshold / (n + 1e-6)).min(1.0);
-    v.iter_mut().for_each(|x| *x *= s);
-}
-
-/// Softmax-weighted mix ("attention residual"): for each token, the states are RMS-normed, scored against
-/// each query with scale `1/sqrt(D)`, and the normed states are averaged with the softmax weights.
-/// `states` are `[T, D]` matrices; returns one `[T, D]` matrix per query.
-pub fn mix(queries: &[f32], states: &[&[f32]], t: usize, d: usize, eps: f32) -> Vec<Vec<f32>> {
-    let nq = queries.len() / d;
-    let scale = 1.0 / (d as f32).sqrt();
-    let mut outs = vec![vec![0f32; t * d]; nq];
-    let rows: Vec<Vec<Vec<f32>>> = (0..t)
-        .into_par_iter()
-        .map(|ti| {
-            let normed: Vec<Vec<f32>> = states
-                .iter()
-                .map(|s| {
-                    let mut o = vec![0f32; d];
-                    rms_norm(&s[ti * d..(ti + 1) * d], None, eps, &mut o);
-                    o
-                })
-                .collect();
-            (0..nq)
-                .map(|qi| {
-                    let q = &queries[qi * d..(qi + 1) * d];
-                    let logits: Vec<f32> = normed.iter().map(|n| dot(q, n) * scale).collect();
-                    let p = softmax(&logits);
-                    let mut o = vec![0f32; d];
-                    for (n, w) in normed.iter().zip(&p) {
-                        o.iter_mut().zip(n).for_each(|(a, b)| *a += w * b);
-                    }
-                    o
-                })
-                .collect()
-        })
-        .collect();
-    for (ti, r) in rows.into_iter().enumerate() {
-        for (qi, o) in r.into_iter().enumerate() {
-            outs[qi][ti * d..(ti + 1) * d].copy_from_slice(&o);
-        }
-    }
-    outs
 }
 
 pub fn softmax(x: &[f32]) -> Vec<f32> {
@@ -256,67 +198,4 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
     let e: Vec<f32> = x.iter().map(|v| (v - m).exp()).collect();
     let s: f32 = e.iter().sum();
     e.into_iter().map(|v| v / s).collect()
-}
-
-/// Causal depthwise convolution with conv1d taps `w [C, K]` (tap K-1 weights the current token) over the
-/// `hist` of the previous K-1 inputs, then `(x + conv) / sqrt(K + 1)`. Updates `hist`.
-pub fn short_conv(x: &[f32], t: usize, c: usize, w: &[f32], hist: &mut Vec<f32>) -> Vec<f32> {
-    let k = w.len() / c;
-    let ext = extend(hist, x, k, c);
-    let scale = ((k + 1) as f32).sqrt();
-    let mut out = vec![0f32; t * c];
-    out.par_chunks_mut(c).enumerate().for_each(|(ti, o)| {
-        for ch in 0..c {
-            let mut acc = 0f32;
-            for j in 0..k {
-                acc += w[ch * k + j] * ext[(ti + j) * c + ch];
-            }
-            o[ch] = (acc + ext[(ti + k - 1) * c + ch]) / scale;
-        }
-    });
-    *hist = ext[t * c..].to_vec();
-    out
-}
-
-/// Dynamic short convolution: taps `static_w [K, C]` (tap index = backward distance) plus per-token taps
-/// `dynw [T, heads * K]` shared within each head, then `(x + conv) / sqrt(2K + 1)`.
-pub fn dynamic_conv(
-    x: &[f32],
-    t: usize,
-    c: usize,
-    static_w: &[f32],
-    dynw: &[f32],
-    heads: usize,
-    hist: &mut Vec<f32>,
-) -> Vec<f32> {
-    let k = static_w.len() / c;
-    let hd = c / heads;
-    let ext = extend(hist, x, k, c);
-    let scale = ((2 * k + 1) as f32).sqrt();
-    let mut out = vec![0f32; t * c];
-    out.par_chunks_mut(c).enumerate().for_each(|(ti, o)| {
-        let dw = &dynw[ti * heads * k..(ti + 1) * heads * k];
-        for ch in 0..c {
-            let h = ch / hd;
-            let mut acc = 0f32;
-            for lag in 0..k {
-                acc += ext[(ti + k - 1 - lag) * c + ch] * (static_w[lag * c + ch] + dw[h * k + lag]);
-            }
-            o[ch] = (acc + ext[(ti + k - 1) * c + ch]) / scale;
-        }
-    });
-    *hist = ext[t * c..].to_vec();
-    out
-}
-
-fn extend(hist: &[f32], x: &[f32], k: usize, c: usize) -> Vec<f32> {
-    let mut ext = Vec::with_capacity(hist.len() + x.len());
-    if hist.is_empty() {
-        ext.resize((k - 1) * c, 0.0);
-    } else {
-        assert_eq!(hist.len(), (k - 1) * c);
-        ext.extend_from_slice(hist);
-    }
-    ext.extend_from_slice(x);
-    ext
 }

@@ -28,6 +28,14 @@ pub struct State {
     pub trace: Option<Vec<Vec<f32>>>,
     /// When set, each layer pushes every token's 9 most probable experts (id, router probability), token by token.
     pub route_trace: Option<Vec<Vec<(usize, f32)>>>,
+    /// When set, every token's final residual streams (the MTP block's h) are appended, [t][hc n_embd].
+    pub h_trace: Option<Vec<f32>>,
+}
+
+/// The MTP block's attention caches and next position.
+pub struct MtpState {
+    pub pos: usize,
+    kv: LayerState,
 }
 
 pub struct Model {
@@ -61,7 +69,42 @@ impl Model {
             Some(p) => vec![0.0; (p.conv_kernel - 1) * p.ngram * c.hc * c.n_embd],
             None => vec![],
         };
-        State { pos: 0, tokens: vec![], layers, ple_hist, trace: None, route_trace: None }
+        State { pos: 0, tokens: vec![], layers, ple_hist, trace: None, route_trace: None, h_trace: None }
+    }
+
+    pub fn new_mtp_state(&self) -> MtpState {
+        MtpState { pos: 0, kv: LayerState::Attn { k: vec![], v: vec![], idx_k: vec![], pooled: vec![] } }
+    }
+
+    /// The MTP block (see `model::qwen4::Mtp`) for rows at positions st.pos ..: the embeddings of `tokens` and
+    /// the trunk's residual streams `h` [t][hc n_embd] of the positions before. Returns every row's logits.
+    pub fn mtp_forward(&self, st: &mut MtpState, tokens: &[u32], h: &[f32]) -> Vec<Vec<f32>> {
+        let c = self.cfg();
+        let m = self.w.mtp.as_ref().expect("no MTP block");
+        let (d, hc, t) = (c.n_embd, c.hc, tokens.len());
+        let mut x = vec![0f32; t * hc * 2 * d];
+        x.par_chunks_mut(hc * 2 * d).zip(tokens.par_iter()).enumerate().for_each(|(ti, (x, &tok))| {
+            let mut e = vec![0f32; d];
+            row(&self.w.tok_embd, tok as usize, &mut e);
+            for s in 0..hc {
+                let o = &mut x[s * 2 * d..(s + 1) * 2 * d];
+                rms_norm(&e, Some(&m.enorm), c.eps, &mut o[..d]);
+                rms_norm(&h[(ti * hc + s) * d..][..d], Some(&m.hnorm[s * d..(s + 1) * d]), c.eps, &mut o[d..]);
+            }
+        });
+        let mut res = qlinear(&x, t * hc, &m.eh_proj, 0, d);
+        let l = &m.layer;
+        let (cur, inject) = self.hc_mix(&l.attn_hc, &res, t);
+        let LayerState::Attn { k, v, idx_k, pooled } = &mut st.kv else { unreachable!() };
+        let out = self.attention(l, &cur, t, st.pos, k, v, idx_k, pooled);
+        hc_combine(&mut res, &out, &inject, d, hc);
+        let (cur, inject) = self.hc_mix(&l.ffn_hc, &res, t);
+        let out = self.ffn(l, &cur, t, None);
+        hc_combine(&mut res, &out, &inject, d, hc);
+        st.pos += t;
+        let (x, _) = self.hc_mix(&m.head_hc, &res, t);
+        let logits = qlinear(&x, t, &self.w.output, 0, self.w.output.rows());
+        logits.chunks_exact(self.w.output.rows()).map(|r| r.to_vec()).collect()
     }
 
     /// Runs `tokens`, advancing `state`. Returns logits for the chunk rows in `logit_rows`.
@@ -102,6 +145,9 @@ impl Model {
             }
         }
         st.pos += t;
+        if let Some(h) = &mut st.h_trace {
+            h.extend_from_slice(&res);
+        }
 
         let sel: Vec<f32> = logit_rows.iter().flat_map(|&r| res[r * w..(r + 1) * w].iter().copied()).collect();
         let (x, _) = self.hc_mix(&self.w.head_hc, &sel, logit_rows.len());

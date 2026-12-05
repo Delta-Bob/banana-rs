@@ -21,29 +21,40 @@ float hi16(uint w) { return unpackHalf2x16(w).y; }
 vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, int(w)) >> 24); }
 
 #ifdef XS
-// The dot of task `t` of the row at `row` with XS(x0 + 64 t ...). XS must be defined by the includer.
-float dot64(uint64_t row, uint t, uint x0) {
+#ifndef NTD
+#define NTD 1u
+#endif
+// acc[u] += the dot of task `t` of the row at `row` with XS(x0 + u xst + 64 t ...) for the first nt (<= NTD)
+// activation vectors: the weights are decoded once for all of them, and each vector's sum is formed in the same
+// order whatever nt. XS must be defined by the includer.
+void dotn(uint64_t row, uint t, uint x0, uint xst, uint nt, inout float acc[NTD]) {
     RoU32 r = RoU32(row);
     uint xb = x0 + 64u * t;
-    float acc = 0.0;
     if (TY == T_F32) {
-        [[unroll]] for (uint i = 0u; i < 64u; i++) acc += uintBitsToFloat(r.v[64u * t + i]) * XS(xb + i);
+        [[unroll]] for (uint i = 0u; i < 64u; i++) {
+            float w = uintBitsToFloat(r.v[64u * t + i]);
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += w * XS(xb + u * xst + i);
+        }
     } else if (TY == T_F16 || TY == T_BF16) {
         [[unroll]] for (uint i = 0u; i < 32u; i++) {
             uint w = r.v[32u * t + i];
             vec2 v = TY == T_F16 ? unpackHalf2x16(w) : vec2(bf_lo(w), bf_hi(w));
-            acc += v.x * XS(xb + 2u * i) + v.y * XS(xb + 2u * i + 1u);
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += v.x * XS(xb + u * xst + 2u * i) + v.y * XS(xb + u * xst + 2u * i + 1u);
         }
     } else if (TY == T_Q8_0) {
         [[unroll]] for (uint b = 0u; b < 2u; b++) {
             uint o = (2u * t + b) * 9u;          // 36-byte blocks = 9 words
-            float s = 0.0;
+            float s[NTD];
+            [[unroll]] for (uint u = 0u; u < NTD; u++) s[u] = 0.0;
             [[unroll]] for (uint i = 0u; i < 8u; i++) {
                 vec4 q = i8x4(r.v[o + 1u + i]);
-                uint xi = xb + 32u * b + 4u * i;
-                s += q.x * XS(xi) + q.y * XS(xi + 1u) + q.z * XS(xi + 2u) + q.w * XS(xi + 3u);
+                [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) {
+                    uint xi = xb + u * xst + 32u * b + 4u * i;
+                    s[u] += q.x * XS(xi) + q.y * XS(xi + 1u) + q.z * XS(xi + 2u) + q.w * XS(xi + 3u);
+                }
             }
-            acc += lo16(r.v[o]) * s;
+            float d = lo16(r.v[o]);
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += d * s[u];
         }
     } else if (TY == T_Q4K || TY == T_Q5K) {
         uint o = (t >> 2u) * (TY == T_Q4K ? 36u : 44u), j = t & 3u;
@@ -60,29 +71,37 @@ float dot64(uint64_t row, uint t, uint x0) {
             s2 = (b & 15u) | ((byte_of(sc[0], js - 3u) >> 6) << 4); m2 = (b >> 4) | ((byte_of(sc[1], js - 3u) >> 6) << 4);
         }
         uint qo = o + (TY == T_Q4K ? 4u : 12u) + 8u * j;
-        float lo = 0.0, hi = 0.0, xl = 0.0, xh = 0.0;
+        float lo[NTD], hi[NTD], xl[NTD], xh[NTD];
+        [[unroll]] for (uint u = 0u; u < NTD; u++) { lo[u] = 0.0; hi[u] = 0.0; xl[u] = 0.0; xh[u] = 0.0; }
         [[unroll]] for (uint i = 0u; i < 8u; i++) {
             uint w = r.v[qo + i];
             uint h = TY == T_Q5K ? r.v[o + 4u + i] : 0u;    // qh bytes 4i..4i+3: bit 2j (low half), 2j+1 (high)
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 uint l = 4u * i + c, q = byte_of(w, c), hb = byte_of(h, c);
-                float a = XS(xb + l), b = XS(xb + 32u + l);
-                lo += float((q & 15u) | (((hb >> js) & 1u) << 4)) * a;
-                hi += float((q >> 4) | (((hb >> (js + 1u)) & 1u) << 4)) * b;
-                xl += a; xh += b;
+                float wl = float((q & 15u) | (((hb >> js) & 1u) << 4)), wh = float((q >> 4) | (((hb >> (js + 1u)) & 1u) << 4));
+                [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) {
+                    float a = XS(xb + u * xst + l), b = XS(xb + u * xst + 32u + l);
+                    lo[u] += wl * a;
+                    hi[u] += wh * b;
+                    xl[u] += a; xh[u] += b;
+                }
             }
         }
         float d = lo16(dw), dm = hi16(dw);
-        acc = d * float(s1) * lo - dm * float(m1) * xl + d * float(s2) * hi - dm * float(m2) * xh;
+        [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt)
+            acc[u] += d * float(s1) * lo[u] - dm * float(m1) * xl[u] + d * float(s2) * hi[u] - dm * float(m2) * xh[u];
     } else if (TY == T_Q6K) {
         uint o = (t >> 2u) * 53u, j = t & 3u, n = j >> 1u, hn = j & 1u;
         uint scw[4] = uint[](r.v[o + 48u], r.v[o + 49u], r.v[o + 50u], r.v[o + 51u]);
         float d = lo16(r.v[o + 52u]);
+        float a6[NTD];
+        [[unroll]] for (uint u = 0u; u < NTD; u++) a6[u] = 0.0;
         [[unroll]] for (uint wh = 0u; wh < 2u; wh++) {
             [[unroll]] for (uint hl = 0u; hl < 2u; hl++) {      // l in [16 hl, 16 hl + 16): one scale
                 uint si = 8u * n + hl + 2u * wh + 4u * hn;
                 float s = float(int(byte_of(scw[si >> 2], si & 3u) << 24) >> 24);
-                float part = 0.0;
+                float part[NTD];
+                [[unroll]] for (uint u = 0u; u < NTD; u++) part[u] = 0.0;
                 [[unroll]] for (uint i = 0u; i < 4u; i++) {
                     uint l0 = 16u * hl + 4u * i;
                     uint w = r.v[o + (64u * n + 32u * wh + l0) / 4u];
@@ -90,13 +109,14 @@ float dot64(uint64_t row, uint t, uint x0) {
                     [[unroll]] for (uint c = 0u; c < 4u; c++) {
                         uint q = (byte_of(w, c) >> (4u * hn)) & 15u;
                         q |= ((byte_of(h, c) >> (2u * wh + 4u * hn)) & 3u) << 4;
-                        part += float(int(q) - 32) * XS(xb + 32u * wh + l0 + c);
+                        float wq = float(int(q) - 32);
+                        [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) part[u] += wq * XS(xb + u * xst + 32u * wh + l0 + c);
                     }
                 }
-                acc += s * part;
+                [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) a6[u] += s * part[u];
             }
         }
-        acc *= d;
+        [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += a6[u] * d;
     } else if (TY == T_IQ4XS) {
         uint o = (t >> 2u) * 34u, j = t & 3u;
         uint w0 = r.v[o], sl = byte_of(r.v[o + 1u], j);
@@ -105,18 +125,27 @@ float dot64(uint64_t row, uint t, uint x0) {
         [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {       // sub-block ib = 2j + sb
             uint ib = 2u * j + sb;
             int ls = int(((sl >> (4u * sb)) & 15u) | (((sh >> (2u * ib)) & 3u) << 4)) - 32;
-            float s = 0.0;
+            float s[NTD];
+            [[unroll]] for (uint u = 0u; u < NTD; u++) s[u] = 0.0;
             [[unroll]] for (uint i = 0u; i < 4u; i++) {
                 uint w = r.v[o + 2u + 4u * ib + i];
                 [[unroll]] for (uint c = 0u; c < 4u; c++) {
                     uint q = byte_of(w, c), l = 32u * sb + 4u * i + c;   // byte l: values l (low), l + 16 (high)
-                    s += IQ4NL[q & 15u] * XS(xb + l) + IQ4NL[q >> 4] * XS(xb + l + 16u);
+                    float lw = IQ4NL[q & 15u], hw = IQ4NL[q >> 4];
+                    [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) s[u] += lw * XS(xb + u * xst + l) + hw * XS(xb + u * xst + l + 16u);
                 }
             }
-            acc += d * float(ls) * s;
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += d * float(ls) * s[u];
         }
     }
-    return acc;
+}
+
+// The dot of task `t` of the row at `row` with XS(x0 + 64 t ...).
+float dot64(uint64_t row, uint t, uint x0) {
+    float acc[NTD];
+    [[unroll]] for (uint u = 0u; u < NTD; u++) acc[u] = 0.0;
+    dotn(row, t, x0, 0u, 1u, acc);
+    return acc[0];
 }
 #endif
 

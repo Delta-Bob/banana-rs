@@ -11,6 +11,9 @@
 //  5 combine: v = y [t][2048] (a) (+ the MoE: v = v * wts[t][8] + sum_s wts[t][s] parts[8t + s] with d = wts [t][9],
 //             e = parts, when d != 0); res_s += 2 sigmoid(inject_s) v (b = res, c = lo [t][260])
 //  6 to f16:  b = f16 a, rows of 2048
+//  7 mtp in:  the MTP block's eh_proj input for row t, stream s (x = 4t + s): b [t][s] = f16 [rms(e_t) enorm |
+//             rms(h_ts) hnorm_s] [t][4][4096] (a = embeddings [t][2048]; d = [enorm 2048 | hnorm 4 x 2048]; the
+//             streams h of row 0 at c [4][2048], of row t > 0 at e [t - 1][4][2048])
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define WG_REDUCE
@@ -70,6 +73,18 @@ void main() {
     } else if (MODE == 6u) {
         uint tok = gl_WorkGroupID.x;
         for (uint i = t; i < D; i += 256u) H16(p.b).v[tok * D + i] = float16_t(rne16(F32(p.a).v[tok * D + i]));
+    } else if (MODE == 7u) {
+        uint tok = gl_WorkGroupID.x / 4u, s = gl_WorkGroupID.x % 4u;
+        F32 e = F32(p.a + uint64_t(tok * D) * 4ul);
+        F32 h = F32((tok == 0u ? p.c : p.e + uint64_t((tok - 1u) * 4u * D) * 4ul) + uint64_t(s * D) * 4ul);
+        float se = 0.0, sh = 0.0;
+        for (uint i = t; i < D; i += 256u) { float a = e.v[i], b = h.v[i]; se += a * a; sh += b * b; }
+        float re = inversesqrt(wg_sum(se) / float(D) + p.eps), rh = inversesqrt(wg_sum(sh) / float(D) + p.eps);
+        uint o = (tok * 4u + s) * 2u * D;
+        for (uint i = t; i < D; i += 256u) {
+            H16(p.b).v[o + i] = float16_t(rne16(e.v[i] * re * F32(p.d).v[i]));
+            H16(p.b).v[o + D + i] = float16_t(rne16(h.v[i] * rh * F32(p.d).v[D + s * D + i]));
+        }
     } else {
         uint tok = gl_WorkGroupID.y, n = gl_WorkGroupID.x * 256u + t;
         float v = F32(p.a).v[tok * D + n];

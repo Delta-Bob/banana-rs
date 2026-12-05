@@ -1,86 +1,102 @@
 #version 460
-// Qwen4 decode y = W x, W a GGUF-format [n][k] matrix (TY, see q4.glsl), with prologue and epilogue by MODE:
-//  0 plain:   y[r] = W[r]·x
-//  1 hc down: x = the 4 residual streams [4][d] (x), each RMS-normed times g (a0); 1/rms goes to a1[0..4].
-//             Split by stream (workgroup y = s, k = 4d): y[s][r] = (W[r] columns of stream s · xn_s) / 4,
-//             partials [4][n] that hc up sums (n = rank + 4: the low-rank part, then the inject logits)
-//  2 hc up:   x = SiLU of the sum of hc down's 4 partials (x [4][rank + 4]; workgroup 0 also writes the
-//             summed inject logits over partial 0's, at x[rank ..]). Logical row L is W row (L % 4) d + L / 4,
-//             so 4 consecutive rows are the 4 streams of channel i = L / 4: y[i] = mean_s xn_s[i] sigmoid(v_s),
-//             xn = res (a0) * 1/rms (a2) * g (a1)
-//  3 combine: v = W[r]·x * a3[0] + a2[r]; res_s[r] += 2 sigmoid(a1[s]) v for the 4 streams of res (a0): the
-//             hyper-connection write-back of a sublayer output (a2, a3 point at zeros and a 1 when unused:
-//             no pointer here may be null, compilers hoist loads out of branches)
+// Qwen4 decode y = W x for nt tokens (weights read once; every token's dot products are computed exactly as for
+// one token), W a GGUF-format [n][k] matrix (TY, see q4.glsl), with prologue and epilogue by MODE. Per token t:
+//  0 plain:   y[t][r] = W[r]·x[t]   (x [nt][k], y [nt][ys]: a part of a matrix of ys rows)
+//  1 hc down: x = the 4 residual streams [nt][4][d], each RMS-normed times g (a0); 1/rms goes to a1[t][0..4].
+//             Split by stream (workgroup y = s, k = 4d): y[t][s][r] = (W[r] columns of stream s · xn_s) / 4,
+//             partials [nt][4][n] that hc up sums (n = rank + 4: the low-rank part, then the inject logits)
+//  2 hc up:   x = SiLU of the sum of hc down's 4 partials (x [nt][4][rank + 4]; workgroup 0 also writes the
+//             summed inject logits over partial 0's, at x[t][0][rank ..]). Logical row L is W row (L % 4) d + L / 4,
+//             so 4 consecutive rows are the 4 streams of channel i = L / 4: y[t][i] = mean_s xn_s[i] sigmoid(v_s),
+//             xn = res (a0 [nt][4][d]) * 1/rms (a2 [nt][4]) * g (a1)
+//  3 combine: v = W[r]·x[t] * a3[t s3] + a2[t s2 + r]; res_s[r] += 2 sigmoid(a1[t 4 (rank + 4) + s]) v for the 4
+//             streams of res (a0 [nt][4][d]): the hyper-connection write-back of a sublayer output (a2, a3 point at
+//             zeros and a 1 with stride 0 when unused: no pointer here may be null, compilers hoist loads out of
+//             branches)
 // A row is split over tpr = min(subgroup size, k / 64) lanes (a quarter of that in mode 2, so the 4 streams of a
-// channel share a subgroup), and a subgroup does sg / tpr rows at a time, `rows` times.
+// channel share a subgroup), and a subgroup does sg / tpr rows at a time, `rows` times. nt is a specialization
+// constant (NTS), as is the LDS size (XSN >= nt x k floats + pads: as small as the matrix allows, for occupancy).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define WG_REDUCE
-shared float xs[8320];
+#define NTD 2u
+layout(constant_id = 2) const uint NTS = 1u;
+layout(constant_id = 3) const uint XSN = 8320u;
+shared float xs[XSN];
 #define XS(i) xs[XP(i)]
 #include "q4.glsl"
 layout(constant_id = 1) const uint MODE = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t w; uint64_t x; uint64_t y; uint64_t a0; uint64_t a1; uint64_t a2; uint64_t a3;
-    uint n; uint k; uint rows; uint d; uint rank; float eps;
+    uint n; uint k; uint rows; uint d; uint rank; float eps; uint s2; uint s3; uint ys;
 } p;
+const uint NT = NTD;
 
 float silu(float v) { return v / (1.0 + exp(-v)); }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x, s = gl_WorkGroupID.y, nl = p.rank + 4u;
     F32 x = F32(p.x);
-    uint ks = p.k;
-    float ss = 0.0, r = 1.0;
-    if (MODE == 1u) {
-        // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products (its reduction then overlaps
-        // the weight loads)
-        uint s = gl_WorkGroupID.y;
-        ks = p.d;
-        for (uint i = tid; i < p.d; i += 256u) { float v = x.v[s * p.d + i]; ss += v * v; XS(i) = v * F32(p.a0).v[s * p.d + i]; }
-    } else if (MODE == 2u) {
-        uint nl = p.rank + 4u;
-        for (uint i = tid; i < nl; i += 256u) {
-            float v = x.v[i] + x.v[nl + i] + x.v[2u * nl + i] + x.v[3u * nl + i];
-            if (i < p.rank) XS(i) = silu(v);
-            else if (gl_WorkGroupID.x == 0u) x.v[i] = v;
+    uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // LDS floats per token
+    float ss[NT], r[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) { ss[t] = 0.0; r[t] = 1.0; }
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        if (t >= NTS) break;
+        if (MODE == 1u) {
+            // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products (its reduction then
+            // overlaps the weight loads)
+            uint o = (t * 4u + s) * p.d;
+            for (uint i = tid; i < p.d; i += 256u) { float v = x.v[o + i]; ss[t] += v * v; XS(t * ks + i) = v * F32(p.a0).v[s * p.d + i]; }
+        } else if (MODE == 2u) {
+            uint o = t * 4u * nl;
+            for (uint i = tid; i < nl; i += 256u) {
+                float v = x.v[o + i] + x.v[o + nl + i] + x.v[o + 2u * nl + i] + x.v[o + 3u * nl + i];
+                if (i < p.rank) XS(t * ks + i) = silu(v);
+                else if (gl_WorkGroupID.x == 0u) x.v[o + i] = v;
+            }
+        } else {
+            for (uint i = tid; i < p.k; i += 256u) XS(t * ks + i) = x.v[t * p.k + i];
         }
-    } else {
-        for (uint i = tid; i < p.k; i += 256u) XS(i) = x.v[i];
     }
     barrier();
 
     uint ntask = ks / 64u, sg = gl_SubgroupSize, tpr = min(MODE == 2u ? sg / 4u : sg, ntask), rpp = sg / tpr, passes = ntask / tpr;
     uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;
     uint rb = row_bytes(p.k);
-    uint64_t w = MODE == 1u ? p.w + uint64_t(gl_WorkGroupID.y * row_bytes(p.d)) : p.w;
+    uint64_t w = MODE == 1u ? p.w + uint64_t(s * row_bytes(p.d)) : p.w;
     for (uint rr = 0u; rr < p.rows; rr++) {
         uint L = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
         bool valid = L < p.n;
         uint row = MODE == 2u ? (L % 4u) * p.d + L / 4u : L;
-        float acc = 0.0;
-        if (valid) for (uint q = 0u; q < passes; q++) acc += dot64(w + uint64_t(row) * rb, tl + q * tpr, 0u);
-        for (uint o = tpr / 2u; o >= 1u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+        float acc[NT];
+        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+        if (valid) for (uint q = 0u; q < passes; q++) dotn(w + uint64_t(row) * rb, tl + q * tpr, 0u, ks, NTS, acc);
+        [[unroll]] for (uint t = 0u; t < NT; t++) for (uint o = tpr / 2u; o >= 1u; o >>= 1) acc[t] += subgroupShuffleXor(acc[t], o);
         if (MODE == 1u && rr == 0u) {
-            r = inversesqrt(wg_sum(ss) / float(p.d) + p.eps);
-            if (gl_WorkGroupID.x == 0u && tid == 0u) F32(p.a1).v[gl_WorkGroupID.y] = r;
+            [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) {
+                r[t] = inversesqrt(wg_sum(ss[t]) / float(p.d) + p.eps);
+                if (gl_WorkGroupID.x == 0u && tid == 0u) F32(p.a1).v[t * 4u + s] = r[t];
+            }
         }
         bool lead = valid && tl == 0u;
-        if (MODE == 0u) {
-            if (lead) F32(p.y).v[L] = acc;
-        } else if (MODE == 1u) {
-            if (lead) F32(p.y).v[gl_WorkGroupID.y * (p.rank + 4u) + L] = acc * r * 0.25;   // stride rank + 4 also for the head (no inject rows)
-        } else if (MODE == 2u) {
-            uint s = L % 4u, i = L / 4u;
-            float c = lead ? F32(p.a0).v[s * p.d + i] * F32(p.a2).v[s] * F32(p.a1).v[s * p.d + i] * sigmoid(acc) : 0.0;
-            c += subgroupShuffleXor(c, tpr);
-            c += subgroupShuffleXor(c, 2u * tpr);
-            if (lead && s == 0u) F32(p.y).v[i] = c * 0.25;
-        } else {
-            if (lead) {
-                float v = acc * F32(p.a3).v[0] + F32(p.a2).v[L];
-                for (uint s = 0u; s < 4u; s++) F32(p.a0).v[s * p.d + L] += 2.0 * sigmoid(F32(p.a1).v[s]) * v;
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (t >= NTS) break;
+            if (MODE == 0u) {
+                if (lead) F32(p.y).v[t * p.ys + L] = acc[t];
+            } else if (MODE == 1u) {
+                if (lead) F32(p.y).v[(t * 4u + s) * nl + L] = acc[t] * r[t] * 0.25;   // stride rank + 4 also for the head (no inject rows)
+            } else if (MODE == 2u) {
+                uint st = L % 4u, i = L / 4u;
+                float c = lead ? F32(p.a0).v[(t * 4u + st) * p.d + i] * F32(p.a2).v[t * 4u + st] * F32(p.a1).v[st * p.d + i] * sigmoid(acc[t]) : 0.0;
+                c += subgroupShuffleXor(c, tpr);
+                c += subgroupShuffleXor(c, 2u * tpr);
+                if (lead && st == 0u) F32(p.y).v[t * p.d + i] = c * 0.25;
+            } else {
+                if (lead) {
+                    float v = acc[t] * F32(p.a3).v[t * p.s3] + F32(p.a2).v[t * p.s2 + L];
+                    for (uint st = 0u; st < 4u; st++) F32(p.a0).v[(t * 4u + st) * p.d + L] += 2.0 * sigmoid(F32(p.a1).v[t * 4u * nl + st]) * v;
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-//! `banana`: Inkling 2 Mini or Qwen4 on one RX 9070. For now only `run` (greedy), on the GPU or the CPU reference.
+//! `banana`: Inkling 2 Mini or Qwen4 on one RX 9070. For now only `run` (greedy).
 //! A model path ending in `.gguf` selects Qwen4 (llama.cpp GGUF, first part of a split file); anything else is an
 //! Inkling HF checkpoint directory.
 
@@ -45,9 +45,9 @@ enum Cmd {
         /// Print special tokens instead of section markers.
         #[arg(long)]
         special: bool,
-        /// Use the slow float32 CPU reference instead of the GPU.
+        /// Qwen4: decode one token at a time, without MTP speculative decoding.
         #[arg(long)]
-        cpu: bool,
+        no_spec: bool,
         /// Context size (GPU KV cache).
         #[arg(short = 'c', long, default_value_t = 8192)]
         ctx_size: usize,
@@ -56,8 +56,8 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Run { prompt, file, model, n_predict, raw, reasoning_effort, system, special, cpu, ctx_size } => {
-            let opts = Opts { n_predict, raw, effort: reasoning_effort, system, special, cpu, ctx_size };
+        Cmd::Run { prompt, file, model, n_predict, raw, reasoning_effort, system, special, no_spec, ctx_size } => {
+            let opts = Opts { n_predict, raw, effort: reasoning_effort, system, special, no_spec, ctx_size };
             let prompt = match file {
                 Some(f) => std::fs::read_to_string(f)?,
                 None => prompt.unwrap(),
@@ -73,39 +73,70 @@ struct Opts {
     effort: Option<String>,
     system: Option<String>,
     special: bool,
-    cpu: bool,
+    no_spec: bool,
     ctx_size: usize,
 }
 
-/// The CPU reference or the GPU engine, behind one "prompt in, logits out" interface.
+/// Either engine, behind one greedy "tokens in, next tokens out" interface.
 enum Backend {
-    Cpu(Box<cpu_ref::Model>, cpu_ref::State),
     Gpu(Box<engine::Engine>),
-    Qwen4Cpu(Box<cpu_ref::qwen4::Model>, cpu_ref::qwen4::State),
-    Qwen4Gpu(Box<engine::qwen4::Engine>),
+    Qwen4Gpu(Box<engine::qwen4::Engine>, Spec),
+}
+
+/// MTP speculative decoding state: the MTP block's guess of the token after the last one fed (whose MTP row is
+/// written), and how many guesses were checked and held.
+#[derive(Default)]
+struct Spec {
+    on: bool,
+    draft: Option<u32>,
+    tried: usize,
+    held: usize,
 }
 
 impl Backend {
-    fn prefill(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        match self {
-            Backend::Cpu(m, st) => Ok(m.forward(st, ids, &[ids.len() - 1], None).pop().unwrap()),
-            Backend::Gpu(e) => e.prefill(ids),
-            Backend::Qwen4Cpu(m, st) => Ok(m.forward(st, ids, &[ids.len() - 1]).pop().unwrap()),
-            Backend::Qwen4Gpu(e) => e.prefill(ids),
-        }
+    /// The prompt's next token.
+    fn prefill(&mut self, ids: &[u32]) -> Result<u32> {
+        let l = match self {
+            Backend::Gpu(e) => e.prefill(ids)?,
+            Backend::Qwen4Gpu(e, _) => e.prefill(ids)?,
+        };
+        Ok(argmax(&l) as u32)
     }
-    fn step(&mut self, t: u32) -> Result<Vec<f32>> {
-        match self {
-            Backend::Cpu(m, st) => Ok(m.forward(st, &[t], &[0], None).pop().unwrap()),
-            Backend::Gpu(e) => e.step(t),
-            Backend::Qwen4Cpu(m, st) => Ok(m.forward(st, &[t], &[0]).pop().unwrap()),
-            Backend::Qwen4Gpu(e) => e.step(t),
+
+    /// Feeds x, the last token out, and returns the next ones: one, or two when the MTP draft held. Greedy
+    /// output is the same either way: the token and the draft go through the trunk together (`verify`), and a
+    /// wrong draft is rewound.
+    fn next(&mut self, x: u32) -> Result<Vec<u32>> {
+        let (e, sp) = match self {
+            Backend::Gpu(e) => return Ok(vec![argmax(&e.step(x)?) as u32]),
+            Backend::Qwen4Gpu(e, sp) => (e, sp),
+        };
+        if !sp.on || e.room() < 2 {
+            return Ok(vec![argmax(&e.step(x)?) as u32]);
         }
+        let d = match sp.draft {
+            Some(d) => d,
+            None => e.draft(&[x])?,
+        };
+        let l = e.verify(&[x, d])?;
+        let (a, b) = l.split_at(l.len() / 2);
+        let a = argmax(a) as u32;
+        sp.tried += 1;
+        Ok(if a == d {
+            sp.held += 1;
+            let b = argmax(b) as u32;
+            sp.draft = Some(e.draft(&[d, b])?);
+            vec![d, b]
+        } else {
+            e.rewind(1);
+            sp.draft = Some(e.draft(&[a])?);
+            vec![a]
+        })
     }
 }
 
 fn run(prompt: String, model_dir: PathBuf, o: Opts) -> Result<()> {
-    let Opts { n_predict, raw, effort, system, special, cpu, ctx_size } = o;
+    let Opts { n_predict, raw, effort, system, special, no_spec, ctx_size } = o;
     let qwen4 = model_dir.extension().is_some_and(|e| e == "gguf");
     let t0 = Instant::now();
     let (tok, tpl, mut be, eos) = if qwen4 {
@@ -113,25 +144,15 @@ fn run(prompt: String, model_dir: PathBuf, o: Opts) -> Result<()> {
         let tok = text::Tokenizer::from_gguf(&g)?;
         let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
         let eos = vec![tok.special("<|im_end|>"), tok.special("<|endoftext|>")];
-        let be = if cpu {
-            let m = cpu_ref::qwen4::Model::new(model::qwen4::Weights::load(&model_dir)?);
-            let st = m.new_state();
-            Backend::Qwen4Cpu(Box::new(m), st)
-        } else {
-            Backend::Qwen4Gpu(Box::new(engine::qwen4::Engine::load(&model_dir, ctx_size)?))
-        };
+        let e = engine::qwen4::Engine::load(&model_dir, ctx_size)?;
+        let sp = Spec { on: !no_spec && e.has_mtp(), ..Default::default() };
+        let be = Backend::Qwen4Gpu(Box::new(e), sp);
         (tok, tpl, be, eos)
     } else {
         let tok = text::Tokenizer::load(&model_dir)?;
         let tpl = text::ChatTemplate::load(&model_dir)?;
         let eos = vec![tok.special("<|content_model_end_sampling|>")];
-        let be = if cpu {
-            let m = cpu_ref::Model::new(model::Weights::load(&model_dir)?);
-            let st = m.new_state();
-            Backend::Cpu(Box::new(m), st)
-        } else {
-            Backend::Gpu(Box::new(engine::Engine::load(&model_dir, ctx_size)?))
-        };
+        let be = Backend::Gpu(Box::new(engine::Engine::load(&model_dir, ctx_size)?));
         (tok, tpl, be, eos)
     };
     let text = if raw {
@@ -154,9 +175,9 @@ fn run(prompt: String, model_dir: PathBuf, o: Opts) -> Result<()> {
     eprintln!("[loaded in {:.1}s, prompt {} tokens]", t0.elapsed().as_secs_f32(), ids.len());
 
     let t0 = Instant::now();
-    let mut logits = be.prefill(&ids)?;
+    let mut next = vec![be.prefill(&ids)?];
     let prefill = t0.elapsed();
-    if let Backend::Qwen4Gpu(e) = &be {
+    if let Backend::Qwen4Gpu(e, _) = &be {
         for (k, ms, c) in e.profile(true)?.iter().take(16) {
             eprintln!("  prefill {k:20} {ms:8.2} ms  x{c}");
         }
@@ -165,21 +186,25 @@ fn run(prompt: String, model_dir: PathBuf, o: Opts) -> Result<()> {
     let mut out = Utf8Stream::default();
     let mut n = 0;
     let stdout = std::io::stdout();
-    while n < n_predict {
-        let next = argmax(&logits) as u32;
-        n += 1;
-        if eos.contains(&Some(next)) {
-            break;
-        }
+    'out: loop {
         let mut lock = stdout.lock();
-        if tok.is_special(next) && !special {
-            out.flush(&mut lock)?;
-            write!(lock, "{}", marker(&tok.decode(&[next])))?;
-        } else {
-            out.push(&tok.token_bytes(next), &mut lock)?;
+        for &t in &next {
+            n += 1;
+            if eos.contains(&Some(t)) {
+                break 'out;
+            }
+            if tok.is_special(t) && !special {
+                out.flush(&mut lock)?;
+                write!(lock, "{}", marker(&tok.decode(&[t])))?;
+            } else {
+                out.push(&tok.token_bytes(t), &mut lock)?;
+            }
+            if n == n_predict {
+                break 'out;
+            }
         }
         lock.flush()?;
-        logits = be.step(next)?;
+        next = be.next(*next.last().unwrap())?;
     }
     out.flush(&mut stdout.lock())?;
     println!();
@@ -189,7 +214,10 @@ fn run(prompt: String, model_dir: PathBuf, o: Opts) -> Result<()> {
         ids.len() as f64 / prefill.as_secs_f64(),
         n as f64 / gen_s
     );
-    if let Backend::Qwen4Gpu(e) = &be {
+    if let Backend::Qwen4Gpu(e, sp) = &be {
+        if sp.tried > 0 {
+            eprintln!("[MTP drafts held {}/{} ({:.1}%)]", sp.held, sp.tried, 100.0 * sp.held as f64 / sp.tried as f64);
+        }
         eprintln!("[expert cache hit rate {:.1}%]", 100.0 * e.cache_hit_rate());
         for (k, ms, c) in e.profile(false)?.iter().take(16) {
             eprintln!("  {k:14} {ms:7.3} ms  x{c}");

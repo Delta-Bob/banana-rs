@@ -14,13 +14,15 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use model::ggml::GgmlType;
 use model::gguf::Tensor;
-use model::qwen4::{Config, Hc, Mixer, Weights, row};
+use model::qwen4::{Config, Hc, Layer, Mixer, Weights, row};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, Timestamps};
 
 use super::{Arena, Pack, Rec, cache};
 
 /// Decode attention workgroups per head (split-K).
 const SPLITS: usize = 8;
+/// Most tokens per decode step (`verify`: a token and a draft). The delta-net conv ring and q4_mv's LDS assume <= 2.
+pub const NT: usize = 2;
 /// Prefill chunk (tokens per recording; QWEN4_CHUNK overrides it). Its scratch is borrowed from the expert cache
 /// while a prompt runs.
 const CHUNK: usize = 4096;
@@ -48,6 +50,11 @@ fn ty_id(t: GgmlType) -> Result<u32> {
         GgmlType::IQ4XS => 7,
         GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
     })
+}
+
+/// The ggml type of a `q4.glsl` type id.
+fn ty_of(id: u32) -> GgmlType {
+    [GgmlType::F32, GgmlType::F16, GgmlType::BF16, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS][id as usize]
 }
 
 /// Rows r0 .. r0 + n of a matrix in the GPU layout: Q8_0 blocks get 2 pad bytes after the scale, Q6_K 2 at the end.
@@ -108,7 +115,7 @@ struct HcA {
 }
 
 enum MixA {
-    Delta { proj: Lin, conv: u64, dt: u64, a: u64, norm: u64, out: Lin, ring: u64, state: u64 },
+    Delta { proj: Lin, conv: u64, dt: u64, a: u64, norm: u64, out: Lin, ring: u64, state: u64, ck: u64 },
     Attn { proj: Lin, qn: u64, kn: u64, iqn: u64, ikn: u64, o: Lin, kc: u64, vc: u64, ikc: u64, pooled: u64 },
 }
 
@@ -118,6 +125,14 @@ struct PleA {
     gq: u64,
     gc: u64,
     conv: u64,
+}
+
+/// The MTP block beyond its layer (the last of `Graph::layers`).
+struct MtpA {
+    eh: Lin,
+    /// [enorm 2048 | hnorm 4 x 2048]
+    norms: u64,
+    head: HcA,
 }
 
 struct LayerA {
@@ -141,7 +156,10 @@ struct LayerA {
 }
 
 pub struct Pipes {
-    mv: HashMap<(u32, u32), Pipeline>,
+    ctx: Arc<Context>,
+    sg: u32,
+    /// q4_mv by (type, mode, tokens, LDS floats), made when first needed
+    mv: std::cell::RefCell<HashMap<(u32, u32, u32, u32), Arc<Pipeline>>>,
     moe: HashMap<(u32, u32), Pipeline>,
     gemm: HashMap<u32, Pipeline>,
     bat: Vec<Pipeline>,
@@ -159,9 +177,11 @@ pub struct Pipes {
     ple: Pipeline,
 }
 
-/// Decode scratch (one token).
+/// Decode scratch (up to NT tokens, each [t][..]).
 struct Scratch {
     res: u64,
+    /// the trunk's final residual streams of the last decode (or prefill's last token): the MTP block's h
+    h: u64,
     lo: u64,
     rinv: u64,
     x: u64,
@@ -251,12 +271,19 @@ pub struct Engine {
     routes: Buffer,
     debug: Option<Buffer>,
     proutes: Option<Buffer>,
-    cmd: Cmd,
+    /// decode of nt tokens: cmds[nt - 1]; the MTP block for nt rows: mcmds[nt - 1]
+    cmds: Vec<Cmd>,
+    mcmds: Vec<Cmd>,
+    dlogits: Buffer,
     /// prefill command buffers (a chunk is split over them, LAYERS_PER_CMD layers each)
     pcmd: Vec<Cmd>,
     prof: Option<Timestamps>,
-    /// profile labels: decode, last prefill chunk
-    labels: [Vec<String>; 2],
+    /// profile labels: decode of 1 .. NT tokens, then the last prefill chunk; which decode ran last
+    labels: Vec<Vec<String>>,
+    last_nt: usize,
+    /// q4_delta's params[1] for the next step: a verify was cut short, the delta-net states are in checkpoint slot
+    /// from - 1
+    from: u32,
     g: Graph,
     p: Pipes,
     w: Weights,
@@ -287,11 +314,13 @@ impl Engine {
         let sg = if ctx.is_cpu() { 8 } else { 32 };
         let pipes = pipelines(&ctx, sg)?;
 
+        // the trunk's layers, then the MTP block's (not with QWEN4_LAYERS)
+        let wl: Vec<&Layer> = w.layers[..n_layers].iter().chain(w.mtp.as_ref().filter(|_| partial.is_none()).map(|m| &m.layer)).collect();
         // experts: per layer 256 blobs [gate | up | down], placed once the VRAM left is known (below)
         let ff = cfg.n_ff_exp;
         let mut blobs = Vec::new();
         let mut ex = Vec::new(); // (gate/up type, down type, up offset, down offset)
-        for (li, l) in w.layers[..n_layers].iter().enumerate() {
+        for (li, l) in wl.iter().enumerate() {
             ensure!(l.gate_exps.ty == l.up_exps.ty, "layer {li}: gate and up experts differ in type");
             let gu = gpu_row_bytes(l.gate_exps.ty, D);
             let dn = gpu_row_bytes(l.down_exps.ty, ff);
@@ -307,7 +336,7 @@ impl Engine {
         let zero = pk.put(&[0u8; 4 * D]); // also the u32 expert id 0
         let one = pk.f32(&[1.0]);
         let mut layers = Vec::new();
-        for (li, l) in w.layers[..n_layers].iter().enumerate() {
+        for (li, l) in wl.iter().enumerate() {
             let mix = match &l.mixer {
                 Mixer::Linear { qkvz, beta_alpha, conv, dt_bias, a, norm, out } => MixA::Delta {
                     proj: Lin::new(&mut pk, &[qkvz, beta_alpha])?,
@@ -318,6 +347,7 @@ impl Engine {
                     out: Lin::new(&mut pk, &[out])?,
                     ring: 0,
                     state: 0,
+                    ck: 0,
                 },
                 Mixer::Attn { q, k, v, o, q_norm, k_norm, idx_q, idx_k, idx_q_norm, idx_k_norm } => MixA::Attn {
                     proj: Lin::new(&mut pk, &[q, k, v, idx_q, idx_k])?,
@@ -372,6 +402,14 @@ impl Engine {
             });
         }
         let head = (partial.is_none()).then(|| -> Result<_> { Ok((hc(&mut pk, &w.head_hc)?, Lin::new(&mut pk, &[&w.output])?)) }).transpose()?;
+        let mtp = match (&w.mtp, wl.len() > n_layers) {
+            (Some(m), true) => {
+                let mut norms = m.enorm.clone();
+                norms.extend_from_slice(&m.hnorm);
+                Some(MtpA { eh: Lin::new(&mut pk, &[&m.eh_proj])?, norms: pk.f32(&norms), head: hc(&mut pk, &m.head_hc)? })
+            }
+            _ => None,
+        };
         let dense = Buffer::with_priority(&ctx, pk.0.len() as u64, Mem::Rebar, 1.0)?;
         dense.write(0, &pk.0);
         let base = dense.addr;
@@ -425,15 +463,22 @@ impl Engine {
             o.rebase(base);
             (h, o)
         });
+        let mtp = mtp.map(|mut m| {
+            m.eh.rebase(base);
+            m.norms += base;
+            rebase_hc(&mut m.head);
+            m
+        });
         let (zero, one) = (base + zero, base + one);
 
         // recurrent state and caches: delta-net conv rings and S, KV, indexer keys, the PLE ring (zeroed by reset)
         let mut st = Arena { base: 0, off: 0 };
         for l in layers.iter_mut() {
             match &mut l.mix {
-                MixA::Delta { ring, state, .. } => {
-                    *ring = st.f32s(4 * 8192);
+                MixA::Delta { ring, state, ck, .. } => {
+                    *ring = st.f32s(8 * 8192);
                     *state = st.f32s(32 * 128 * 128);
+                    *ck = st.f32s((NT - 1) * 32 * 128 * 128);
                 }
                 MixA::Attn { kc, vc, ikc, pooled, .. } => {
                     *kc = st.f32s(max_ctx * 256); // f16 [pos][2][256]
@@ -446,36 +491,38 @@ impl Engine {
         let ple_ring = st.f32s(12 * HC * D);
         let mut a = st;
         let mut s = Scratch {
-                res: a.f32s(HC * D),
-                lo: a.f32s(4 * 260),
-                rinv: a.f32s(4),
-                x: a.f32s(D),
-                proj: a.f32s(12352),
-                mixo: a.f32s(4096),
-                qr: a.f32s(4096),
-                iqr: a.f32s(512),
-                part: a.f32s(16 * SPLITS * 258),
-                scores: a.f32s(max_ctx / 4),
-                sel: a.f32s(cfg.idx_top_k / 4),
-                rl: a.f32s(257),
-                ids: a.f32s(8),
-                wts: a.f32s(9),
-                act: a.f32s(9 * ff),
-                moe: a.f32s(D),
+                res: a.f32s(NT * HC * D),
+                h: a.f32s(NT * HC * D),
+                lo: a.f32s(NT * 4 * 260),
+                rinv: a.f32s(NT * 4),
+                x: a.f32s(NT * D),
+                proj: a.f32s(NT * 12352),
+                mixo: a.f32s(NT * 4096),
+                qr: a.f32s(NT * 4096),
+                iqr: a.f32s(NT * 512),
+                part: a.f32s(NT * 16 * SPLITS * 258),
+                scores: a.f32s(NT * max_ctx / 4),
+                sel: a.f32s(NT * cfg.idx_top_k / 4),
+                rl: a.f32s(NT * 257),
+                ids: a.f32s(NT * 8),
+                wts: a.f32s(NT * 9),
+                act: a.f32s(NT * 9 * ff),
+                moe: a.f32s(NT * D),
         };
         let state = Buffer::new(&ctx, a.off, Mem::Device)?;
         let sb = state.addr;
         for x in [
-            &mut s.res, &mut s.lo, &mut s.rinv, &mut s.x, &mut s.proj, &mut s.mixo, &mut s.qr, &mut s.iqr, &mut s.part,
+            &mut s.res, &mut s.h, &mut s.lo, &mut s.rinv, &mut s.x, &mut s.proj, &mut s.mixo, &mut s.qr, &mut s.iqr, &mut s.part,
             &mut s.scores, &mut s.sel, &mut s.rl, &mut s.ids, &mut s.wts, &mut s.act, &mut s.moe,
         ] {
             *x += sb;
         }
         for l in layers.iter_mut() {
             match &mut l.mix {
-                MixA::Delta { ring, state, .. } => {
+                MixA::Delta { ring, state, ck, .. } => {
                     *ring += sb;
                     *state += sb;
+                    *ck += sb;
                 }
                 MixA::Attn { kc, vc, ikc, pooled, .. } => {
                     for x in [kc, vc, ikc, pooled] {
@@ -486,13 +533,16 @@ impl Engine {
         }
         let ple_ring = sb + ple_ring;
 
-        // host io: [pos u32 | at 256: embedding f32 x D | at 256 + 4D: PLE rows f32 x 16 x 128]
-        let io = Buffer::new(&ctx, (256 + 8 * D) as u64, Mem::Upload)?;
+        // host io: [pos u32, checkpoint slot + 1 or 0 (see q4_delta); at 128: the MTP rows' first pos | at 256:
+        // embeddings f32 [NT][D] | at 256 + 4 NT D: PLE rows f32 [NT][16 x 128] | at 256 + 8 NT D: the MTP rows'
+        // embeddings f32 [NT][D]]
+        let io = Buffer::new(&ctx, (256 + 12 * D * NT) as u64, Mem::Upload)?;
         let chunk = std::env::var("QWEN4_CHUNK").ok().map(|v| v.parse::<usize>()).transpose()?.unwrap_or(CHUNK);
         let pio = Buffer::new(&ctx, (256 + 8 * D * chunk) as u64, Mem::Upload)?;
         let vocab = w.output.rows();
-        let logits = Buffer::new(&ctx, 4 * vocab as u64, Mem::Readback)?;
-        let routes = Buffer::new(&ctx, (32 * n_layers) as u64, Mem::Readback)?;
+        let logits = Buffer::new(&ctx, (4 * vocab * NT) as u64, Mem::Readback)?;
+        let dlogits = Buffer::new(&ctx, (4 * vocab) as u64, Mem::Readback)?;
+        let routes = Buffer::new(&ctx, (32 * n_layers * NT) as u64, Mem::Readback)?;
         let debug = debug.then(|| Buffer::new(&ctx, (4 * HC * D * n_layers) as u64, Mem::Readback)).transpose()?;
         let proutes = debug.is_some().then(|| Buffer::new(&ctx, (32 * n_layers * PROUTES) as u64, Mem::Readback)).transpose()?;
 
@@ -510,7 +560,7 @@ impl Engine {
         let mut rest: u64 = blobs.iter().map(|&b| (b * cfg.n_expert) as u64).sum();
         let fill = |dst: &mut [u8], li: usize| {
             use rayon::prelude::*;
-            let (l, blob) = (&w.layers[li], blobs[li]);
+            let (l, blob) = (wl[li], blobs[li]);
             dst.par_chunks_mut(blob).enumerate().for_each(|(e, o)| {
                 let mut b = Vec::with_capacity(blob);
                 gpu_rows(&l.gate_exps, e * ff, ff, &mut b);
@@ -527,7 +577,9 @@ impl Engine {
             let (blob, size) = (blobs[li] as u64, (blobs[li] * cfg.n_expert) as u64);
             let must = in_ram + rest > host_cap;
             rest -= size;
-            let vram = free >= size + reserve || (must && free >= size);
+            // the MTP block's experts are not tracked by the cache: VRAM
+            let vram = free >= size + reserve || ((must || li == n_layers) && free >= size);
+            ensure!(vram || li < n_layers, "no VRAM left for the MTP block's experts");
             ensure!(vram || in_ram + size <= host_cap, "experts do not fit: VRAM full and host memory over the GPU's limit");
             l.vram = vram;
             let b = if vram {
@@ -557,11 +609,14 @@ impl Engine {
         eprintln!("[expert cache: {:.2} GiB of experts in VRAM]", cache.cached_bytes() as f64 / (1u64 << 30) as f64);
 
         let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 8192)).transpose()?;
-        let cmd = Cmd::new(&ctx)?;
+        let cmds = (0..NT).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
         let pcmd = (0..n_layers.div_ceil(LAYERS_PER_CMD) + 1).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
         let g = Graph {
             cfg: cfg.clone(),
             layers,
+            n_trunk: n_layers,
+            mtp,
+            dlogits: dlogits.addr,
             head,
             s,
             io: io.addr,
@@ -576,7 +631,16 @@ impl Engine {
             max_ctx,
             sg,
         };
-        let labels = g.record(&cmd, &pipes, prof.as_ref())?;
+        let mut labels = (1..=NT).map(|nt| g.record(&cmds[nt - 1], &pipes, prof.as_ref(), nt)).collect::<Result<Vec<_>>>()?;
+        labels.push(Vec::new());
+        let mcmds = match g.mtp {
+            Some(_) => (1..=NT).map(|nt| -> Result<Cmd> {
+                let c = Cmd::new(&ctx)?;
+                g.record_mtp(&c, &pipes, nt)?;
+                Ok(c)
+            }).collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         let mut e = Self {
             ctx,
             _keep: keep,
@@ -588,10 +652,14 @@ impl Engine {
             routes,
             debug,
             proutes,
-            cmd,
+            cmds,
+            mcmds,
+            dlogits,
             pcmd,
             prof,
-            labels: [labels, Vec::new()],
+            labels,
+            last_nt: 1,
+            from: 0,
             g,
             p: pipes,
             vocab,
@@ -613,36 +681,123 @@ impl Engine {
         c.end()?;
         c.submit_wait()?;
         self.pos = 0;
+        self.from = 0;
         self.tokens.clear();
         Ok(())
     }
 
-    /// Writes pos, the token's embedding and its PLE table rows to `io` (rows in parallel: each is a random read
-    /// of the mmapped table, usually a page fault to disk).
-    fn upload(&mut self, token: u32) {
+    /// Writes pos, the checkpoint flag, the tokens' embeddings and their PLE table rows to `io` (PLE rows in
+    /// parallel: each is a random read of the mmapped table, usually a page fault to disk).
+    fn upload(&mut self, toks: &[u32]) {
         use rayon::prelude::*;
         let cfg = &self.w.cfg;
-        self.tokens.push(token);
-        self.io.write(0, &[self.pos as u32]);
-        let mut x = vec![0f32; D];
-        row(&self.w.tok_embd, token as usize, &mut x);
+        let pos0 = self.pos;
+        self.tokens.extend_from_slice(toks);
+        self.io.write(0, &[pos0 as u32, self.from]);
+        let mut x = vec![0f32; D * toks.len()];
+        x.par_chunks_mut(D).zip(toks).for_each(|(x, &t)| row(&self.w.tok_embd, t as usize, x));
         self.io.write(256, &x);
         if let (Some(p), Some(table)) = (&cfg.ple, &self.w.ple_table) {
-            let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| self.pos.checked_sub(s).map(|q| self.tokens[q])).collect();
-            let mut e = vec![0f32; p.n_heads() * p.dim];
-            e.par_chunks_mut(p.dim).zip(p.rows(token, &prev)).for_each(|(e, r)| row(table, r as usize, e));
-            self.io.write(256 + 4 * D, &e);
+            let all = &self.tokens;
+            let rows: Vec<u32> = (pos0..pos0 + toks.len())
+                .flat_map(|pos| {
+                    let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| pos.checked_sub(s).map(|q| all[q])).collect();
+                    p.rows(all[pos], &prev)
+                })
+                .collect();
+            let mut e = vec![0f32; rows.len() * p.dim];
+            e.par_chunks_mut(p.dim).zip(rows).for_each(|(e, r)| row(table, r as usize, e));
+            self.io.write(256 + 4 * D * NT, &e);
         }
     }
 
     /// Runs one token at the current position; returns the logits (empty with QWEN4_LAYERS).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        ensure!(self.pos < self.max_ctx, "context full ({} tokens)", self.max_ctx);
-        self.upload(token);
-        self.cmd.submit_wait()?;
-        self.pos += 1;
-        self.cache.observe(&self.routes.read(0, 8 * self.n_layers))?;
-        Ok(if self.n_layers == self.w.cfg.n_layer { self.logits.read(0, self.vocab) } else { Vec::new() })
+        self.verify(&[token])
+    }
+
+    /// Runs 1 ..= NT tokens at the current position in one pass (each computed exactly as `step` would); returns
+    /// their logits [n][vocab] (empty with QWEN4_LAYERS). `rewind` then drops the last ones if a draft was wrong.
+    pub fn verify(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        let nt = toks.len();
+        ensure!((1..=NT).contains(&nt), "1 to {NT} tokens per step");
+        ensure!(self.pos + nt <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        self.upload(toks);
+        self.cmds[nt - 1].submit_wait()?;
+        self.from = 0;
+        self.last_nt = nt;
+        self.pos += nt;
+        let routes = self.routes.read(0, 8 * self.n_layers * nt);
+        for r in routes.chunks_exact(8 * self.n_layers) {
+            self.cache.observe(r)?;
+        }
+        Ok(if self.n_layers == self.w.cfg.n_layer { self.logits.read(0, self.vocab * nt) } else { Vec::new() })
+    }
+
+    /// Drops the last n (< the step's token count) tokens of the last `verify`: the next step continues from
+    /// the delta-net checkpoint after its token count - n tokens; KV, PLE and conv ring rows of the dropped
+    /// positions are rewritten before they are read again.
+    pub fn rewind(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        assert!(n < self.last_nt && self.from == 0, "rewind only within the last verify");
+        self.pos -= n;
+        self.tokens.truncate(self.pos);
+        self.from = (self.last_nt - n) as u32;
+    }
+
+    /// Positions left in the context.
+    pub fn room(&self) -> usize {
+        self.max_ctx - self.pos
+    }
+
+    /// Whether the model has an MTP block (`draft`).
+    pub fn has_mtp(&self) -> bool {
+        !self.mcmds.is_empty()
+    }
+
+    /// Runs the MTP block for the last toks.len() (<= NT) positions up to and including `pos` (the next token to
+    /// run, not yet in the trunk), toks being their tokens; the trunk's streams of the positions before them must
+    /// be the last ones it produced (true after `prefill`, after `step`, and after `verify` of [t, d] with
+    /// toks = [d, next] or, rewound, [next]). Every position needs one MTP row, in order. Returns the draft: the
+    /// block's guess of the token after `pos`.
+    pub fn draft(&mut self, toks: &[u32]) -> Result<u32> {
+        let nt = toks.len();
+        ensure!(self.has_mtp() && (1..=NT).contains(&nt), "no MTP block, or not 1 to {NT} rows");
+        self.io.write(128, &[(self.pos + 1 - nt) as u32]);
+        let mut x = vec![0f32; D * nt];
+        for (x, &t) in x.chunks_exact_mut(D).zip(toks) {
+            row(&self.w.tok_embd, t as usize, x);
+        }
+        self.io.write(256 + 8 * D * NT, &x);
+        self.mcmds[nt - 1].submit_wait()?;
+        let l: Vec<f32> = self.dlogits.read(0, self.vocab);
+        Ok(l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32)
+    }
+
+    /// The logits behind the last `draft`.
+    pub fn draft_logits(&self) -> Vec<f32> {
+        self.dlogits.read(0, self.vocab)
+    }
+
+    /// Makes a pending checkpoint (`rewind`) the delta-net state, for passes that do not read the flag (prefill).
+    fn settle(&mut self) -> Result<()> {
+        if self.from == 0 {
+            return Ok(());
+        }
+        let c = Cmd::new(&self.ctx)?;
+        c.begin(false)?;
+        let r = Rec { cmds: std::slice::from_ref(&c), cur: Default::default(), p: &self.p, prof: None, labels: Default::default(), tn: 1 };
+        for l in &self.g.layers {
+            if let MixA::Delta { state, ck, .. } = &l.mix {
+                copy(&r, ck + ((self.from as usize - 1) * 32 * 128 * 128 * 4) as u64, *state, 32 * 128 * 128, false);
+            }
+        }
+        c.host_barrier().end()?;
+        c.submit_wait()?;
+        self.from = 0;
+        Ok(())
     }
 
     /// Runs a prompt in chunks of up to CHUNK tokens; returns the logits after its last token (empty with
@@ -653,6 +808,7 @@ impl Engine {
         if tokens.len() == 1 {
             return self.step(tokens[0]);
         }
+        self.settle()?;
         let top = self.g.cfg.idx_top_k / self.g.cfg.kpool;
         let tn = tokens.len().min(self.chunk);
         let bytes = PScratch::new(0, tn, self.max_ctx, top).1;
@@ -670,7 +826,7 @@ impl Engine {
             }
             self.upload_chunk(chunk);
             let (labels, parts) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), self.pos, self.pio.addr, group)?;
-            self.labels[1] = labels;
+            self.labels[NT] = labels;
             for c in &self.pcmd[..parts] {
                 c.submit(&[], &[])?;
             }
@@ -717,7 +873,7 @@ impl Engine {
     /// GPU time per kernel for the last decode step (or prefill chunk), in ms, largest first (BANANA_PROFILE=1).
     pub fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
         let Some(ts) = &self.prof else { return Ok(Vec::new()) };
-        let labels = &self.labels[prefill as usize];
+        let labels = &self.labels[if prefill { NT } else { self.last_nt - 1 }];
         let t = ts.read_ns(labels.len() as u32 + 1)?;
         let mut acc: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
         for (i, l) in labels.iter().enumerate() {
@@ -737,7 +893,7 @@ impl Engine {
         all.chunks_exact(8 * PROUTES).flat_map(|l| l[..8 * n.min(PROUTES)].to_vec()).collect()
     }
 
-    /// The 8 experts each layer chose for the last decode step.
+    /// The 8 experts each layer chose for the first token of the last decode step.
     pub fn routes(&self) -> Vec<u32> {
         self.routes.read(0, 8 * self.n_layers)
     }
@@ -753,26 +909,30 @@ impl Drop for Engine {
     }
 }
 
+/// The q4_mv pipeline for (type, mode, tokens, LDS floats).
+fn mv_pipeline(ctx: &Arc<Context>, sg: u32, (ty, mode, nt, lds): (u32, u32, u32, u32)) -> Result<Pipeline> {
+    let opts = PipelineOptions { spec: vec![ty, mode, nt, lds, 0, 0, 0, sg], subgroup_size: (sg == 32).then_some(32) };
+    Pipeline::new(ctx, "q4_mv", shaders::Q4_MV, &opts)
+}
+
 fn pipelines(ctx: &Arc<Context>, sg: u32) -> Result<Pipes> {
     let opts = |ty: u32, mode: u32| PipelineOptions {
         spec: vec![ty, mode, 0, 0, 0, 0, 0, sg],
         subgroup_size: (sg == 32).then_some(32),
     };
     let p = |name: &str, spv: &[u8]| Pipeline::new(ctx, name, spv, &opts(0, 0));
-    let mut mv = HashMap::new();
     let mut moe = HashMap::new();
     for ty in [0, 2, 3, 4, 5, 6, 7] {
-        for mode in 0..4 {
-            mv.insert((ty, mode), Pipeline::new(ctx, "q4_mv", shaders::Q4_MV, &opts(ty, mode))?);
-        }
         for mode in 0..2 {
             moe.insert((ty, mode), Pipeline::new(ctx, "q4_moe", shaders::Q4_MOE, &opts(ty, mode))?);
         }
     }
     let gemm = [0, 2, 3, 4, 5, 6, 7].into_iter().map(|ty| Ok((ty, Pipeline::new(ctx, "q4_gemm", shaders::Q4_GEMM, &opts(ty, 0))?))).collect::<Result<_>>()?;
-    let bat = (0..7).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
+    let bat = (0..8).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
     Ok(Pipes {
-        mv,
+        ctx: ctx.clone(),
+        sg,
+        mv: Default::default(),
         moe,
         gemm,
         bat,
@@ -794,7 +954,11 @@ fn pipelines(ctx: &Arc<Context>, sg: u32) -> Result<Pipes> {
 /// Everything the recordings need.
 struct Graph {
     cfg: Config,
+    /// the trunk's n_trunk layers, then the MTP block's
     layers: Vec<LayerA>,
+    n_trunk: usize,
+    mtp: Option<MtpA>,
+    dlogits: u64,
     head: Option<(HcA, Lin)>,
     s: Scratch,
     io: u64,
@@ -820,13 +984,20 @@ const HC_MIXB: usize = 3;
 const GNORM: usize = 4;
 const COMBINE_B: usize = 5;
 const TO_F16: usize = 6;
+const MTP_IN: usize = 7;
 
 /// Y[tn][ldy] (from column `col`) = A W^T for A f16 [tn][k], one q4_gemm per part of `lin`.
 fn gemm(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize) {
+    gemm_rows(r, label, lin, a, y, ldy, col, r.tn);
+}
+
+/// `gemm` for m rows of A.
+#[allow(clippy::too_many_arguments)]
+fn gemm_rows(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize, m: usize) {
     for &(ty, w, n, r0) in &lin.parts {
         let push = Push::new().u64(a).u64(w).u64(y + 4 * (col + r0) as u64).u64(0).u64(0).u64(0);
-        let push = push.u32(r.tn as u32).u32(n as u32).u32(lin.k as u32).u32(0).u32(ldy as u32).u32(0).u32(0);
-        r.go(label, &r.p.gemm[&ty], [n.div_ceil(64) as u32, r.tn.div_ceil(256) as u32, 1], push, true);
+        let push = push.u32(m as u32).u32(n as u32).u32(lin.k as u32).u32(0).u32(ldy as u32).u32(0).u32(0);
+        r.go(label, &r.p.gemm[&ty], [n.div_ceil(64) as u32, m.div_ceil(256) as u32, 1], push, true);
     }
 }
 
@@ -841,83 +1012,119 @@ const HC_UP: u32 = 2;
 const COMBINE: u32 = 3;
 
 impl Graph {
-    /// Records the decode of one token (position and inputs from `io`).
-    fn record(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>) -> Result<Vec<String>> {
+    /// Records the decode of nt tokens (position, checkpoint flag and inputs from `io`).
+    fn record(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize) -> Result<Vec<String>> {
         let cmds = std::slice::from_ref(cmd);
-        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: 1 };
+        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: nt };
         cmd.begin(true)?;
         if let Some(ts) = prof {
             cmd.reset_timestamps(ts).timestamp(ts, 0);
         }
-        let (s, io, eps) = (&self.s, self.io, self.cfg.eps);
-        let top = (self.cfg.idx_top_k / self.cfg.kpool) as u32; // pooled blocks a token attends to
-        let params = io;
-        let ff = self.cfg.n_ff_exp;
+        let (s, io) = (&self.s, self.io);
         // the 4 streams start as the embedding
-        r.go("embed", &p.bat[EMBED], [1, 1, 1], Push::new().u64(io + 256).u64(s.res).u64(0).u64(0).u64(0).f32(0.0), true);
-        for (li, l) in self.layers.iter().enumerate() {
-            if let Some(pl) = &l.ple {
-                self.mv(&r, "ple_kv", PLAIN, &pl.kv, io + 256 + 4 * D as u64, s.proj, [0; 4]);
-                let push = Push::new().u64(s.proj).u64(s.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(self.ple_ring).u64(params);
-                r.go("ple", &p.ple, [HC as u32, 1, 1], push.u64(0).u64(0).f32(eps).u32(0), true);
-            }
-            self.hc_mix(&r, &l.ahc);
-            let inject = s.lo + 256 * 4;
-            match &l.mix {
-                MixA::Delta { proj, conv, dt, a, norm, out, ring, state } => {
-                    self.mv(&r, "delta_proj", PLAIN, proj, s.x, s.proj, [0; 4]);
-                    let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(*norm).u64(*state).u64(s.mixo).u64(params).f32(eps);
-                    r.go("delta", &p.delta, [32, 1, 1], push, true);
-                    self.mv(&r, "delta_out", COMBINE, out, s.mixo, 0, [s.res, inject, self.zeros, self.one]);
-                }
-                MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
-                    self.mv(&r, "attn_proj", PLAIN, proj, s.x, s.proj, [0; 4]);
-                    let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
-                    let push = Push::new().u64(s.proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(s.qr).u64(*kc).u64(*vc).u64(s.iqr);
-                    let push = push.u64(*ikc).u64(*pooled).u64(params).f32(eps).f32(ts).u32(0);
-                    r.go("attn_prep", &p.attn_prep, [23, 1, 1], push, true);
-                    let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(params).u32(top).u32(0).u32(0);
-                    r.go("qsa_score", &p.score, [(self.max_ctx / 4).div_ceil(256) as u32, 1, 1], push, true);
-                    let push = Push::new().u64(s.scores).u64(s.sel).u64(params).u32(top).u32(0).u32(0);
-                    r.go("qsa_select", &p.select, [1, 1, 1], push, true);
-                    let push = Push::new().u64(s.qr).u64(*kc).u64(*vc).u64(s.sel).u64(s.part).u64(params).u32(top).u32(SPLITS as u32);
-                    r.go("attn", &p.attn, [16, SPLITS as u32, 1], push, true);
-                    let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0);
-                    r.go("attn_merge", &p.attn_merge, [16, 1, 1], push, true);
-                    self.mv(&r, "attn_out", COMBINE, o, s.mixo, 0, [s.res, inject, self.zeros, self.one]);
-                }
-            }
-            self.hc_mix(&r, &l.fhc);
-            // MoE: router (+ the shared expert's gate row), top 8, gate/up for the 8 and the shared expert, down
-            self.mv(&r, "router", PLAIN, &l.router, s.x, s.rl, [0; 4]);
-            let push = Push::new().u64(s.rl).u64(s.ids).u64(s.wts).u64(self.routes + 32 * li as u64);
-            r.go("topk", &p.topk, [1, 1, 1], push, true);
-            let rows_wg = |k: usize| (256 / self.sg) as usize * (self.sg as usize / (k / 64).min(self.sg as usize));
-            let gu = |ty: u32, x: u64, ids: u64, table: u64, y: u64, up: u32, ne: u32, barrier: bool| {
-                let push = Push::new().u64(x).u64(ids).u64(0).u64(table).u64(y).u32(up).u32(0).u32(D as u32).u32(ff as u32).u32(ne).u32(1);
-                r.go("moe_gate_up", &p.moe[&(ty, 0)], [ff.div_ceil(rows_wg(D)) as u32, ne, 1], push, barrier);
-            };
-            gu(l.gu_ty, s.x, s.ids, l.table, s.act, l.up_off, 8, false);
-            gu(l.sh_ty, s.x, self.zero, l.sh_table, s.act + (8 * ff * 4) as u64, l.sh_up_off, 1, true);
-            let push = Push::new().u64(s.act).u64(s.ids).u64(s.wts).u64(l.table).u64(s.moe).u32(0).u32(l.down_off).u32(ff as u32).u32(D as u32).u32(8).u32(1);
-            r.go("moe_down", &p.moe[&(l.d_ty, 1)], [(D / (256 / self.sg as usize)) as u32, 1, 1], push, true);
-            self.mv(&r, "shared_down", COMBINE, &l.sh_down, s.act + (8 * ff * 4) as u64, 0, [s.res, s.lo + 256 * 4, s.moe, s.wts + 32]);
-            if let Some(dbg) = self.debug {
-                copy(&r, s.res, dbg + (li * HC * D * 4) as u64, HC * D, true);
-            }
+        r.go("embed", &p.bat[EMBED], [nt as u32, 1, 1], Push::new().u64(io + 256).u64(s.res).u64(0).u64(0).u64(0).f32(0.0), true);
+        for (li, l) in self.layers[..self.n_trunk].iter().enumerate() {
+            self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64));
+        }
+        if self.mtp.is_some() {
+            copy(&r, s.res, s.h, nt * HC * D, false);
         }
         if let Some((h, out)) = &self.head {
-            self.hc_mix(&r, h);
-            self.mv(&r, "output", PLAIN, out, s.x, self.logits, [0; 4]);
+            self.hc_mix(&r, nt, h);
+            self.mv(&r, nt, "output", PLAIN, out, s.x, self.logits, [0; 4], [0, 0]);
         }
         cmd.host_barrier().end()?;
         Ok(r.labels.into_inner())
     }
 
+    /// Records the MTP block for nt rows (first position at io[128], embeddings at io + 256 + 8 NT D, streams h
+    /// in s.h): its last row's logits go to `dlogits`.
+    fn record_mtp(&self, cmd: &Cmd, p: &Pipes, nt: usize) -> Result<()> {
+        let m = self.mtp.as_ref().expect("no MTP block");
+        let r = Rec { cmds: std::slice::from_ref(cmd), cur: Default::default(), p, prof: None, labels: Default::default(), tn: nt };
+        let (s, io) = (&self.s, self.io);
+        cmd.begin(true)?;
+        let push = Push::new().u64(io + (256 + 8 * D * NT) as u64).u64(s.proj).u64(s.h).u64(m.norms).u64(s.h + (HC * D * 4) as u64);
+        r.go("mtp_in", &p.bat[MTP_IN], [4 * nt as u32, 1, 1], push.f32(self.cfg.eps), true);
+        gemm_rows(&r, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
+        self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None);
+        self.hc_mix(&r, nt, &m.head);
+        let (_, out) = self.head.as_ref().expect("output head");
+        self.mv(&r, 1, "mtp_output", PLAIN, out, s.x + ((nt - 1) * D * 4) as u64, self.dlogits, [0; 4], [0, 0]);
+        cmd.host_barrier().end()?;
+        Ok(())
+    }
+
+    /// Decode: one layer over the nt tokens' residual streams s.res (positions from `params`; `routes`: where
+    /// topk leaves the experts for the cache, 0 for nowhere; `dbg`: where the last token's streams go).
+    fn decode_layer(&self, r: &Rec<'_, Pipes>, nt: usize, l: &LayerA, params: u64, routes: u64, dbg: Option<u64>) {
+        let (p, s, io, eps, n32) = (r.p, &self.s, self.io, self.cfg.eps, nt as u32);
+        let top = (self.cfg.idx_top_k / self.cfg.kpool) as u32; // pooled blocks a token attends to
+        let ff = self.cfg.n_ff_exp;
+        let stride = (self.max_ctx / 4) as u32;
+        let sh_act = s.act + (NT * 8 * ff * 4) as u64; // the shared expert's activations [nt][ff], after the routed
+        if let Some(pl) = &l.ple {
+            self.mv(r, nt, "ple_kv", PLAIN, &pl.kv, io + (256 + 4 * D * NT) as u64, s.proj, [0; 4], [0, 0]);
+            let push = Push::new().u64(s.proj).u64(s.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(self.ple_ring).u64(params);
+            r.go("ple", &p.ple, [HC as u32, n32, 1], push.u64(0).u64(0).f32(eps).u32(0), true);
+        }
+        self.hc_mix(r, nt, &l.ahc);
+        let inject = s.lo + 256 * 4;
+        match &l.mix {
+            MixA::Delta { proj, conv, dt, a, norm, out, ring, state, ck } => {
+                self.mv(r, nt, "delta_proj", PLAIN, proj, s.x, s.proj, [0; 4], [0, 0]);
+                let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(*norm).u64(*state).u64(s.mixo).u64(params);
+                r.go("delta", &p.delta, [32, 1, 1], push.u64(*ck).f32(eps).u32(n32), true);
+                self.mv(r, nt, "delta_out", COMBINE, out, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+            }
+            MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
+                self.mv(r, nt, "attn_proj", PLAIN, proj, s.x, s.proj, [0; 4], [12352, 0]); // the delta net's layout
+                let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
+                let push = Push::new().u64(s.proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(s.qr).u64(*kc).u64(*vc).u64(s.iqr);
+                let push = push.u64(*ikc).u64(*pooled).u64(params).f32(eps).f32(ts);
+                if nt == 1 {
+                    r.go("attn_prep", &p.attn_prep, [23, 1, 1], push.u32(0), true);
+                } else {
+                    // a block's pooled key may need a raw key another workgroup writes: two stages
+                    r.go("attn_prep", &p.attn_prep, [23, n32, 1], push.clone().u32(1), true);
+                    r.go("attn_prep", &p.attn_prep, [1, n32, 1], push.u32(2), true);
+                }
+                let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(params).u32(top).u32(0).u32(stride);
+                r.go("qsa_score", &p.score, [stride.div_ceil(256), n32, 1], push, true);
+                let push = Push::new().u64(s.scores).u64(s.sel).u64(params).u32(top).u32(0).u32(stride);
+                r.go("qsa_select", &p.select, [n32, 1, 1], push, true);
+                let push = Push::new().u64(s.qr).u64(*kc).u64(*vc).u64(s.sel).u64(s.part).u64(params).u32(top).u32(SPLITS as u32);
+                r.go("attn", &p.attn, [16, SPLITS as u32, n32], push, true);
+                let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0);
+                r.go("attn_merge", &p.attn_merge, [16, n32, 1], push, true);
+                self.mv(r, nt, "attn_out", COMBINE, o, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+            }
+        }
+        self.hc_mix(r, nt, &l.fhc);
+        // MoE: router (+ the shared expert's gate row), top 8, gate/up for the 8 and the shared expert, down
+        self.mv(r, nt, "router", PLAIN, &l.router, s.x, s.rl, [0; 4], [0, 0]);
+        let push = Push::new().u64(s.rl).u64(s.ids).u64(s.wts).u64(routes).u32((8 * self.n_trunk) as u32);
+        r.go("topk", &p.topk, [n32, 1, 1], push, true);
+        let rows_wg = |k: usize| (256 / self.sg) as usize * (self.sg as usize / (k / 64).min(self.sg as usize));
+        let gu = |ty: u32, ids: u64, table: u64, y: u64, up: u32, ne: u32, barrier: bool| {
+            let push = Push::new().u64(s.x).u64(ids).u64(0).u64(table).u64(y).u32(up).u32(0).u32(D as u32).u32(ff as u32).u32(ne).u32(1);
+            r.go("moe_gate_up", &p.moe[&(ty, 0)], [ff.div_ceil(rows_wg(D)) as u32, ne * n32, 1], push, barrier);
+        };
+        gu(l.gu_ty, s.ids, l.table, s.act, l.up_off, 8, false);
+        gu(l.sh_ty, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
+        let push = Push::new().u64(s.act).u64(s.ids).u64(s.wts).u64(l.table).u64(s.moe).u32(0).u32(l.down_off).u32(ff as u32).u32(D as u32).u32(8).u32(1);
+        r.go("moe_down", &p.moe[&(l.d_ty, 1)], [(D / (256 / self.sg as usize)) as u32, n32, 1], push, true);
+        self.mv(r, nt, "shared_down", COMBINE, &l.sh_down, sh_act, 0, [s.res, s.lo + 256 * 4, s.moe, s.wts + 32], [D as u32, 9]);
+        if let Some(dbg) = dbg {
+            copy(r, s.res + ((nt - 1) * HC * D * 4) as u64, dbg, HC * D, true);
+        }
+    }
+
     /// Records a prefill chunk of `tn` tokens at positions pos0 .. (inputs in host memory at `pio`, see
     /// `Engine::pio`) over cmds[0 ..], LAYERS_PER_CMD layers per command buffer; returns the labels and the
-    /// number of command buffers used. Leaves every recurrent state, ring and cache as decode expects it, and the
-    /// last token's logits in `logits`.
+    /// number of command buffers used. Leaves every recurrent state, ring and cache as decode expects it (the MTP
+    /// block's too: its rows for the chunk, and the last token's streams in s.h), and the last token's logits in
+    /// `logits`.
     #[allow(clippy::too_many_arguments)]
     fn record_chunk(
         &self,
@@ -936,6 +1143,43 @@ impl Graph {
             r.cmd().reset_timestamps(ts).timestamp(ts, 0);
         }
         let (eps, t32) = (self.cfg.eps, tn as u32);
+        let bat = |label: &str, mode: usize, groups: [u32; 3], a: [u64; 5]| {
+            let push = Push::new().u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]).u64(a[4]).f32(eps);
+            r.go(label, &p.bat[mode], groups, push, true);
+        };
+        bat("to_f16", TO_F16, [t32, 1, 1], [pio + 256 + (4 * D * tn) as u64, ps.e16, 0, 0, 0]);
+        bat("embed", EMBED, [t32, 1, 1], [pio + 256, ps.res, 0, 0, 0]);
+        for (li, l) in self.layers[..self.n_trunk].iter().enumerate() {
+            if li > 0 && li % LAYERS_PER_CMD == 0 {
+                r.cmd().end()?;
+                r.cur.set(r.cur.get() + 1);
+                r.cmd().begin(false)?;
+                r.cmd().barrier();
+            }
+            self.chunk_layer(&r, l, Some(li), ps, tn, pos0, pio, group);
+        }
+        // logits of the last token, through the decode kernels
+        if let Some((h, out)) = &self.head {
+            copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.res, HC * D, true);
+            self.hc_mix(&r, 1, h);
+            self.mv(&r, 1, "output", PLAIN, out, self.s.x, self.logits, [0; 4], [0, 0]);
+        }
+        // the MTP block's rows: token t with the trunk's streams of t - 1 (of the previous chunk's last token, in
+        // s.h, for t = 0)
+        if let Some(m) = &self.mtp {
+            bat("mtp_in", MTP_IN, [4 * t32, 1, 1], [pio + 256, ps.big, self.s.h, m.norms, ps.res]);
+            copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.h, HC * D, true);
+            gemm_rows(&r, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
+            self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group);
+        }
+        r.cmd().host_barrier().end()?;
+        Ok((r.labels.take(), r.cur.get() + 1))
+    }
+
+    /// Prefill: one layer over the chunk's residual streams ps.res (`li`: its trunk index, for QWEN4_DEBUG).
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize) {
+        let (p, eps, t32) = (r.p, self.cfg.eps, tn as u32);
         let top = self.cfg.idx_top_k / self.cfg.kpool;
         let params = pio;
         let bat = |label: &str, mode: usize, groups: [u32; 3], a: [u64; 5]| {
@@ -944,108 +1188,90 @@ impl Graph {
         };
         let big = ps.big;
         let f = |n: usize| 4 * (n * tn) as u64; // byte offset of n floats per token
-        bat("to_f16", TO_F16, [t32, 1, 1], [pio + 256 + (4 * D * tn) as u64, ps.e16, 0, 0, 0]);
-        bat("embed", EMBED, [t32, 1, 1], [pio + 256, ps.res, 0, 0, 0]);
-        for (li, l) in self.layers.iter().enumerate() {
-            if li > 0 && li % LAYERS_PER_CMD == 0 {
-                r.cmd().end()?;
-                r.cur.set(r.cur.get() + 1);
-                r.cmd().begin(false)?;
-                r.cmd().barrier();
-            }
-            if let Some(pl) = &l.ple {
-                let (kv, nb) = (big, big + f(10240));
-                gemm(&r, "gemm ple_kv", &pl.kv, ps.e16, kv, 10240, 0);
-                let push = Push::new().u64(kv).u64(ps.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(self.ple_ring).u64(params);
-                let push = push.u64(nb).u64(ps.gates).f32(eps);
-                r.go("ple", &p.ple, [HC as u32, t32, 1], push.clone().u32(1), true);
-                r.go("ple", &p.ple, [HC as u32, t32, 1], push.u32(2), true);
-                for t in tn.saturating_sub(12)..tn {
-                    let slot = (pos0 + t) % 12;
-                    copy(&r, nb + (t * HC * D * 4) as u64, self.ple_ring + (slot * HC * D * 4) as u64, HC * D, t + 1 == tn);
-                }
-            }
-            self.hc_mix_chunk(&r, &l.ahc, ps, tn);
-            match &l.mix {
-                MixA::Delta { proj, conv, dt, a, norm, out, ring, state } => {
-                    let (dq, o) = (big + f(12352), big + f(12352 + 8256));
-                    gemm(&r, "gemm delta_proj", proj, ps.x16, big, 12352, 0);
-                    let push = Push::new().u64(big).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(dq).u64(params).f32(eps);
-                    r.go("delta_prep", &p.delta_prep, [64, t32, 1], push, true);
-                    // the conv ring of decode: the chunk's last 4 rows of q, k, v
-                    for t in tn.saturating_sub(4)..tn {
-                        copy(&r, big + (t * 12352 * 4) as u64, ring + (((pos0 + t) % 4) * 8192 * 4) as u64, 8192, false);
-                    }
-                    r.go("delta_scan", &p.delta_scan, [32, 1, 1], Push::new().u64(dq).u64(*state).u64(o).u32(t32), true);
-                    bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
-                    gemm(&r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
-                }
-                MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
-                    let (qr, part) = (big + f(12352), big + f(12352 + 4096));
-                    gemm(&r, "gemm attn_proj", proj, ps.x16, big, 12352, 0);
-                    let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
-                    let push = Push::new().u64(big).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(*kc).u64(*vc).u64(ps.iqr);
-                    let push = push.u64(*ikc).u64(*pooled).u64(params).f32(eps).f32(ts);
-                    r.go("attn_prep", &p.attn_prep, [23, t32, 1], push.clone().u32(1), true);
-                    r.go("attn_prep", &p.attn_prep, [1, t32, 1], push.u32(2), true);
-                    // QSA: only tokens that see more than `top` complete blocks select
-                    let first = (4 * top + 3).saturating_sub(pos0).min(tn);
-                    let stride = self.max_ctx / 4;
-                    for t0 in (first..tn).step_by(group) {
-                        let g = group.min(tn - t0) as u32;
-                        let push = Push::new().u64(ps.iqr).u64(*pooled).u64(ps.scores).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
-                        r.go("qsa_score", &p.score, [stride.div_ceil(256) as u32, g, 1], push, true);
-                        let push = Push::new().u64(ps.scores).u64(ps.sel).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
-                        r.go("qsa_select", &p.select, [g, 1, 1], push, true);
-                    }
-                    let push = Push::new().u64(qr).u64(*kc).u64(*vc).u64(ps.sel).u64(part).u64(params).u32(top as u32).u32(1);
-                    r.go("attn", &p.attn, [16, 1, t32], push, true);
-                    let push = Push::new().u64(part).u64(big).u64(ps.m16).u32(1).u32(1);
-                    r.go("attn_merge", &p.attn_merge, [16, t32, 1], push, true);
-                    gemm(&r, "gemm attn_out", o, ps.m16, ps.y, D, 0);
-                }
-            }
-            bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, 0, 0]);
-            self.hc_mix_chunk(&r, &l.fhc, ps, tn);
-            // MoE: router, top 8, grouping by expert, gate/up (routed by tile list, shared on all rows), down
-            gemm(&r, "gemm router", &l.router, ps.x16, ps.rl, 257, 0);
-            let push = Push::new().u64(ps.rl).u64(ps.ids).u64(ps.wts).u64(0);
-            r.go("topk", &p.topk, [t32, 1, 1], push, true);
-            let push = Push::new().u64(ps.ids).u64(ps.list).u64(ps.tiles).u32(8 * t32).u32(self.cfg.n_expert as u32);
-            r.go("group", &p.group, [1, 1, 1], push, true);
-            let ff = self.cfg.n_ff_exp as u32;
-            let tiles = (8 * tn / 256 + self.cfg.n_expert) as u32;
-            let ex = |a: u64, w: u64, y: u64, n: u32, k: u32, mode: u32, off: u32, listed: bool| {
-                let (table, list, tl) = if listed { (l.table, ps.list, ps.tiles) } else { (0, 0, 0) };
-                Push::new().u64(a).u64(w).u64(y).u64(table).u64(list).u64(tl).u32(t32).u32(n).u32(k).u32(mode).u32(D as u32).u32(off).u32(0)
-            };
-            let at = if l.vram { "vram" } else { "host" };
-            let push = ex(ps.x16, 0, ps.act16, 2 * ff, D as u32, 1, 0, true);
-            r.go(&format!("gemm moe_gate_up {at}"), &p.gemm[&l.gu_ty], [2 * ff / 64, tiles, 1], push, false);
-            let push = ex(ps.x16, l.sh_blob, ps.sact16, 2 * ff, D as u32, 1, 0, false);
-            r.go("gemm shared_gate_up", &p.gemm[&l.sh_ty], [2 * ff / 64, tn.div_ceil(256) as u32, 1], push, true);
-            let push = ex(ps.act16, 0, big, D as u32, ff, 2, l.down_off, true);
-            r.go(&format!("gemm moe_down {at}"), &p.gemm[&l.d_ty], [(D / 64) as u32, tiles, 1], push, false);
-            gemm(&r, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
-            bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, ps.wts, big]);
-            if let Some(dbg) = self.debug {
-                copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, dbg + (li * HC * D * 4) as u64, HC * D, true);
-                copy(&r, ps.ids + ((tn - 1) * 8 * 4) as u64, self.routes + (li * 32) as u64, 8, true);
-                if let Some(pr) = self.proutes
-                    && pos0 < PROUTES
-                {
-                    copy(&r, ps.ids, pr + ((li * PROUTES + pos0) * 32) as u64, 8 * tn.min(PROUTES - pos0), true);
-                }
+        if let Some(pl) = &l.ple {
+            let (kv, nb) = (big, big + f(10240));
+            gemm(r, "gemm ple_kv", &pl.kv, ps.e16, kv, 10240, 0);
+            let push = Push::new().u64(kv).u64(ps.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(self.ple_ring).u64(params);
+            let push = push.u64(nb).u64(ps.gates).f32(eps);
+            r.go("ple", &p.ple, [HC as u32, t32, 1], push.clone().u32(1), true);
+            r.go("ple", &p.ple, [HC as u32, t32, 1], push.u32(2), true);
+            for t in tn.saturating_sub(12)..tn {
+                let slot = (pos0 + t) % 12;
+                copy(r, nb + (t * HC * D * 4) as u64, self.ple_ring + (slot * HC * D * 4) as u64, HC * D, t + 1 == tn);
             }
         }
-        // logits of the last token, through the decode kernels
-        if let Some((h, out)) = &self.head {
-            copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.res, HC * D, true);
-            self.hc_mix(&r, h);
-            self.mv(&r, "output", PLAIN, out, self.s.x, self.logits, [0; 4]);
+        self.hc_mix_chunk(r, &l.ahc, ps, tn);
+        match &l.mix {
+            MixA::Delta { proj, conv, dt, a, norm, out, ring, state, .. } => {
+                let (dq, o) = (big + f(12352), big + f(12352 + 8256));
+                gemm(r, "gemm delta_proj", proj, ps.x16, big, 12352, 0);
+                let push = Push::new().u64(big).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(dq).u64(params).f32(eps);
+                r.go("delta_prep", &p.delta_prep, [64, t32, 1], push, true);
+                // the conv ring of decode: the chunk's last 4 rows of q, k, v
+                for t in tn.saturating_sub(4)..tn {
+                    copy(r, big + (t * 12352 * 4) as u64, ring + (((pos0 + t) % 8) * 8192 * 4) as u64, 8192, false);
+                }
+                r.go("delta_scan", &p.delta_scan, [32, 1, 1], Push::new().u64(dq).u64(*state).u64(o).u32(t32), true);
+                bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
+                gemm(r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
+            }
+            MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
+                let (qr, part) = (big + f(12352), big + f(12352 + 4096));
+                gemm(r, "gemm attn_proj", proj, ps.x16, big, 12352, 0);
+                let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
+                let push = Push::new().u64(big).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(*kc).u64(*vc).u64(ps.iqr);
+                let push = push.u64(*ikc).u64(*pooled).u64(params).f32(eps).f32(ts);
+                r.go("attn_prep", &p.attn_prep, [23, t32, 1], push.clone().u32(1), true);
+                r.go("attn_prep", &p.attn_prep, [1, t32, 1], push.u32(2), true);
+                // QSA: only tokens that see more than `top` complete blocks select
+                let first = (4 * top + 3).saturating_sub(pos0).min(tn);
+                let stride = self.max_ctx / 4;
+                for t0 in (first..tn).step_by(group) {
+                    let g = group.min(tn - t0) as u32;
+                    let push = Push::new().u64(ps.iqr).u64(*pooled).u64(ps.scores).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
+                    r.go("qsa_score", &p.score, [stride.div_ceil(256) as u32, g, 1], push, true);
+                    let push = Push::new().u64(ps.scores).u64(ps.sel).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
+                    r.go("qsa_select", &p.select, [g, 1, 1], push, true);
+                }
+                let push = Push::new().u64(qr).u64(*kc).u64(*vc).u64(ps.sel).u64(part).u64(params).u32(top as u32).u32(1);
+                r.go("attn", &p.attn, [16, 1, t32], push, true);
+                let push = Push::new().u64(part).u64(big).u64(ps.m16).u32(1).u32(1);
+                r.go("attn_merge", &p.attn_merge, [16, t32, 1], push, true);
+                gemm(r, "gemm attn_out", o, ps.m16, ps.y, D, 0);
+            }
         }
-        r.cmd().host_barrier().end()?;
-        Ok((r.labels.take(), r.cur.get() + 1))
+        bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, 0, 0]);
+        self.hc_mix_chunk(r, &l.fhc, ps, tn);
+        // MoE: router, top 8, grouping by expert, gate/up (routed by tile list, shared on all rows), down
+        gemm(r, "gemm router", &l.router, ps.x16, ps.rl, 257, 0);
+        let push = Push::new().u64(ps.rl).u64(ps.ids).u64(ps.wts).u64(0).u32(0);
+        r.go("topk", &p.topk, [t32, 1, 1], push, true);
+        let push = Push::new().u64(ps.ids).u64(ps.list).u64(ps.tiles).u32(8 * t32).u32(self.cfg.n_expert as u32);
+        r.go("group", &p.group, [1, 1, 1], push, true);
+        let ff = self.cfg.n_ff_exp as u32;
+        let tiles = (8 * tn / 256 + self.cfg.n_expert) as u32;
+        let ex = |a: u64, w: u64, y: u64, n: u32, k: u32, mode: u32, off: u32, listed: bool| {
+            let (table, list, tl) = if listed { (l.table, ps.list, ps.tiles) } else { (0, 0, 0) };
+            Push::new().u64(a).u64(w).u64(y).u64(table).u64(list).u64(tl).u32(t32).u32(n).u32(k).u32(mode).u32(D as u32).u32(off).u32(0)
+        };
+        let at = if l.vram { "vram" } else { "host" };
+        let push = ex(ps.x16, 0, ps.act16, 2 * ff, D as u32, 1, 0, true);
+        r.go(&format!("gemm moe_gate_up {at}"), &p.gemm[&l.gu_ty], [2 * ff / 64, tiles, 1], push, false);
+        let push = ex(ps.x16, l.sh_blob, ps.sact16, 2 * ff, D as u32, 1, 0, false);
+        r.go("gemm shared_gate_up", &p.gemm[&l.sh_ty], [2 * ff / 64, tn.div_ceil(256) as u32, 1], push, true);
+        let push = ex(ps.act16, 0, big, D as u32, ff, 2, l.down_off, true);
+        r.go(&format!("gemm moe_down {at}"), &p.gemm[&l.d_ty], [(D / 64) as u32, tiles, 1], push, false);
+        gemm(r, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
+        bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, ps.wts, big]);
+        if let (Some(dbg), Some(li)) = (self.debug, li) {
+            copy(r, ps.res + ((tn - 1) * HC * D * 4) as u64, dbg + (li * HC * D * 4) as u64, HC * D, true);
+            copy(r, ps.ids + ((tn - 1) * 8 * 4) as u64, self.routes + (li * 32) as u64, 8, true);
+            if let Some(pr) = self.proutes
+                && pos0 < PROUTES
+            {
+                copy(r, ps.ids, pr + ((li * PROUTES + pos0) * 32) as u64, 8 * tn.min(PROUTES - pos0), true);
+            }
+        }
     }
 
     /// Prefill: x16 = the hyper-connection mix of every token's streams (inject logits at lo [t][256..260]).
@@ -1059,8 +1285,7 @@ impl Graph {
         let (k, kl) = (HC * D, HC * D / HC_KS);
         for s in 0..HC_KS {
             let &[(ty, w, n, 0)] = &h.down.parts[..] else { unreachable!() };
-            let w = w + (s * gpu_row_bytes(GgmlType::Q8_0, kl)) as u64;
-            assert_eq!(ty, 3, "hc_down is Q8_0");
+            let w = w + (s * gpu_row_bytes(ty_of(ty), kl)) as u64; // kl columns are whole blocks in every format
             let push = Push::new().u64(ps.xn16 + (2 * s * kl) as u64).u64(w).u64(ps.lo + (4 * s * tn * 260) as u64).u64(0).u64(0).u64(0);
             let push = push.u32(tn as u32).u32(n as u32).u32(k as u32).u32(0).u32(260).u32(0).u32(kl as u32);
             r.go("gemm hc_down", &r.p.gemm[&ty], [n.div_ceil(64) as u32, tn.div_ceil(256) as u32, 1], push, s + 1 == HC_KS);
@@ -1070,18 +1295,27 @@ impl Graph {
         bat("hc_mix", HC_MIXB, [ps.res, ps.x16, ps.rinv, h.norm, ps.big]);
     }
 
-    /// x = the hyper-connection mix of the residual streams (also leaves the inject logits at lo[256..260]).
-    fn hc_mix(&self, r: &Rec<'_, Pipes>, h: &HcA) {
+    /// x = the hyper-connection mix of the residual streams of nt tokens (also leaves the inject logits at
+    /// lo[t][256..260]).
+    fn hc_mix(&self, r: &Rec<'_, Pipes>, nt: usize, h: &HcA) {
         let s = &self.s;
-        self.mv(r, "hc_down", HC_DOWN, &h.down, s.res, s.lo, [h.norm, s.rinv, 0, 0]);
-        self.mv(r, "hc_up", HC_UP, &h.up, s.lo, s.x, [s.res, h.norm, s.rinv, 0]);
+        self.mv(r, nt, "hc_down", HC_DOWN, &h.down, s.res, s.lo, [h.norm, s.rinv, 0, 0], [0, 0]);
+        self.mv(r, nt, "hc_up", HC_UP, &h.up, s.lo, s.x, [s.res, h.norm, s.rinv, 0], [0, 0]);
     }
 
-    /// One q4_mv dispatch per part of `lin` (part rows land at y + first row).
+    /// One q4_mv dispatch per part of `lin` for nt tokens (part rows land at y[t] + first row); `st` = the
+    /// per-token strides of a2 and a3 in combine mode, in plain mode st[0] = y's (0: the matrix's rows).
     #[allow(clippy::too_many_arguments)]
-    fn mv(&self, r: &Rec<'_, Pipes>, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4]) {
+    fn mv(&self, r: &Rec<'_, Pipes>, nt: usize, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4], st: [u32; 2]) {
         let sg = self.sg as usize;
         assert!(mode == PLAIN || lin.parts.len() == 1, "{label}: only plain products take mixed formats");
+        let ks = match mode {
+            HC_DOWN => D,
+            HC_UP => 256,
+            _ => lin.k,
+        };
+        let lds = [2080, 4160, 8320].into_iter().find(|&n| n >= nt * (ks + ks / 64)).unwrap_or_else(|| panic!("{label}: {nt} x {ks} floats do not fit q4_mv's LDS"));
+        let ys = if st[0] > 0 { st[0] } else { lin.parts.iter().map(|p| p.2).sum::<usize>() as u32 }; // plain
         for &(ty, w, n, r0) in &lin.parts {
             let ntask = if mode == HC_DOWN { D / 64 } else { lin.k / 64 }; // hc down: split by stream
             let tpr = (if mode == HC_UP { sg / 4 } else { sg }).min(ntask);
@@ -1089,8 +1323,11 @@ impl Graph {
             let rows = (n / (per * 256)).clamp(1, 8);
             let push = Push::new().u64(w).u64(x).u64(y + 4 * r0 as u64).u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]);
             let push = push.u32(n as u32).u32(lin.k as u32).u32(rows as u32).u32(D as u32).u32(256).f32(self.cfg.eps);
+            let push = push.u32(st[0]).u32(st[1]).u32(ys);
             let gy = if mode == HC_DOWN { HC as u32 } else { 1 };
-            r.go(label, &r.p.mv[&(ty, mode)], [n.div_ceil(per * rows) as u32, gy, 1], push, true);
+            let key = (ty, mode, nt as u32, lds as u32);
+            let pl = r.p.mv.borrow_mut().entry(key).or_insert_with(|| Arc::new(mv_pipeline(&r.p.ctx, r.p.sg, key).expect("q4_mv pipeline"))).clone();
+            r.go(label, &pl, [n.div_ceil(per * rows) as u32, gy, 1], push, true);
         }
     }
 }
@@ -1125,8 +1362,7 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>>
 pub fn matvec(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>> {
     let ctx = Arc::new(Context::new(false)?);
     let sg = if ctx.is_cpu() { 8 } else { 32 };
-    let opts = PipelineOptions { spec: vec![ty_id(t.ty)?, PLAIN, 0, 0, 0, 0, 0, sg], subgroup_size: (sg == 32).then_some(32) };
-    let pl = Pipeline::new(&ctx, "q4_mv", shaders::Q4_MV, &opts)?;
+    let pl = mv_pipeline(&ctx, sg, (ty_id(t.ty)?, PLAIN, 1, 8320))?;
     let mut b = Vec::new();
     gpu_rows(t, r0, n, &mut b);
     let wb = Buffer::new(&ctx, b.len() as u64, Mem::Upload)?;
@@ -1136,7 +1372,7 @@ pub fn matvec(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>> {
     let yb = Buffer::new(&ctx, 4 * n as u64, Mem::Readback)?;
     let per = (256 / sg as usize) * (sg as usize / (t.cols() / 64).min(sg as usize));
     let push = Push::new().u64(wb.addr).u64(xb.addr).u64(yb.addr).u64(0).u64(0).u64(0).u64(0);
-    let push = push.u32(n as u32).u32(t.cols() as u32).u32(1).u32(D as u32).u32(256).f32(1e-6);
+    let push = push.u32(n as u32).u32(t.cols() as u32).u32(1).u32(D as u32).u32(256).f32(1e-6).u32(0).u32(0).u32(n as u32);
     let cmd = Cmd::new(&ctx)?;
     cmd.begin(false)?;
     cmd.dispatch(&pl, [n.div_ceil(per) as u32, 1, 1], &push.0).host_barrier().end()?;

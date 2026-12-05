@@ -1,13 +1,13 @@
 #version 460
 // Qwen4 router: p = softmax(logits[0..256]); the 8 largest (ties: lower index), weights p / sum of the 8
 // (at least 2^-14). Also the shared expert's gate sigmoid(logits[256]) as wts[8]. ids are copied to `routes`
-// (host-visible, for the expert cache; decode only). A workgroup per token t (logits [t][257], ids [t][8], wts
+// (host-visible, for the expert cache; decode only: token t's at routes[t rs ..]). A workgroup per token t (logits [t][257], ids [t][8], wts
 // [t][9]), a thread per expert.
 #extension GL_GOOGLE_include_directive : require
 #define WG_REDUCE
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { uint64_t logits; uint64_t ids; uint64_t wts; uint64_t routes; } p;
+layout(push_constant) uniform P { uint64_t logits; uint64_t ids; uint64_t wts; uint64_t routes; uint rs; } p;
 shared float bv[32];
 shared uint bi[32], sel[8];
 shared float selp[8];
@@ -41,7 +41,7 @@ void main() {
         for (uint r = 0u; r < 8u; r++) {
             RwU32(p.ids).v[tok * 8u + r] = sel[r];
             F32(p.wts).v[tok * 9u + r] = selp[r] / sum;
-            if (p.routes != 0ul) RwU32(p.routes).v[r] = sel[r];
+            if (p.routes != 0ul) RwU32(p.routes).v[tok * p.rs + r] = sel[r];
         }
         F32(p.wts).v[tok * 9u + 8u] = sigmoid(lg.v[256]);
     }

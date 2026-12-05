@@ -287,7 +287,7 @@ Still not covered: the ViT math (HF `Inkling2` vision tower, dumped in M0) and D
 ```
 crates/
   model/       config, weight file format, forward-pass definition shared by CPU and GPU paths
-  cpu-ref/     slow f32 reference engine, golden-test harness, routing statistics
+  cpu-ref/     slow f32 Qwen4 reference (test oracle); the Inkling one was removed, `gpu-golden` checks Inkling against the HF dumps
   cpu-experts/ AVX-512 NVFP4/MXFP8 expert kernels and the spinning worker pool
   vk/          device, memory (sparse buffers, host-visible regions), pipelines, command recording
   shaders/     GLSL compute shaders, built to SPIR-V by build.rs

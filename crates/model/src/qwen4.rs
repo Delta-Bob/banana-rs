@@ -232,6 +232,20 @@ pub struct Layer {
     pub sh_down: Tensor,
 }
 
+/// The multi-token-prediction block (`blk.{n_layer}`, an attention layer): its row at position p takes the
+/// embedding of token p and the trunk's residual streams h at p - 1 (zero at p = 0); stream s starts as
+/// `eh_proj [rms(e) enorm | rms(h_s) hnorm_s]`. After the layer, its own output mixer and the shared `output`
+/// give logits for token p + 1.
+pub struct Mtp {
+    pub layer: Layer,
+    /// `[n_embd, 2 n_embd]`
+    pub eh_proj: Tensor,
+    pub enorm: Vec<f32>,
+    /// `[hc, n_embd]`
+    pub hnorm: Vec<f32>,
+    pub head_hc: Hc,
+}
+
 pub struct Weights {
     pub cfg: Config,
     pub gguf: Gguf,
@@ -240,6 +254,7 @@ pub struct Weights {
     pub head_hc: Hc,
     pub ple_table: Option<Tensor>,
     pub layers: Vec<Layer>,
+    pub mtp: Option<Mtp>,
 }
 
 /// All values of a (small) tensor as f32.
@@ -264,7 +279,21 @@ impl Weights {
         let cfg = Config::from_gguf(&g)?;
         let layers = (0..cfg.n_layer).map(|i| load_layer(&g, &cfg, i).with_context(|| format!("layer {i}"))).collect::<Result<_>>()?;
         let t = |n: &str| g.get(n).cloned();
+        let n = cfg.n_layer;
+        let mtp = if g.has(&format!("blk.{n}.nextn.eh_proj.weight")) {
+            let m = |s: &str| t(&format!("blk.{n}.nextn.{s}.weight"));
+            Some(Mtp {
+                layer: load_layer(&g, &cfg, n).context("MTP layer")?,
+                eh_proj: m("eh_proj")?,
+                enorm: to_f32(&m("enorm")?),
+                hnorm: to_f32(&m("hnorm")?),
+                head_hc: Hc { norm: to_f32(&m("hc_head_norm")?), down: m("hc_head_down")?, up: m("hc_head_up")? },
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            mtp,
             tok_embd: t("token_embd.weight")?,
             output: t("output.weight").or_else(|_| t("token_embd.weight"))?,
             head_hc: Hc {
@@ -288,7 +317,7 @@ fn load_layer(g: &Gguf, c: &Config, i: usize) -> Result<Layer> {
         ensure!(down.rows() == c.hc_rank + c.hc && down.cols() == c.hc * c.n_embd, "hc_{w}_down_inject shape");
         Ok(Hc { norm: v(&format!("hc_{w}_norm.weight"))?, down, up: t(&format!("hc_{w}_up.weight"))? })
     };
-    let mixer = if c.recurrent[i] {
+    let mixer = if c.recurrent.get(i) == Some(&true) {
         let qkvz = t("attn_qkv_gate.weight").context("only the merged qkv|gate weight is supported")?;
         ensure!(qkvz.rows() == c.ssm_conv_dim() + c.ssm_inner(), "attn_qkv_gate shape");
         let beta_alpha = t("ssm_beta_alpha.weight").context("only the merged beta|alpha weight is supported")?;

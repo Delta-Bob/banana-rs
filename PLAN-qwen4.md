@@ -14,14 +14,15 @@ tokenizer and template code, the CPU ops, the CLI.
   byte-identically to llama-server's `/apply-template` (7 conversations incl. tools, tool calls, reasoning;
   `ref/qwen4_template_cases.py`); minijinja got a `dict.get` method.
 - **Q3 done (to 2k tokens):** `cpu_ref::qwen4`, the f32 reference. Against llama.cpp (CPU, same GGUF, 3 x 512
-  tokens, `qwen4-kl`): perplexity 2.609/2.921/2.929 vs llama.cpp 2.632/2.915/2.939; mean KL 0.043-0.052,
+  tokens, `qwen4-kl`, since removed): perplexity 2.609/2.921/2.929 vs llama.cpp 2.632/2.915/2.939; mean KL 0.043-0.052,
   top-1 94-96%. That is the noise floor: our own f32 run vs our run with llama.cpp's activation rounding
   emulated (`QWEN4_GGML_ACT=1`) differs by KL 0.026-0.047, top-1 94-95%. This Q4 model is that sensitive to
   rounding. Ablations (GQA mapping, RoPE pairing, delta-net head mapping, PLE off) are all far worse (KL 0.25-6).
   - **Not yet checked:** contexts past 2051 tokens, where QSA really selects (below that it is dense
     attention). A 4k llama.cpp CPU reference run was OOM-killed (perplexity keeps all 4k x 248k logits) while
     llama-server held RAM; rerun it with the server stopped.
-  - `banana run --cpu -m <first .gguf part>` works end to end (~2 tok/s).
+  - Now only the GPU tests' oracle (`crates/cpu-ref`): `banana run --cpu`, the Inkling CPU reference and its tools
+    were removed once the GPU paths had passed them.
 - **Q4 done:** GPU decode (`engine::qwen4` + `q4*.glsl`). On the RX 9070 every layer's residual matches
   `cpu_ref::qwen4` to 1e-6 before the first attention layer and ~1e-4 after (f16 KV); `crates/engine/tests/
   qwen4_gpu.rs` also checks every weight format through the matvec kernel (rel 1e-7). Runs on lavapipe too
@@ -81,6 +82,17 @@ tokenizer and template code, the CPU ops, the CLI.
   `gated = value * gate`; a depthwise conv with dilation 3 (4 taps) over `rms(gated) g_c`, SiLU;
   `res += gated + conv`.
 - **MTP head** (one extra QSA layer, `blk.40`): for speculative decoding later.
+- **Q7 done: MTP speculative decoding (greedy, 1 draft).** `banana run` drafts with the MTP block and checks
+  token + draft in one 2-token `verify` (the decode graph on nt = 2: weights read once, per-token arithmetic as
+  for 1, so logits are bit-identical to steps; a wrong draft is rewound: the delta nets resume from a state
+  checkpoint written after token 0, conv rings are 8 rows). `--no-spec` turns it off. Same output byte for byte.
+  - MTP row p = token p + the trunk's final streams at p - 1 (zeros at 0), its own head mixer, the shared output.
+    Prefill also runs it over the prompt (fills its KV). GPU vs `cpu_ref::qwen4::mtp_forward`: 2e-4 rel via decode;
+    prefill-built rows drift like the trunk's own prefill-vs-decode logits (KL ~1e-3–1e-2, f16 GEMMs + routing ties).
+  - step 10.2 ms, verify of 2 14.2 ms. Warm cache, 400 tokens, effort off: code 92.5 -> 113.5 tok/s (92% drafts
+    held), explanation 96.3 -> 113.6 (85%), story 97.6 -> 99.4 (58%).
+  - Specializing q4_mv on nt and its LDS size (occupancy) also took plain decode from 90–92 to 96–99 tok/s.
+  - Next: GPU argmax so verify + draft chain in one submit; k = 4096 matvecs at nt = 2 (8320-float LDS, low occupancy).
 
 ## GPU design (RX 9070: wave32, 64 KiB LDS, 64 MiB Infinity Cache, ~640 GB/s, 16 GiB)
 
@@ -128,4 +140,4 @@ latency).
 | Q4 | GPU decode v1 | every layer's residual matches `cpu_ref::qwen4` (rel < 1e-4) — **done** |
 | Q5 | GPU prefill (f16 WMMA; int8 later) | matches the f16-rounded CPU reference; chunking-invariant — **done** |
 | Q6 | long context: fp8 KV, QSA select kernels at 262k, expert-cache tuning | needle tests |
-| Q7 | MTP speculative decoding | same greedy output; speedup measured |
+| Q7 | MTP speculative decoding | same greedy output; speedup measured — **done** |
