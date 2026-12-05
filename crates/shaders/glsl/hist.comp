@@ -1,0 +1,22 @@
+#version 460
+// Advances a conv history [3][n] (oldest first) past T inputs: x_t = sum_j src[t*stride + j*pstride + c] (parts
+// terms). Grid: n / 256.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t hist; uint n; uint stride; uint parts; uint pstride; uint tn; } p;
+
+float ext(uint i, uint c) { // [h0, h1, h2, x_0, .., x_{T-1}]
+    if (i < 3u) return F32(p.hist).v[i * p.n + c];
+    float x = 0.0;
+    for (uint j = 0u; j < p.parts; j++) x += F32(p.src).v[(i - 3u) * p.stride + j * p.pstride + c];
+    return x;
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.n) return;
+    float a = ext(p.tn, c), b = ext(p.tn + 1u, c), d = ext(p.tn + 2u, c);
+    F32 h = F32(p.hist);
+    h.v[c] = a; h.v[p.n + c] = b; h.v[2u * p.n + c] = d;
+}

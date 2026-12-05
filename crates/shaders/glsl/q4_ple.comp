@@ -1,0 +1,74 @@
+#version 460
+// Qwen4 PLE n-gram embedding, a workgroup per (hyper-connection stream s, token t at pos = params[0] + t). From kv
+// [t][key 4 x 2048 | value 2048] (the projections of the 16 gathered table rows):
+//   score = rms(key_s) g_k · rms(res_s) g_q / sqrt(2048); gate = sigmoid(sign(score) sqrt(max(|score|, 1e-6)))
+//   gated = value * gate; n = rms(gated) g_c; res_s += gated + silu(conv(n))
+// conv: depthwise, 4 taps dilated by 3 (taps at pos - 9, -6, -3, pos), over a ring of 12 rows [12][4 x 2048].
+// Stage 0 (decode, one token) does it all. Prefill: stage 1 writes n to nb [t][4 x 2048] and the gates to
+// gates [t][4]; stage 2 convolves (taps inside the chunk from nb, earlier ones from the ring) and updates res
+// [t][4 x 2048]; the host then copies the chunk's last 12 rows of nb into the ring.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t kv; uint64_t res; uint64_t gk; uint64_t gq; uint64_t gc; uint64_t conv_w; uint64_t ring; uint64_t params;
+    uint64_t nb; uint64_t gates; float eps; uint stage;
+} p;
+
+const uint D = 2048u;
+
+void main() {
+    uint s = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.y, pos0 = RwU32(p.params).v[0], pos = pos0 + tok;
+    F32 kv = F32(p.kv + uint64_t(tok * 5u * D) * 4ul), res = F32(p.res + uint64_t(tok * 4u * D) * 4ul), ring = F32(p.ring);
+    F32 nb = F32(p.nb);
+    float hid[8], gated[8], gate;
+    for (uint m = 0u; m < 8u; m++) hid[m] = res.v[s * D + t + 256u * m];
+    if (p.stage != 2u) {
+        float key[8], kk = 0.0, hh = 0.0;
+        for (uint m = 0u; m < 8u; m++) {
+            key[m] = kv.v[s * D + t + 256u * m];
+            kk += key[m] * key[m]; hh += hid[m] * hid[m];
+        }
+        float rk = inversesqrt(wg_sum(kk) / float(D) + p.eps), rh = inversesqrt(wg_sum(hh) / float(D) + p.eps);
+        float dp = 0.0;
+        for (uint m = 0u; m < 8u; m++) {
+            uint c = s * D + t + 256u * m;
+            dp += key[m] * rk * F32(p.gk).v[c] * (hid[m] * rh * F32(p.gq).v[c]);
+        }
+        float sc = wg_sum(dp) / sqrt(float(D));
+        gate = sigmoid(sign(sc) * sqrt(max(abs(sc), 1e-6)));
+    } else {
+        gate = F32(p.gates).v[tok * 4u + s];
+    }
+    float gg = 0.0;
+    for (uint m = 0u; m < 8u; m++) { gated[m] = kv.v[4u * D + t + 256u * m] * gate; gg += gated[m] * gated[m]; }
+    if (p.stage == 1u) {
+        float rg = inversesqrt(wg_sum(gg) / float(D) + p.eps);
+        for (uint m = 0u; m < 8u; m++) {
+            uint c = s * D + t + 256u * m;
+            nb.v[tok * 4u * D + c] = gated[m] * rg * F32(p.gc).v[c];
+        }
+        if (t == 0u) F32(p.gates).v[tok * 4u + s] = gate;
+        return;
+    }
+    float rg = p.stage == 0u ? inversesqrt(wg_sum(gg) / float(D) + p.eps) : 0.0;
+    for (uint m = 0u; m < 8u; m++) {
+        uint c = s * D + t + 256u * m;
+        float n;
+        if (p.stage == 0u) {
+            n = gated[m] * rg * F32(p.gc).v[c];
+            ring.v[(pos % 12u) * 4u * D + c] = n;
+        } else {
+            n = nb.v[tok * 4u * D + c];
+        }
+        vec4 w = V4(p.conv_w).v[c];
+        float acc = w.w * n;
+        // taps pos - 9, -6, -3: in this chunk (prefill) or in the ring (never-written slots are zero)
+        [[unroll]] for (uint j = 1u; j <= 3u; j++) {
+            float x = p.stage == 2u && tok >= 3u * j ? nb.v[(tok - 3u * j) * 4u * D + c] : ring.v[((pos + 12u - 3u * j) % 12u) * 4u * D + c];
+            acc += (j == 3u ? w.x : j == 2u ? w.y : w.z) * x;
+        }
+        res.v[c] = hid[m] + gated[m] + acc / (1.0 + exp(-acc));
+    }
+}

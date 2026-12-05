@@ -1,0 +1,54 @@
+#version 460
+// Qwen4 experts (TY = the format of the matrices used). An expert is a blob [gate rows | up rows | down rows] at
+// table[id] (VRAM, or host memory read over PCIe: same bytes either way).
+//  MODE 0 gate/up: act[e][i] = silu(G_e[i]·x) (U_e[i]·x) for expert id = ids[e], e = workgroup y; x [k]
+//  MODE 1 down:    y[r] = sum_e wts[e] (D_e[r]·act_e) over the ne experts, act [ne][k]. Lane cluster c of a
+//                  row does experts c, c + sg/tpr, ...; one subgroup sum, so the order is fixed.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+shared float xs[4160];
+#define XS(i) xs[XP(i)]
+#include "q4.glsl"
+layout(constant_id = 1) const uint MODE = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t x; uint64_t ids; uint64_t wts; uint64_t table; uint64_t y; uint up; uint down; uint k; uint n; uint ne; uint rows;
+} p;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint nx = MODE == 0u ? p.k : p.ne * p.k;
+    for (uint i = tid; i < nx; i += 256u) XS(i) = F32(p.x).v[i];
+    barrier();
+    uint ntask = p.k / 64u, tpr = min(gl_SubgroupSize, ntask), rpp = gl_SubgroupSize / tpr, passes = ntask / tpr;
+    uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;
+    uint64_t rb = row_bytes(p.k);
+    for (uint rr = 0u; rr < p.rows; rr++) {
+        if (MODE == 0u) {
+            uint e = gl_WorkGroupID.y, i = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
+            uint64_t base = U64(p.table).v[RwU32(p.ids).v[e]];
+            float g = 0.0, u = 0.0;
+            if (i < p.n) {
+                for (uint q = 0u; q < passes; q++) {
+                    g += dot64(base + uint64_t(i) * rb, tl + q * tpr, 0u);
+                    u += dot64(base + p.up + uint64_t(i) * rb, tl + q * tpr, 0u);
+                }
+            }
+            for (uint o = tpr / 2u; o >= 1u; o >>= 1) { g += subgroupShuffleXor(g, o); u += subgroupShuffleXor(u, o); }
+            if (i < p.n && tl == 0u) F32(p.y).v[e * p.n + i] = g / (1.0 + exp(-g)) * u;
+        } else {
+            uint r = (gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID;
+            float acc = 0.0;
+            if (r < p.n) {
+                for (uint e = sub; e < p.ne; e += rpp) {
+                    uint64_t row = U64(p.table).v[RwU32(p.ids).v[e]] + p.down + uint64_t(r) * rb;
+                    float a = 0.0;
+                    for (uint q = 0u; q < passes; q++) a += dot64(row, tl + q * tpr, e * p.k);
+                    acc += F32(p.wts).v[e] * a;
+                }
+            }
+            acc = subgroupAdd(acc);
+            if (r < p.n && lane == 0u) F32(p.y).v[r] = acc;
+        }
+    }
+}

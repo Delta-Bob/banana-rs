@@ -1,0 +1,26 @@
+#version 460
+// Qwen4: merges q4_attn's split partials for head h and applies the output gate: out[h] = softmax-weighted V *
+// sigmoid(gate_h), gate_h = proj[h * 512 + 256 ..]. Workgroup (h, token t): part [t][16][splits][258], proj [t][12352],
+// out [t][4096], f32 (decode) or f16 (half != 0, a prefill GEMM input). A thread per dim.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t part; uint64_t proj; uint64_t dst; uint splits; uint half_; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
+    F32 pt = F32(p.part + uint64_t((tok * 16u + h) * p.splits * 258u) * 4ul);
+    float M = -1e30;
+    for (uint s = 0u; s < p.splits; s++) M = max(M, pt.v[s * 258u]);
+    float L = 0.0, o = 0.0;
+    for (uint s = 0u; s < p.splits; s++) {
+        float f = exp(pt.v[s * 258u] - M);
+        L += f * pt.v[s * 258u + 1u];
+        o += f * pt.v[s * 258u + 2u + t];
+    }
+    float v = o / L * sigmoid(F32(p.proj).v[tok * 12352u + h * 512u + 256u + t]);
+    if (p.half_ != 0u) H16(p.dst).v[tok * 4096u + h * 256u + t] = float16_t(rne16(v));
+    else F32(p.dst).v[tok * 4096u + h * 256u + t] = v;
+}

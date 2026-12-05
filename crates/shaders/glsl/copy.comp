@@ -1,0 +1,11 @@
+#version 460
+// dst[i] = src[i] for n floats (works on any device address: VRAM or host memory).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint n; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) F32(p.dst).v[i] = F32(p.src).v[i];
+}

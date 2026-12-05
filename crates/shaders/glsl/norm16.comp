@@ -1,0 +1,22 @@
+#version 460
+// Prefill GEMM input: out[t] = bf16(rms(x[t]) * nw) (norm != 0) or bf16(x[t]), rows of k (<= 3072). Grid: T.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_bfloat16 : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t nw; uint64_t out_; uint k; uint norm; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer BF { bfloat16_t v[]; };
+
+void main() {
+    uint t = gl_WorkGroupID.x, i0 = gl_LocalInvocationID.x;
+    F32 x = F32(p.x + uint64_t(t * p.k) * 4ul);
+    float r = 1.0;
+    if (p.norm != 0u) {
+        float ss = 0.0;
+        for (uint i = i0; i < p.k; i += 256u) ss += x.v[i] * x.v[i];
+        r = inversesqrt(wg_sum(ss) / float(p.k) + 1e-6);
+    }
+    BF o = BF(p.out_ + uint64_t(t * p.k) * 2ul);
+    for (uint i = i0; i < p.k; i += 256u) o.v[i] = bfloat16_t(p.norm != 0u ? x.v[i] * r * F32(p.nw).v[i] : x.v[i]);
+}

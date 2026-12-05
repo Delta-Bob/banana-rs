@@ -1,0 +1,41 @@
+#version 460
+// y[n] = W[n,:]·x', W bf16 [N, K] (K % 8 == 0, K <= 3072), x' = x, or rms(x) * nw when norm != 0. One row per
+// subgroup. Epilogue: cap > 0: cap*tanh(y/cap); cv.dst != 0: the residual conv (conv_out) instead of y.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t w; uint64_t x; uint64_t y; uint64_t nw; Conv cv; uint n; uint k; float cap; uint norm; } p;
+shared vec4 xs[768];
+
+void main() {
+    V4 xg = V4(p.x);
+    bool st = p.norm != 0u;
+    if (st) {
+        uint t = gl_LocalInvocationID.x, k4 = p.k / 4u;
+        float ss = 0.0;
+        for (uint i = t; i < k4; i += 256u) { vec4 v = xg.v[i]; ss += dot(v, v); }
+        float r = inversesqrt(wg_sum(ss) / float(p.k) + 1e-6);
+        for (uint i = t; i < k4; i += 256u) xs[i] = xg.v[i] * r * V4(p.nw).v[i];
+        barrier();
+    }
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.n) return;
+    RoVec4 w = RoVec4(p.w + uint64_t(row) * uint64_t(p.k) * 2ul);
+    uint k8 = p.k / 8u;
+    float acc = 0.0;
+    [[unroll]] for (uint j = 0u; j < 12u; j++) {
+        uint i = gl_SubgroupInvocationID + 32u * j;
+        if (i < k8) {
+            uvec4 q = w.v[i];
+            vec4 a = st ? xs[2u * i] : xg.v[2u * i], b = st ? xs[2u * i + 1u] : xg.v[2u * i + 1u];
+            acc += bf_lo(q.x) * a.x + bf_hi(q.x) * a.y + bf_lo(q.y) * a.z + bf_hi(q.y) * a.w
+                 + bf_lo(q.z) * b.x + bf_hi(q.z) * b.y + bf_lo(q.w) * b.z + bf_hi(q.w) * b.w;
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        if (p.cv.dst != 0ul) conv_out(p.cv, row, acc);
+        else F32(p.y).v[row] = p.cap > 0.0 ? softcap(acc, p.cap) : acc;
+    }
+}

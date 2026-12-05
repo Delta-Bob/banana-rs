@@ -1,0 +1,37 @@
+#version 460
+// Router: scores = sigmoid(logits), pick the top 8 by score + bias (ties: lower index), weights = 8 * s / sum(s).
+// One subgroup per token (workgroup x); lane l owns experts l, l+32, l+64, l+96.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P { uint64_t logits; uint64_t bias; uint64_t ids; uint64_t wts; float scale; } p;
+
+void main() {
+    uint l = gl_SubgroupInvocationID, t = gl_WorkGroupID.x;
+    float s[4], key[4];
+    for (uint k = 0u; k < 4u; k++) {
+        uint e = l + 32u * k;
+        s[k] = sigmoid(F32(p.logits).v[t * 128u + e]);
+        key[k] = s[k] + F32(p.bias).v[e];
+    }
+    float sel[8];
+    uint ids[8];
+    float sum = 0.0;
+    for (uint r = 0u; r < 8u; r++) {
+        float best = key[0]; uint bi = l;
+        for (uint k = 1u; k < 4u; k++) if (key[k] > best) { best = key[k]; bi = l + 32u * k; }
+        float m = subgroupMax(best);
+        uint win = subgroupMin(best == m ? bi : 1000u);
+        float sw = 0.0;
+        for (uint k = 0u; k < 4u; k++) if (l + 32u * k == win) { sw = s[k]; key[k] = -1.0 / 0.0; }
+        sel[r] = subgroupMax(sw);
+        ids[r] = win;
+        sum += sel[r];
+    }
+    if (l < 8u) {
+        float v = 0.0; uint id = 0u;
+        for (uint r = 0u; r < 8u; r++) if (r == l) { v = sel[r]; id = ids[r]; }
+        RwU32(p.ids).v[t * 8u + l] = id;
+        F32(p.wts).v[t * 8u + l] = v / (sum + 1e-20) * p.scale;
+    }
+}

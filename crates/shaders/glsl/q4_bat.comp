@@ -1,0 +1,84 @@
+#version 460
+// Qwen4 prefill pointwise steps around the GEMMs, a workgroup per token t (y for modes 3-5, x otherwise). res is
+// [t][4][2048] (the 4 hyper-connection streams), f16 outputs are GEMM inputs. MODE:
+//  0 embed:   res[t][s] = emb[t] (a)                                   -> b = res
+//  1 hc norm: xn_s = res_s / rms(res_s) * g_s; b = f16 xn [t][8192]; c = 1/rms [t][4]      (a = res, d = g)
+//  2 hc lo:   lo = W_down xn as the sum of c split-K partials [c][t][260] (a; partial stride d floats): b = f16
+//             silu(lo / 4) [t][256]; partial 0 becomes lo, with lo[256..260] / 4 (the inject logits)
+//  3 hc mix:  b = f16 mean_s xn_s sigmoid(gate_s) [t][2048]   (a = res, c = rinv, d = g, e = gate [t][8192])
+//  4 gnorm:   delta-net head h (x, 2 per workgroup): b = f16 rms(o_h) * norm * sigmoid(z_h) [t][4096]
+//             (a = o [t][4096], d = norm, e = proj [t][12352] (z at 8192))
+//  5 combine: v = y [t][2048] (a) (+ the MoE: v = v * wts[t][8] + sum_s wts[t][s] parts[8t + s] with d = wts [t][9],
+//             e = parts, when d != 0); res_s += 2 sigmoid(inject_s) v (b = res, c = lo [t][260])
+//  6 to f16:  b = f16 a, rows of 2048
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(constant_id = 1) const uint MODE = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t b; uint64_t c; uint64_t d; uint64_t e; float eps; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+shared float hs[8];
+const uint D = 2048u;
+
+float silu(float v) { return v / (1.0 + exp(-v)); }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        uint tok = gl_WorkGroupID.x;
+        for (uint i = t; i < 4u * D; i += 256u) F32(p.b).v[tok * 4u * D + i] = F32(p.a).v[tok * D + (i & (D - 1u))];
+    } else if (MODE == 1u) {
+        uint tok = gl_WorkGroupID.x;
+        F32 res = F32(p.a + uint64_t(tok * 4u * D) * 4ul);
+        float ss[4] = float[](0.0, 0.0, 0.0, 0.0);
+        for (uint i = t; i < 4u * D; i += 256u) { float v = res.v[i]; ss[i / D] += v * v; }
+        float r[4];
+        for (uint s = 0u; s < 4u; s++) r[s] = inversesqrt(wg_sum(ss[s]) / float(D) + p.eps);
+        for (uint i = t; i < 4u * D; i += 256u) H16(p.b).v[tok * 4u * D + i] = float16_t(rne16(res.v[i] * r[i / D] * F32(p.d).v[i]));
+        if (t < 4u) F32(p.c).v[tok * 4u + t] = r[t];
+    } else if (MODE == 2u) {
+        uint tok = gl_WorkGroupID.x;
+        F32 lo = F32(p.a + uint64_t(tok * 260u) * 4ul);
+        for (uint i = t; i < 260u; i += 256u) {
+            float v = 0.0;
+            for (uint s = 0u; s < uint(p.c); s++) v += lo.v[s * uint(p.d) + i];
+            if (i < 256u) H16(p.b).v[tok * 256u + i] = float16_t(rne16(silu(v * 0.25)));
+            else lo.v[i] = v * 0.25;
+        }
+    } else if (MODE == 3u) {
+        uint tok = gl_WorkGroupID.x;
+        F32 res = F32(p.a + uint64_t(tok * 4u * D) * 4ul), gate = F32(p.e + uint64_t(tok * 4u * D) * 4ul);
+        vec4 r = V4(p.c).v[tok];
+        for (uint i = t; i < D; i += 256u) {
+            float acc = 0.0;
+            for (uint s = 0u; s < 4u; s++) acc += res.v[s * D + i] * r[s] * F32(p.d).v[s * D + i] * sigmoid(gate.v[s * D + i]);
+            H16(p.b).v[tok * D + i] = float16_t(rne16(acc * 0.25));
+        }
+    } else if (MODE == 4u) {
+        uint tok = gl_WorkGroupID.y, h = 2u * gl_WorkGroupID.x + (t >> 7), j = t & 127u;
+        float o = F32(p.a).v[tok * 4096u + h * 128u + j];
+        float ss = subgroupAdd(o * o);
+        if (subgroupElect()) hs[gl_SubgroupID] = ss;
+        barrier();
+        uint q = (t >> 7) * (gl_NumSubgroups / 2u);
+        ss = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups / 2u; s++) ss += hs[q + s];
+        float y = o * inversesqrt(ss / 128.0 + p.eps) * F32(p.d).v[j] * sigmoid(F32(p.e).v[tok * 12352u + 8192u + h * 128u + j]);
+        H16(p.b).v[tok * 4096u + h * 128u + j] = float16_t(rne16(y));
+    } else if (MODE == 6u) {
+        uint tok = gl_WorkGroupID.x;
+        for (uint i = t; i < D; i += 256u) H16(p.b).v[tok * D + i] = float16_t(rne16(F32(p.a).v[tok * D + i]));
+    } else {
+        uint tok = gl_WorkGroupID.y, n = gl_WorkGroupID.x * 256u + t;
+        float v = F32(p.a).v[tok * D + n];
+        if (p.d != 0ul) {
+            F32 w = F32(p.d + uint64_t(tok * 9u) * 4ul);
+            v *= w.v[8];
+            for (uint s = 0u; s < 8u; s++) v += w.v[s] * F32(p.e).v[(tok * 8u + s) * D + n];
+        }
+        F32 res = F32(p.b + uint64_t(tok * 4u * D) * 4ul), lo = F32(p.c + uint64_t(tok * 260u) * 4ul);
+        for (uint s = 0u; s < 4u; s++) res.v[s * D + n] += 2.0 * sigmoid(lo.v[256u + s]) * v;
+    }
+}

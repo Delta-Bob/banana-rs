@@ -1,0 +1,17 @@
+#version 460
+// Rel-bias projection [16][1024] f32 -> f16 [16][1216], column = dist + 128, zero outside 0..1023 (for `flash`).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t proj; uint64_t out_; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;           // a pair of columns
+    if (i >= 16u * 608u) return;
+    uint e = i / 608u;
+    int d = int(i % 608u) * 2 - 128;
+    F32 pr = F32(p.proj);
+    float a = d >= 0 && d < 1024 ? pr.v[e * 1024u + uint(d)] : 0.0;
+    float b = d + 1 >= 0 && d + 1 < 1024 ? pr.v[e * 1024u + uint(d + 1)] : 0.0;
+    RwU32(p.out_).v[i] = packHalf2x16(vec2(a, b));
+}

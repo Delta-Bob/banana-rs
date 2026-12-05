@@ -1,0 +1,12 @@
+[package]
+name = "cpu-ref"
+description = "Slow float32 reference implementation of the Inkling 2 Mini forward pass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rayon.workspace = true
+matrixmultiply.workspace = true
+model.workspace = true

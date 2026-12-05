@@ -1,0 +1,33 @@
+#version 460
+// Qwen4 gated delta net, prefill part 1: for token t (workgroup y) at pos = params[0] + t, from proj [t][12352] =
+// [q 2048 | k 2048 | v 4096 | z 4096 | beta 32 | alpha 32]: the 4-tap causal conv + SiLU of channel block g (128
+// channels: q heads 0..15, k heads 16..31, v heads 32..63), L2-normed for q and k; workgroup 0 also does
+// beta = sigmoid(b) and decay = exp(softplus(alpha + dt_bias) * A). Out: dq [t][8256] = [q | k | v | beta | decay].
+// Conv taps before the chunk come from the decode ring [4][8192] (slot pos % 4; never-written slots are zero);
+// the host updates the ring after the chunk.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t proj; uint64_t conv_w; uint64_t ring; uint64_t dt_bias; uint64_t a; uint64_t dq; uint64_t params; float eps; } p;
+
+void main() {
+    uint j = gl_LocalInvocationID.x, g = gl_WorkGroupID.x, tok = gl_WorkGroupID.y, pos = RwU32(p.params).v[0] + tok;
+    uint c = g * 128u + j;
+    F32 pr = F32(p.proj);
+    vec4 w = V4(p.conv_w).v[c];
+    float acc = w.w * pr.v[tok * 12352u + c];
+    [[unroll]] for (uint k = 1u; k <= 3u; k++) {
+        float x = tok >= k ? pr.v[(tok - k) * 12352u + c] : F32(p.ring).v[((pos + 4u - k) & 3u) * 8192u + c];
+        acc += (k == 3u ? w.x : k == 2u ? w.y : w.z) * x;
+    }
+    float y = acc / (1.0 + exp(-acc));
+    if (g < 32u) y *= inversesqrt(wg_sum(y * y) + p.eps);
+    F32 dq = F32(p.dq + uint64_t(tok * 8256u) * 4ul);
+    dq.v[c] = y;
+    if (g == 0u && j < 32u) {
+        dq.v[8192u + j] = sigmoid(pr.v[tok * 12352u + 12288u + j]);
+        float a = pr.v[tok * 12352u + 12320u + j] + F32(p.dt_bias).v[j];
+        dq.v[8224u + j] = exp((a > 20.0 ? a : log(1.0 + exp(a))) * F32(p.a).v[j]);
+    }
+}

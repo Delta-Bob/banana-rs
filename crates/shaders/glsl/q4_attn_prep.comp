@@ -1,0 +1,75 @@
+#version 460
+// Qwen4 attention inputs for token t (workgroup y) at pos = params[0] + t, from proj [t][12352] = [q|gate 16 x 512 | k 512 | v 512 | iq 4 x 128 | ik 128]:
+//  workgroups 0..15:  q head: RMS norm * q_norm, RoPE -> qr[h] (pre-scaled by 1/16)
+//  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both f16 [pos][2][256])
+//  18..21:            indexer q head: RMS norm * iq_norm, RoPE -> iqr[h]
+//  22:                indexer key: raw key -> ik cache [pos][128]; when pos ends a block of 4, the block's pooled
+//                     key rope(rms(mean of the 4) * ik_norm, 4 b) -> pooled[b]
+// Stage 0 does all of it (decode); prefill runs stage 1 (all but the pooled keys) for every token, then stage 2
+// (pooled keys only: a block's raw keys come from other workgroups of stage 1).
+// RoPE: NeoX pairs (i, i + 32) on the first 64 dims, theta_i = pos * theta_scale^i built by repeated f32
+// multiplication as ggml does, reduced mod 2 pi in double before sin/cos (positions reach 262k).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t proj; uint64_t q_norm; uint64_t k_norm; uint64_t iq_norm; uint64_t ik_norm; uint64_t qr; uint64_t kc;
+    uint64_t vc; uint64_t iqr; uint64_t ikc; uint64_t pooled; uint64_t params; float eps; float theta_scale; uint stage;
+} p;
+shared float xs[256];
+
+// RMS norm of n (<= 256) values (thread t holds x, 0 beyond n) times w, then RoPE at position pos
+float norm_rope(float x, uint n, uint64_t w, uint pos) {
+    uint t = gl_LocalInvocationID.x;
+    float r = inversesqrt(wg_sum(x * x) / float(n) + p.eps);
+    float y = t < n ? x * r * F32(w).v[t] : 0.0;
+    xs[t] = y;
+    barrier();
+    if (t < 64u) {
+        uint i = t & 31u;
+        float theta = float(pos), sc = p.theta_scale;   // base^(-2/64), from the host as ggml computes it
+        for (uint m = 0u; m < i; m++) theta *= sc;
+        float a = float(mod(double(theta), 6.283185307179586lf));
+        float c = cos(a), s = sin(a);
+        float x0 = xs[i], x1 = xs[i + 32u];
+        y = t < 32u ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    barrier();
+    return y;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x, g = p.stage == 2u ? 22u : gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
+    uint pos = RwU32(p.params).v[0] + tok;
+    F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
+    if (g < 16u) {
+        float y = norm_rope(pr.v[g * 512u + t], 256u, p.q_norm, pos);
+        F32(p.qr).v[tok * 4096u + g * 256u + t] = y * 0.0625;
+    } else if (g < 18u) {
+        uint h = g - 16u;
+        float y = norm_rope(pr.v[8192u + h * 256u + t], 256u, p.k_norm, pos);
+        xs[t] = y;
+        barrier();
+        if (t < 128u) {
+            uint o = (pos * 2u + h) * 128u + t;   // f16 pairs
+            RwU32(p.kc).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
+            RwU32(p.vc).v[o] = pack16(pr.v[8704u + h * 256u + 2u * t], pr.v[8704u + h * 256u + 2u * t + 1u]);
+        }
+    } else if (g < 22u) {
+        uint h = g - 18u;
+        float y = norm_rope(t < 128u ? pr.v[9216u + h * 128u + t] : 0.0, 128u, p.iq_norm, pos);
+        if (t < 128u) F32(p.iqr).v[tok * 512u + h * 128u + t] = y;
+    } else {
+        F32 ikc = F32(p.ikc);
+        float raw = t < 128u ? pr.v[9728u + t] : 0.0;
+        if (t < 128u && p.stage != 2u) ikc.v[pos * 128u + t] = raw;
+        if ((pos & 3u) == 3u && p.stage != 1u) {   // uniform
+            float m = raw;
+            if (t < 128u) for (uint j = 1u; j < 4u; j++) m += ikc.v[(pos - j) * 128u + t];
+            float y = norm_rope(m * 0.25, 128u, p.ik_norm, pos - 3u);
+            if (t < 128u) F32(p.pooled).v[(pos / 4u) * 128u + t] = y;
+        }
+    }
+}

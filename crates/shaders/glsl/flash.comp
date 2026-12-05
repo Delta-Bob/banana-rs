@@ -1,0 +1,170 @@
+#version 460
+// Prefill attention on cooperative matrices (f16 x f16 -> f32). Workgroup: KV head g (x) and 64 tokens (y) = 192
+// query rows; wave w owns rows of head 3g + w/4, tokens tb + 16(w&3) .. +15 (one 16-row block). Key tiles of 32,
+// shared; fp8 K/V (common.glsl) become f16 by bit moves (values / 256: the KV factors fold into Q and the output).
+// A wave skips tiles it can't see (causal / window).
+// score = q·k/sqrt(128) + relbias[dist] (dist < 1024), causal, window 1024 on sliding layers (ring of RING slots;
+// a chunk's own keys come from kch/vch [T][1024]), softmax seeded with the learned sink, output times sigmoid(gate).
+// relbias is Toeplitz in dist = qpos - kpos, so per tile it is one product R (16 x 16) · proj16[:, base .. base + 64],
+// read back along diagonals; proj16 = f16 [16][1216], column = dist + 128 (zero outside 0..1023), from `proj16`.
+// Online softmax on the score tile in shared memory; output rows are rescaled by a component-wise product with a
+// matrix of row factors (layout-independent).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 384) in;
+layout(push_constant) uniform P { uint64_t qp; uint64_t proj16; uint64_t kcache; uint64_t vcache; uint64_t params; uint64_t out_; uint64_t kch; uint64_t vch; uint full; uint tn; } p;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RoU2 { uvec2 v[]; };
+
+// shared, in uvec4 (8 halves / 4 floats): K and V tiles [32][128] f16, then per wave 256:
+//   +0 bias f16 [16][64] | +128 S f32 [16][32], once read: +128 P f16 [16][32], +192 F f32 [16][16]
+//   (at start: +0 Q f16 [16][128], then R f16 [16][16]; at the end: +0 O f32 [16][64], twice)
+const uint KS = 0u, VS = 512u;
+shared uvec4 sm[1024 + 12 * 256];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+uint ph(vec2 v) { return packHalf2x16(v); }
+float smf(uint i) { return uintBitsToFloat(sm[i >> 2][i & 3u]); }           // float i of shared
+float smh(uint i) { vec2 v = unpackHalf2x16(sm[i >> 3][(i >> 1) & 3u]); return (i & 1u) != 0u ? v.y : v.x; }
+
+void wave_sync() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+
+void main() {
+    uint g = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, w = gl_SubgroupID;
+    uint tb = gl_WorkGroupID.y * 64u, pos0 = RwU32(p.params).v[0];
+    uint h = g * 3u + (w >> 2), t0 = tb + 16u * (w & 3u), W = 1024u + w * 256u;
+    // Q (times KV_K / 16 / sqrt(128): K tiles hold k * KV_K / 256) and R of this wave's 16 rows into registers
+    for (uint u = lane; u < 256u; u += 32u) {
+        uint t = min(t0 + (u >> 4), p.tn - 1u);
+        V4 q = V4(p.qp + uint64_t(t) * 26208ul);
+        const float qs = 0.08838834764 * 256.0 / KV_K;
+        vec4 a = q.v[h * 32u + (u & 15u) * 2u] * qs, b = q.v[h * 32u + (u & 15u) * 2u + 1u] * qs;
+        sm[W + u] = uvec4(ph(a.xy), ph(a.zw), ph(b.xy), ph(b.zw));
+    }
+    wave_sync();
+    MA qa[8], ra;
+    [[unroll]] for (uint s = 0u; s < 8u; s++) coopMatLoad(qa[s], sm, W + 2u * s, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    wave_sync();
+    {
+        uint t = min(t0 + (lane >> 1), p.tn - 1u);
+        F32 q = F32(p.qp + uint64_t(t) * 26208ul);
+        uint e = 3072u + h * 16u + (lane & 1u) * 8u;
+        sm[W + lane] = uvec4(ph(vec2(q.v[e], q.v[e + 1u])), ph(vec2(q.v[e + 2u], q.v[e + 3u])),
+                                    ph(vec2(q.v[e + 4u], q.v[e + 5u])), ph(vec2(q.v[e + 6u], q.v[e + 7u])));
+    }
+    wave_sync();
+    coopMatLoad(ra, sm, W, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    ACC o[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) o[j] = ACC(0.0);
+    // softmax state of row (lane & 15); both half-rows keep a copy
+    uint row = lane & 15u, hf = lane >> 4;
+    int qpos = int(pos0 + t0 + row);
+    float m = F32(p.qp + uint64_t(min(t0 + row, p.tn - 1u)) * 26208ul).v[3456u + h], l = 1.0;   // the sink
+    int qoff = int(pos0 + t0);
+    int last = int(pos0 + min(tb + 63u, p.tn - 1u));
+    int lo = p.full != 0u ? 0 : max(0, int(pos0 + tb) - 1023) & ~31;
+    for (int k0 = lo; k0 <= last; k0 += 32) {
+        barrier();
+        for (uint i = tid; i < 1024u; i += 384u) {     // 8 fp8 values -> 8 f16
+            uint key = (i & 511u) >> 4, c8 = i & 15u;
+            int kp = min(k0 + int(key), last);
+            bool inchunk = p.full == 0u && kp >= int(pos0), isv = i >= 512u;
+            uint slot = inchunk ? uint(kp) - pos0 : p.full != 0u ? uint(kp) : uint(kp) % RING;
+            uint64_t src = isv ? (inchunk ? p.vch : p.vcache) : (inchunk ? p.kch : p.kcache);
+            uvec2 b = RoU2(src).v[(slot * 8u + g) * 16u + c8];
+            sm[i] = uvec4(kv_pair(b.x), kv_pair(b.x >> 16), kv_pair(b.y), kv_pair(b.y >> 16));
+        }
+        barrier();
+        if (k0 > qoff + 15 || (p.full == 0u && k0 + 31 < qoff - 1023)) continue;   // nothing visible to this wave
+        // scores S = Q K^T (16 x 32) and the bias band R · proj16
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            ACC s = ACC(0.0);
+            [[unroll]] for (uint st = 0u; st < 8u; st++) {
+                MB kb;
+                coopMatLoad(kb, sm, KS + 16u * 16u * j + 2u * st, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(qa[st], kb, s);
+            }
+            coopMatStore(s, sm, W + 128u + 4u * j, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        int base8 = (qoff - k0 - 31) & ~7;      // bias column c' = dist - base8, in 0 .. 53
+        bool bias = base8 <= 1023;
+        if (bias) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                MB pb;
+                coopMatLoad(pb, U4(p.proj16).v, uint(base8 + 128) / 8u + 2u * j, 152u, gl_CooperativeMatrixLayoutRowMajor);
+                ACC b = coopMatMulAdd(ra, pb, ACC(0.0));
+                coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(b), sm, W + 2u * j, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        wave_sync();
+        // online softmax: this lane takes row `row`, columns hf*16 .. +15
+        float sc[16], mx = -1.0 / 0.0;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            uint c = hf * 16u + i;
+            int dist = qpos - (k0 + int(c));
+            bool ok = dist >= 0 && (p.full != 0u || dist < 1024);
+            float v = smf((W + 128u) * 4u + row * 32u + c);
+            if (bias && dist < 1024) v += smh(W * 8u + row * 64u + uint(dist - base8));
+            sc[i] = ok ? v : -1.0 / 0.0;
+            mx = max(mx, sc[i]);
+        }
+        float mn = max(m, max(mx, subgroupShuffleXor(mx, 16u)));
+        float sum = 0.0;
+        uint pk[8];
+        [[unroll]] for (uint i = 0u; i < 16u; i += 2u) {
+            float a = exp(sc[i] - mn), b = exp(sc[i + 1u] - mn);
+            sum += a + b;
+            pk[i >> 1] = ph(vec2(a, b));
+        }
+        sum += subgroupShuffleXor(sum, 16u);
+        float f = exp(m - mn);
+        l = l * f + sum;
+        m = mn;
+        bool rescale = !subgroupAll(f == 1.0);
+        wave_sync();                            // S is read: P and F take its place
+        sm[W + 128u + row * 4u + hf * 2u] = uvec4(pk[0], pk[1], pk[2], pk[3]);
+        sm[W + 128u + row * 4u + hf * 2u + 1u] = uvec4(pk[4], pk[5], pk[6], pk[7]);
+        uint fu = floatBitsToUint(f);
+        sm[W + 192u + row * 4u + hf * 2u] = uvec4(fu);
+        sm[W + 192u + row * 4u + hf * 2u + 1u] = uvec4(fu);
+        wave_sync();
+        ACC fm;
+        coopMatLoad(fm, sm, W + 192u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        MA pa0, pa1;
+        coopMatLoad(pa0, sm, W + 128u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(pa1, sm, W + 130u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            MB v0, v1;
+            coopMatLoad(v0, sm, VS + 2u * j, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(v1, sm, VS + 16u * 16u + 2u * j, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            if (rescale) o[j] = o[j] * fm;
+            o[j] = coopMatMulAdd(pa0, v0, o[j]);
+            o[j] = coopMatMulAdd(pa1, v1, o[j]);
+        }
+        wave_sync();
+    }
+    // out = O / l * sigmoid(gate), 64 columns at a time through shared
+    uint t = t0 + row;
+    [[unroll]] for (uint half_ = 0u; half_ < 2u; half_++) {
+        wave_sync();
+        [[unroll]] for (uint j = 0u; j < 4u; j++) coopMatStore(o[half_ * 4u + j], sm, W + 4u * j, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        wave_sync();
+        if (t < p.tn) {
+            V4 gt = V4(p.qp + uint64_t(t) * 26208ul), out_ = V4(p.out_ + uint64_t(t) * 12288ul);
+            for (uint i = 0u; i < 8u; i++) {
+                uint c4 = hf * 8u + i, d4 = half_ * 16u + c4;
+                vec4 x = uintBitsToFloat(sm[W + row * 16u + c4]) * (256.0 / KV_V) / l;
+                vec4 gv = gt.v[(3480u + h * 128u) / 4u + d4];
+                out_.v[h * 32u + d4] = x * vec4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
+            }
+        }
+    }
+}

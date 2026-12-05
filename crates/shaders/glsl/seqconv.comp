@@ -1,0 +1,27 @@
+#version 460
+// Prefill residual conv over T tokens (the decode version is conv_out): x_t = sum of `parts` rows of 2304 at
+// src[(t*parts + j)*2304]; earlier inputs come from the chunk or, before it, from hist [3][2304] (oldest first).
+// out_t = addend_t + y_t (y_t if addend == 0) -> dst (and dst2); dst3 gets the last token's. Grid: (9, T).
+// The history itself is advanced afterwards by `hist`.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t hist; uint64_t w; uint64_t addend; uint64_t dst; uint64_t dst2; uint64_t dst3; uint tn; uint parts; } p;
+
+float xin(int j, uint c) {
+    if (j < 0) return F32(p.hist).v[uint(3 + j) * 2304u + c];
+    float x = 0.0;
+    for (uint q = 0u; q < p.parts; q++) x += F32(p.src).v[(uint(j) * p.parts + q) * 2304u + c];
+    return x;
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, i = t * 2304u + c;
+    vec4 w = V4(p.w).v[c];
+    float x = xin(int(t), c);
+    float y = (w.x * xin(int(t) - 3, c) + w.y * xin(int(t) - 2, c) + w.z * xin(int(t) - 1, c) + w.w * x + x) / sqrt(5.0);
+    float o = p.addend != 0ul ? F32(p.addend).v[i] + y : y;
+    F32(p.dst).v[i] = o;
+    if (p.dst2 != 0ul) F32(p.dst2).v[i] = o;
+    if (p.dst3 != 0ul && t + 1u == p.tn) F32(p.dst3).v[c] = o;
+}

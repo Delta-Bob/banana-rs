@@ -1,0 +1,123 @@
+#version 460
+// Qwen4 prefill matrix multiply on cooperative matrices (f16 x f16 -> f32): C[m, n] = sum_k A[m, k] W[n, k], A f16
+// rows of K, W a GGUF-format matrix (TY, decoded to f16 while its tile is staged in shared memory; see q4.glsl).
+// Workgroup tile: up to 256 rows x 64 columns, K steps of 32, so each decoded weight tile serves up to 256 rows.
+// Subgroup s owns row blocks 2s, 2s+1 (of 16) and all 4 column blocks (wave32: 8 subgroups).
+//  mode 0 (dense):        rows m0.. of A; y f32 [M][ldy].
+//  mode 1 (gate/up):      columns are (gate, up) row pairs: tile column c < 32 is gate row n0 / 2 + c, c >= 32 up
+//                         row 512 + n0 / 2 + c - 32; y = act f16 [.][N / 2] = silu(g) u. With a tile list (`tiles`
+//                         != 0): the expert's blob is table[e], rows are assignments a = token * 8 + slot from
+//                         `list`, A row = a / 8, act row = a; without: W = w, rows are tokens.
+//  mode 2 (expert down):  tile list; W = table[e] + off; A row = act row = a; y f32 [a][ldy].
+// kl != 0: only the first kl of the k columns (split-K: the caller offsets a and w to the split's start).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t a; uint64_t w; uint64_t y; uint64_t table; uint64_t list; uint64_t tiles;
+    uint m; uint n; uint k; uint mode; uint ldy; uint off; uint kl;
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+shared uvec4 As[256 * 4], Bs[64 * 4];
+shared float Cs[8 * 256];
+shared uint rowa[256];
+uint rows;
+
+float silu(float v) { return v / (1.0 + exp(-v)); }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, n0 = gl_WorkGroupID.x * 64u;
+    uint64_t wb = p.w;
+    bool listed = p.tiles != 0ul;
+    if (!listed) {
+        uint m0 = gl_WorkGroupID.y * 256u;
+        rows = min(256u, p.m - m0);
+        rowa[tid] = m0 + min(tid, rows - 1u);
+    } else {
+        RwU32 tl = RwU32(p.tiles);
+        if (gl_WorkGroupID.y >= tl.v[0]) return;
+        uint ti = 4u + 4u * gl_WorkGroupID.y, start = tl.v[ti + 1u];
+        rows = tl.v[ti + 2u];
+        rowa[tid] = RwU32(p.list).v[start + min(tid, rows - 1u)];
+        wb = U64(p.table).v[tl.v[ti]] + p.off;
+    }
+    barrier();
+    uint q = tid & 3u, br = tid >> 2;   // B staging: weight row of tile column br, values 8q .. 8q + 7 of the step
+    uint wn = p.mode == 1u ? (br < 32u ? (n0 >> 1) + br : 512u + (n0 >> 1) + br - 32u) : min(n0 + br, p.n - 1u);
+    uint64_t wrow = wb + uint64_t(wn) * uint64_t(row_bytes(p.k));
+    uint64_t arow[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint ra = rowa[br + 64u * i];
+        arow[i] = p.a + uint64_t(listed && p.mode == 1u ? ra >> 3 : ra) * uint64_t(p.k) * 2ul;
+    }
+    bool act0 = 32u * sg < rows, act1 = 32u * sg + 16u < rows;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma0, ma1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    // software pipelined: the global loads of step k0 + 32 are in flight while step k0 computes
+    uvec4 ar[4];
+    float wv[8];
+    for (uint i = 0u; i < 4u; i++) if (br + 64u * i < rows) ar[i] = RoVec4(arow[i]).v[q];
+    decode8(wrow, 8u * q, wv);
+    uint kl = p.kl != 0u ? p.kl : p.k;
+    for (uint k0 = 0u; k0 < kl; k0 += 32u) {
+        for (uint i = 0u; i < 4u; i++) if (br + 64u * i < rows) As[(br + 64u * i) * 4u + q] = ar[i];
+        Bs[br * 4u + q] = uvec4(pack16(wv[0], wv[1]), pack16(wv[2], wv[3]), pack16(wv[4], wv[5]), pack16(wv[6], wv[7]));
+        barrier();
+        if (k0 + 32u < kl) {
+            uint kk = k0 + 32u + 8u * q;
+            for (uint i = 0u; i < 4u; i++) if (br + 64u * i < rows) ar[i] = RoVec4(arow[i]).v[kk >> 3];
+            decode8(wrow, kk, wv);
+        }
+        if (act0) {
+            [[unroll]] for (uint k1 = 0u; k1 < 2u; k1++) {
+                coopMatLoad(ma0, As, (32u * sg) * 4u + 2u * k1, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(ma1, As, (32u * sg + 16u) * 4u + 2u * k1, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatLoad(mb, Bs, (16u * j) * 4u + 2u * k1, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                    c[j] = coopMatMulAdd(ma0, mb, c[j]);
+                    if (act1) c[4u + j] = coopMatMulAdd(ma1, mb, c[4u + j]);
+                }
+            }
+        }
+        barrier();
+    }
+    // epilogue, one 16 x 16 block (two for gate/up: the gate block and its up block) at a time through Cs
+    if (p.mode == 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            uint r0 = 32u * sg + 16u * (i >> 1), c0 = 16u * (i & 1u);
+            if (r0 >= rows) continue;
+            coopMatStore(c[4u * (i >> 1) + (i & 1u)], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            float g[8];
+            for (uint x = lane, e = 0u; x < 256u; x += 32u, e++) g[e] = Cs[sg * 256u + x];
+            subgroupBarrier();
+            coopMatStore(c[4u * (i >> 1) + (i & 1u) + 2u], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint x = lane, e = 0u; x < 256u; x += 32u, e++) {
+                uint rr = x >> 4, cc = x & 15u;
+                if (r0 + rr < rows) H16(p.y).v[rowa[r0 + rr] * (p.n >> 1) + (n0 >> 1) + c0 + cc] = float16_t(rne16(silu(g[e]) * Cs[sg * 256u + x]));
+            }
+            subgroupBarrier();
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint r0 = 32u * sg + 16u * (i >> 2), c0 = 16u * (i & 3u);
+            if (r0 >= rows) continue;
+            coopMatStore(c[i], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint x = lane; x < 256u; x += 32u) {
+                uint rr = x >> 4, cc = x & 15u;
+                if (r0 + rr < rows && n0 + c0 + cc < p.n) F32(p.y).v[rowa[r0 + rr] * p.ldy + n0 + c0 + cc] = Cs[sg * 256u + x];
+            }
+            subgroupBarrier();
+        }
+    }
+}

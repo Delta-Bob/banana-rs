@@ -1,0 +1,9 @@
+[package]
+name = "shaders"
+description = "GLSL compute shaders, compiled to SPIR-V at build time with glslangValidator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]

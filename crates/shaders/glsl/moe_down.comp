@@ -1,0 +1,27 @@
+#version 460
+// Expert down projection, summed over the 8 experts, then the post-MLP residual conv. One output channel r per
+// subgroup pass: lanes 4e..4e+3 dot expert e's W2 row r with act_e; out[r] = sum_e w_e f_e (W2_e[r,:]·act_e)
+// (fixed-order subgroup sum: deterministic). A subgroup does 2 channels, a workgroup 16. Grid: 2304 / 16.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "experts.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t act; uint64_t ids; uint64_t wts; uint64_t table; uint64_t factors; Conv cv; uint fmt; } p;
+shared vec4 as_[2880];
+
+void main() {
+    for (uint i = gl_LocalInvocationID.x; i < 2304u; i += 256u) as_[PAD(p.fmt, i)] = V4(p.act).v[i];
+    barrier();
+    uint l = gl_SubgroupInvocationID, e = l >> 2, c = l & 3u;
+    uint id = RwU32(p.ids).v[e];
+    uint64_t base = U64(p.table).v[id];
+    float f = (p.fmt == 0u ? F32(p.factors).v[128u + id] * 16384.0 : 256.0) * F32(p.wts).v[e];
+    for (uint j = 0u; j < 2u; j++) {
+        uint r = gl_WorkGroupID.x * 16u + gl_SubgroupID * 2u + j;
+        float acc = 0.0;
+        if (p.fmt == 0u) ROW_DOT(acc, 0u, base + 2985984ul + uint64_t(r) * 576ul, base + 4313088ul + uint64_t(r) * 72ul, c, 9u, 4u, as_, e * 288u)
+        else ROW_DOT(acc, 1u, base + 5474304ul + uint64_t(r) * 1152ul, base + 8128512ul + uint64_t(r) * 36ul, c, 18u, 4u, as_, e * 288u)
+        acc = subgroupAdd(acc * f);
+        if (l == 0u) conv_out(p.cv, r, acc);
+    }
+}

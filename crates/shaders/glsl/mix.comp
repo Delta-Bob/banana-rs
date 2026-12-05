@@ -1,0 +1,51 @@
+#version 460
+// Attention residual, for token t (workgroup y) of tn: for query z (workgroup x), over states blocks[0..nb) and cur (nb <= 5), RMS-normed:
+// out_z = sum_s softmax_s(<q_z, norm(x_s)> / sqrt(n)) * norm(x_s). All states in one pass, one reduction.
+// nw != 0 (one query): out = rms(out) * nw, the final norm.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t blocks; uint64_t cur; uint64_t q; uint64_t out_; uint64_t nw; uint nb; uint n; uint tn; } p;
+shared float part[8][12];
+
+// states and outputs are [.][tn][n]; the queries are shared by all tokens
+F32 state(uint s) { uint t = gl_WorkGroupID.y; return F32(s == p.nb ? p.cur + uint64_t(t * p.n) * 4ul : p.blocks + uint64_t((s * p.tn + t) * p.n) * 4ul); }
+
+void main() {
+    uint z = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    F32 q = F32(p.q + uint64_t(z * p.n) * 4ul);
+    float ss[6], dq[6];
+    [[unroll]] for (uint s = 0u; s < 6u; s++) { ss[s] = 0.0; dq[s] = 0.0; }
+    for (uint i = t; i < p.n; i += 256u) {
+        float qi = q.v[i];
+        [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) { float v = state(s).v[i]; ss[s] += v * v; dq[s] += qi * v; }
+    }
+    [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) {
+        float a = subgroupAdd(ss[s]), b = subgroupAdd(dq[s]);
+        if (subgroupElect()) { part[gl_SubgroupID][2u * s] = a; part[gl_SubgroupID][2u * s + 1u] = b; }
+    }
+    barrier();
+    float lg[6], rr[6], m = -1e30;
+    [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) {
+        float a = 0.0, b = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) { a += part[g][2u * s]; b += part[g][2u * s + 1u]; }
+        rr[s] = inversesqrt(a / float(p.n) + 1e-6);
+        lg[s] = b * rr[s] * inversesqrt(float(p.n));
+        m = max(m, lg[s]);
+    }
+    float den = 0.0;
+    [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) { lg[s] = exp(lg[s] - m); den += lg[s]; }
+    [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) rr[s] *= lg[s] / den;
+    F32 o = F32(p.out_ + uint64_t((z * p.tn + gl_WorkGroupID.y) * p.n) * 4ul);
+    for (uint i = t; i < p.n; i += 256u) {
+        float acc = 0.0;
+        [[unroll]] for (uint s = 0u; s < 6u; s++) if (s <= p.nb) acc += rr[s] * state(s).v[i];
+        o.v[i] = acc;
+    }
+    if (p.nw == 0ul) return;
+    float s2 = 0.0;
+    for (uint i = t; i < p.n; i += 256u) s2 += o.v[i] * o.v[i];
+    float r = inversesqrt(wg_sum(s2) / float(p.n) + 1e-6);
+    for (uint i = t; i < p.n; i += 256u) o.v[i] = o.v[i] * r * F32(p.nw).v[i];
+}

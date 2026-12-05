@@ -1,0 +1,16 @@
+[package]
+name = "engine"
+description = "Inkling 2 Mini on the GPU: weight upload, per-token command recording, decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+model.workspace = true
+vk.workspace = true
+shaders.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+cpu-ref.workspace = true

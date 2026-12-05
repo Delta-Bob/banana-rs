@@ -1,0 +1,26 @@
+#version 460
+// Qwen4 QSA indexer scores for token t = t0 + workgroup y at pos = params[0] + t (iqr [t][512], scores [y][stride]): score[b] = sum over the 4 indexer heads of relu(q_h · pooled[b])
+// / sqrt(128), for the nv = (pos + 1) / 4 complete blocks. Nothing to do while nv <= `top` (all blocks are kept).
+// A thread per block.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; } p;
+shared vec4 q[128];
+
+void main() {
+    uint tok = p.t0 + gl_WorkGroupID.y, nv = (RwU32(p.params).v[0] + tok + 1u) / 4u, b = gl_GlobalInvocationID.x;
+    if (nv <= p.top || gl_WorkGroupID.x * 256u >= nv) return;
+    if (gl_LocalInvocationID.x < 128u) q[gl_LocalInvocationID.x] = V4(p.iqr).v[tok * 128u + gl_LocalInvocationID.x];
+    barrier();
+    if (b >= nv) return;
+    V4 k = V4(p.pooled + uint64_t(b) * 512ul);
+    float d[4] = float[](0.0, 0.0, 0.0, 0.0);
+    for (uint i = 0u; i < 32u; i++) {
+        vec4 kv = k.v[i];
+        for (uint h = 0u; h < 4u; h++) d[h] += dot(q[h * 32u + i], kv);
+    }
+    float s = 0.0;
+    for (uint h = 0u; h < 4u; h++) s += max(d[h], 0.0) * inversesqrt(128.0);
+    F32(p.scores).v[gl_WorkGroupID.y * p.stride + b] = s;
+}

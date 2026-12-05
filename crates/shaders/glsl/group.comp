@@ -1,0 +1,31 @@
+#version 460
+// Groups the T x 8 expert assignments (ne <= 256 experts) (a = token*8 + slot) by expert: `list` holds them expert by expert, and
+// `tiles` = [count, pad x3, then (expert, start, rows, 0) per tile of <= 256 rows]. One workgroup.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t ids; uint64_t list; uint64_t tiles; uint n; uint ne; } p;
+shared uint cnt[256], cur[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    RwU32 ids = RwU32(p.ids), tl = RwU32(p.tiles);
+    if (t < p.ne) cnt[t] = 0u;
+    barrier();
+    for (uint a = t; a < p.n; a += 256u) atomicAdd(cnt[ids.v[a]], 1u);
+    barrier();
+    if (t == 0u) {
+        uint off = 0u, nt = 0u;
+        for (uint e = 0u; e < p.ne; e++) {
+            cur[e] = off;
+            for (uint s = 0u; s < cnt[e]; s += 256u) {
+                uint i = 4u + 4u * nt++;
+                tl.v[i] = e; tl.v[i + 1u] = off + s; tl.v[i + 2u] = min(256u, cnt[e] - s);
+            }
+            off += cnt[e];
+        }
+        tl.v[0] = nt;
+    }
+    barrier();
+    for (uint a = t; a < p.n; a += 256u) RwU32(p.list).v[atomicAdd(cur[ids.v[a]], 1u)] = a;
+}

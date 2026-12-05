@@ -1,0 +1,10 @@
+#version 460
+// Writes one value: the GPU side of the semaphore round-trip probe, and the dispatch-overhead probe.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint64_t out_; uint value; } p;
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) RwU32(p.out_).v[0] = p.value;
+}
