@@ -30,7 +30,7 @@ cargo build --release
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | decode one token at a time, without MTP speculative decoding |
 | `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
-| `--ablate [file]` | off | removes refusals (abliteration, see below). with a file, removes that file's directions from the hidden state instead |
+| `--ablate` | off | removes refusals |
 
 `banana models` lists the models banana runs and which are downloaded.
 
