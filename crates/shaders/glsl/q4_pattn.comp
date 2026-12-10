@@ -1,0 +1,144 @@
+#version 460
+// Qwen4 attention in prefill: as q4_attn with one split, but a workgroup per (KV head kvh, token t) does all 8 query
+// heads that read that KV head, so each cell's K and V are fetched and decoded once, 16 cells at a time into shared
+// memory, instead of once per head. Subgroup w does heads 8 kvh + 4 (w & 1) .. + 3 over cells 4 (w >> 1) .. + 3 of
+// each tile (one shared-memory read of a cell serves 4 heads); a lane holds dims 4 lane .. + 3 and 128 + 4 lane ..
+// + 3. The 4 cell groups' softmax states are merged at the end. Writes part [t][16][1][258] (max, sum, output) as
+// q4_attn.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint kvf; } p;
+const uint TC = 16u;
+shared vec4 Ks[TC * 64u], Vs[TC * 64u];
+shared float ms[4][8], ls[4][8];
+shared float lut[16];
+
+// A thread's 16 dims (d0 ..) of one K or V record at r, raw: the words that hold them (8 for f16, 4 for q8_0, 2
+// for 4-bit) and the word with their scale (one block of 32 or 16 holds all 16)
+struct Raw { uint w[8]; uint sc; };
+Raw load16(uint64_t r, uint d0) {
+    RwU32 w = RwU32(r);
+    Raw x;
+    x.sc = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) x.w[i] = 0u;
+    if (p.kvf == 0u) {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) x.w[i] = w.v[d0 / 2u + i];
+    } else if (p.kvf == 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) x.w[i] = w.v[4u + d0 / 4u + i];
+        x.sc = w.v[d0 / 64u] >> (16u * ((d0 / 32u) & 1u));
+    } else {
+        uint bs = p.kvf == 2u ? 32u : 16u, nsw = 128u / bs, si = d0 / bs;
+        x.w[0] = w.v[nsw + d0 / 8u]; x.w[1] = w.v[nsw + d0 / 8u + 1u];
+        x.sc = w.v[si / 2u] >> (16u * (si & 1u));
+    }
+    return x;
+}
+// dims 4 j .. 4 j + 3 of a Raw
+vec4 dec4(Raw x, uint j) {
+    if (p.kvf == 0u) return vec4(unpackHalf2x16(x.w[2u * j]), unpackHalf2x16(x.w[2u * j + 1u]));
+    float sc = unpackHalf2x16(x.sc).x;
+    if (p.kvf == 1u) { uint q = x.w[j]; return vec4(ivec4(int(q) << 24, int(q) << 16, int(q) << 8, int(q)) >> 24) * sc; }
+    uint n = x.w[j >> 1] >> (16u * (j & 1u));
+    return vec4(lut[n & 15u], lut[(n >> 4) & 15u], lut[(n >> 8) & 15u], lut[(n >> 12) & 15u]) * sc;
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x, tok = gl_WorkGroupID.z, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, t = gl_LocalInvocationID.x;
+    if (t < 16u) lut[t] = KV_LEVELS[t];
+    uint hq = w & 1u, cg = w >> 1, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
+    bool dense = nv <= p.top;
+    uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
+    vec4 q0[4], q1[4], a0[4], a1[4];
+    float m[4], l[4];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        V4 qv = V4(p.qr + uint64_t(tok * 4096u + (8u * kvh + 4u * hq + k) * 256u) * 4ul);
+        q0[k] = qv.v[lane]; q1[k] = qv.v[32u + lane]; a0[k] = vec4(0.0); a1[k] = vec4(0.0); m[k] = -1e30; l[k] = 0.0;
+    }
+    RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
+    uint rec = p.kvf == 0u ? 512u : p.kvf == 1u ? 272u : p.kvf == 2u ? 144u : 160u;
+    // decode role: thread t fills dims 16 (t % 16) .. of cell t / 16 of each tile. Software pipelined: tile i's raw
+    // words are in registers while tile i + 1's load, and the cell of tile i + 2 is known.
+    uint dc = t >> 4, dd = 16u * (t & 15u);
+    uint i = min(dc, ncell - 1u);
+    uint c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
+    uint64_t off = uint64_t(c >> 10) * (uint64_t(p.pg) << 16) + uint64_t(((c & 1023u) * 2u + kvh) * rec);
+    Raw rk = load16(p.kc + off, dd), rv = load16(p.vc + off, dd);
+    i = min(TC + dc, ncell - 1u);
+    c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
+    for (uint i0 = 0u; i0 < ncell; i0 += TC) {
+        barrier();   // the previous tile is consumed (and lut is written)
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            Ks[dc * 64u + dd / 4u + j] = dec4(rk, j);
+            Vs[dc * 64u + dd / 4u + j] = dec4(rv, j);
+        }
+        if (i0 + TC < ncell) {
+            off = uint64_t(c >> 10) * (uint64_t(p.pg) << 16) + uint64_t(((c & 1023u) * 2u + kvh) * rec);
+            rk = load16(p.kc + off, dd); rv = load16(p.vc + off, dd);
+            i = min(i0 + 2u * TC + dc, ncell - 1u);
+            c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
+        }
+        barrier();
+        // s[4 k + e]: head k, cell e of this group
+        float s[16];
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            vec4 k0 = Ks[(4u * cg + e) * 64u + lane], k1 = Ks[(4u * cg + e) * 64u + 32u + lane];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) s[4u * k + e] = dot(q0[k], k0) + dot(q1[k], k1);
+        }
+        // reduce-scatter over the subgroup: after the steps xor 16, 8, 4, 2 lane L keeps entry (L >> 1) & 15's
+        // partial sum (lane bits 4..1 = entry bits 3..0), and xor 1 completes it: entry j ends in lanes 2j, 2j + 1,
+        // so head k's 4 cells are in the 8 lanes 8k ..
+        [[unroll]] for (uint st = 0u; st < 4u; st++) {
+            uint hn = 8u >> st, mk = 16u >> st;
+            bool up = (lane & mk) != 0u;
+            [[unroll]] for (uint j = 0u; j < hn; j++) {
+                float keep = up ? s[j + hn] : s[j], give = up ? s[j] : s[j + hn];
+                s[j] = keep + subgroupShuffleXor(give, mk);
+            }
+        }
+        float sv = s[0] + subgroupShuffleXor(s[0], 1u);
+        sv = i0 + 4u * cg + ((lane >> 1) & 3u) < ncell ? sv : -1e30;
+        float mx = subgroupClusteredMax(sv, 8u);
+        float mk4[4];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) mk4[k] = max(m[k], subgroupBroadcast(mx, 8u * k));
+        float x = sv > -1e29 ? exp(sv - mk4[lane >> 3]) : 0.0, xs = subgroupClusteredAdd((lane & 1u) == 0u ? x : 0.0, 8u);
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            float corr = exp(m[k] - mk4[k]);
+            a0[k] *= corr; a1[k] *= corr;
+            l[k] = l[k] * corr + subgroupBroadcast(xs, 8u * k);
+            m[k] = mk4[k];
+        }
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            vec4 v0 = Vs[(4u * cg + e) * 64u + lane], v1 = Vs[(4u * cg + e) * 64u + 32u + lane];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                float xe = subgroupBroadcast(x, 2u * (4u * k + e));
+                a0[k] += xe * v0; a1[k] += xe * v1;
+            }
+        }
+    }
+    // merge the 4 cell groups per head: states through shared memory (Ks, Vs hold the outputs)
+    barrier();
+    if (lane == 0u) [[unroll]] for (uint k = 0u; k < 4u; k++) { ms[cg][4u * hq + k] = m[k]; ls[cg][4u * hq + k] = l[k]; }
+    barrier();
+    // two passes of 4 heads (Ks holds 16 rows of 64 vec4: row 4 cg + k)
+    [[unroll]] for (uint ph = 0u; ph < 2u; ph++) {
+        if (hq == ph) [[unroll]] for (uint k = 0u; k < 4u; k++) { Ks[(4u * cg + k) * 64u + lane] = a0[k]; Ks[(4u * cg + k) * 64u + 32u + lane] = a1[k]; }
+        barrier();
+        // thread t: head 4 ph + (t >> 6), vec4 t & 63
+        uint k = t >> 6, hh = 4u * ph + k;
+        float M = max(max(ms[0][hh], ms[1][hh]), max(ms[2][hh], ms[3][hh])), L = 0.0;
+        vec4 o = vec4(0.0);
+        [[unroll]] for (uint g = 0u; g < 4u; g++) {
+            float f = exp(ms[g][hh] - M);
+            L += f * ls[g][hh];
+            o += f * Ks[(4u * g + k) * 64u + (t & 63u)];
+        }
+        F32 pt = F32(p.part + uint64_t((tok * 16u + 8u * kvh + hh) * 258u) * 4ul);
+        if ((t & 63u) == 0u) { pt.v[0] = M; pt.v[1] = L; }
+        [[unroll]] for (uint c = 0u; c < 4u; c++) pt.v[2u + 4u * (t & 63u) + c] = o[c];
+        barrier();
+    }
+}

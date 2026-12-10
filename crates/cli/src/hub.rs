@@ -1,0 +1,137 @@
+//! The models banana runs, by name (`gsq:IQ3_XXS`), in the Hugging Face cache layout (HF_HUB_CACHE, HF_HOME/hub or
+//! ~/.cache/huggingface/hub): loaded from whichever snapshot holds a build's files, else downloaded from the repo's
+//! latest revision (so re-uploaded quants still load). Downloads go through curl (HF_TOKEN, HF_ENDPOINT honoured),
+//! checked against the repo's SHA-256 and resumable.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::Value;
+
+pub struct Build {
+    pub name: &'static str,
+    pub about: &'static str,
+    repo: &'static str,
+    /// the model (first part first), then the mmproj: repo paths, linked the same in the snapshot
+    files: &'static [&'static str],
+    /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
+    alias: Option<(&'static str, &'static str)>,
+}
+
+/// Every build banana has been run with (the first cached is the default). Another goes here once tested.
+pub const BUILDS: &[Build] = &[
+    Build {
+        name: "unsloth:UD-Q4_K_M",
+        about: "Unsloth Dynamic 4-bit (35 GB): closer to the full model, experts partly in host memory",
+        repo: "unsloth/Qwen4-35B-A3B-GGUF",
+        files: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "mmproj-BF16.gguf"],
+        alias: None,
+    },
+    Build {
+        name: "gsq:IQ3_XXS",
+        about: "ISTA-DASLab GSQ-RCO 3-bit (15.5 GB + 41 GB n-gram table): all experts in VRAM, fastest",
+        repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        files: &["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf"],
+        alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")),
+    },
+];
+
+pub fn find(name: &str) -> Result<&'static Build> {
+    BUILDS.iter().find(|b| b.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
+        let names: Vec<_> = BUILDS.iter().map(|b| b.name).collect();
+        anyhow!("unknown model {name}: one of {} (or a .gguf path)", names.join(", "))
+    })
+}
+
+impl Build {
+    fn root(&self) -> Result<PathBuf> {
+        model::hf::repo_dir(self.repo).ok_or_else(|| anyhow!("no Hugging Face cache directory (set HF_HOME)"))
+    }
+
+    /// The first model file in a snapshot holding all the build's files (refs/main's first).
+    pub fn cached(&self) -> Option<PathBuf> {
+        let root = self.root().ok()?;
+        let main = std::fs::read_to_string(root.join("refs/main")).unwrap_or_default();
+        let mut snaps: Vec<PathBuf> = std::fs::read_dir(root.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
+        snaps.sort_by_key(|s| s.file_name().is_none_or(|n| n != main.trim()));
+        let all = |s: &Path| self.files.iter().chain(self.alias.iter().map(|a| &a.0)).all(|f| s.join(f).exists());
+        snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.files[0]))
+    }
+
+    /// The first model file, downloaded first if no snapshot has the build.
+    pub fn resolve(&self) -> Result<PathBuf> {
+        match self.cached() {
+            Some(p) => Ok(p),
+            None => self.download(),
+        }
+    }
+
+    fn download(&self) -> Result<PathBuf> {
+        let (repo, root) = (self.repo, self.root()?);
+        let api = |url: String| -> Result<Value> {
+            let out = curl(&["-s", "-S", &url])?;
+            ensure!(out.status.success(), "{repo}: not reachable on {}", endpoint());
+            Ok(serde_json::from_slice(&out.stdout)?)
+        };
+        let sha = api(format!("{}/api/models/{repo}/revision/main", endpoint()))?["sha"].as_str().ok_or_else(|| anyhow!("{repo}: no revision"))?.to_string();
+        let tree = api(format!("{}/api/models/{repo}/tree/{sha}?recursive=true", endpoint()))?;
+        let entry = |f: &str| tree.as_array().into_iter().flatten().find(|e| e["path"] == f).ok_or_else(|| anyhow!("{repo} no longer has {f}"));
+        let snap = root.join("snapshots").join(&sha);
+        std::fs::create_dir_all(root.join("blobs"))?;
+        for f in self.files {
+            let e = entry(f)?;
+            let (oid, lfs) = match e["lfs"]["oid"].as_str() {
+                Some(o) => (o, true),
+                None => (e["oid"].as_str().ok_or_else(|| anyhow!("{f}: no oid"))?, false),
+            };
+            let blob = root.join("blobs").join(oid);
+            if !blob.exists() {
+                eprintln!("banana: downloading {repo}/{f} ({:.1} GB)", e["size"].as_u64().unwrap_or(0) as f64 / 1e9);
+                let part = blob.with_extension("incomplete");
+                let url = format!("{}/{repo}/resolve/{sha}/{f}", endpoint());
+                ensure!(curl(&["--progress-bar", "-C", "-", "-o", part.to_str().unwrap(), &url])?.status.success(), "download of {f} failed (run again to resume)");
+                if lfs {
+                    let out = Command::new("sha256sum").arg(&part).output().context("sha256sum not found")?;
+                    if !String::from_utf8_lossy(&out.stdout).starts_with(oid) {
+                        std::fs::remove_file(&part)?;
+                        bail!("{f}: checksum mismatch (removed: run again)");
+                    }
+                }
+                std::fs::rename(&part, &blob)?;
+            }
+            link(&snap, f, &format!("{}blobs/{oid}", "../".repeat(f.matches('/').count() + 2)))?;
+        }
+        if let Some((name, target)) = self.alias {
+            link(&snap, name, target)?;
+        }
+        std::fs::create_dir_all(root.join("refs"))?;
+        std::fs::write(root.join("refs/main"), &sha)?;
+        Ok(snap.join(self.files[0]))
+    }
+}
+
+fn link(snap: &Path, name: &str, target: &str) -> Result<()> {
+    let l = snap.join(name);
+    std::fs::create_dir_all(l.parent().unwrap())?;
+    if l.symlink_metadata().is_err() {
+        std::os::unix::fs::symlink(target, &l)?;
+    }
+    Ok(())
+}
+
+fn endpoint() -> String {
+    std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into())
+}
+
+/// curl with the token (if any) in a config on stdin, not on the command line.
+fn curl(args: &[&str]) -> Result<std::process::Output> {
+    let mut c = Command::new("curl").args(["-fL", "-K", "-"]).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("curl not found")?;
+    let mut stdin = c.stdin.take().unwrap();
+    if let Ok(t) = std::env::var("HF_TOKEN") {
+        writeln!(stdin, "header = \"Authorization: Bearer {t}\"")?;
+    }
+    drop(stdin);
+    Ok(c.wait_with_output()?)
+}

@@ -27,10 +27,20 @@ pub struct Cmd {
     pool: vk::CommandPool,
     pub cb: vk::CommandBuffer,
     fence: vk::Fence,
+    queue: vk::Queue,
 }
 
 impl Cmd {
     pub fn new(ctx: &Arc<Context>) -> Result<Self> {
+        Self::on(ctx, ctx.queue)
+    }
+
+    /// A command buffer for the second queue (`Context::queue2`).
+    pub fn new2(ctx: &Arc<Context>) -> Result<Self> {
+        Self::on(ctx, ctx.queue2)
+    }
+
+    fn on(ctx: &Arc<Context>, queue: vk::Queue) -> Result<Self> {
         let d = &ctx.device;
         let pool = unsafe {
             d.create_command_pool(
@@ -45,8 +55,9 @@ impl Cmd {
                 &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
             )?[0]
         };
-        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
-        Ok(Self { ctx: ctx.clone(), pool, cb, fence })
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        let fence = unsafe { d.create_fence(&fence_info, None)? };
+        Ok(Self { ctx: ctx.clone(), pool, cb, fence, queue })
     }
 
     /// Starts recording. `reusable` allows submitting the same recording many times.
@@ -160,6 +171,11 @@ impl Cmd {
         self
     }
 
+    /// `wait_host_event` on a `HostEvent`.
+    pub fn wait_host(&self, e: &HostEvent) -> &Self {
+        self.wait_host_event(e.ev)
+    }
+
     pub fn reset_timestamps(&self, q: &Timestamps) -> &Self {
         unsafe { self.ctx.device.cmd_reset_query_pool(self.cb, q.pool, 0, q.n) };
         self
@@ -203,7 +219,7 @@ impl Cmd {
             })
             .collect();
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&w).signal_semaphore_infos(&s)];
-        unsafe { self.ctx.device.queue_submit2(self.ctx.queue, &info, fence)? };
+        unsafe { self.ctx.device.queue_submit2(self.queue, &info, fence)? };
         Ok(())
     }
 
@@ -301,5 +317,36 @@ impl Timestamps {
 impl Drop for Timestamps {
     fn drop(&mut self) {
         unsafe { self.ctx.device.destroy_query_pool(self.pool, None) };
+    }
+}
+
+/// An event the host sets for a command buffer that waits on it (`Cmd::wait_host_event`): lets a submission start
+/// before all of its inputs are written.
+pub struct HostEvent {
+    ctx: Arc<Context>,
+    pub ev: vk::Event,
+}
+
+impl HostEvent {
+    pub fn new(ctx: &Arc<Context>) -> Result<Self> {
+        let ev = unsafe { ctx.device.create_event(&vk::EventCreateInfo::default(), None)? };
+        Ok(Self { ctx: ctx.clone(), ev })
+    }
+
+    pub fn set(&self) -> Result<()> {
+        unsafe { self.ctx.device.set_event(self.ev)? };
+        Ok(())
+    }
+
+    /// Only once no submitted command still waits on it.
+    pub fn reset(&self) -> Result<()> {
+        unsafe { self.ctx.device.reset_event(self.ev)? };
+        Ok(())
+    }
+}
+
+impl Drop for HostEvent {
+    fn drop(&mut self) {
+        unsafe { self.ctx.device.destroy_event(self.ev, None) };
     }
 }

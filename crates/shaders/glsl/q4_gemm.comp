@@ -18,7 +18,7 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t a; uint64_t w; uint64_t y; uint64_t table; uint64_t list; uint64_t tiles;
-    uint m; uint n; uint k; uint mode; uint ldy; uint off; uint kl;
+    uint m; uint n; uint k; uint mode; uint ldy; uint off; uint kl; uint64_t grid;
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
 shared uvec4 As[256 * 4], Bs[64 * 4];
@@ -31,6 +31,7 @@ float silu(float v) { return v / (1.0 + exp(-v)); }
 void main() {
     uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, n0 = gl_WorkGroupID.x * 64u;
     uint64_t wb = p.w;
+    q4_grid = p.grid;
     bool listed = p.tiles != 0ul;
     if (!listed) {
         uint m0 = gl_WorkGroupID.y * 256u;

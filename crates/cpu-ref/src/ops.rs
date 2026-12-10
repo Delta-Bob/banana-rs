@@ -118,7 +118,10 @@ pub fn ggml_act_roundtrip(ty: model::ggml::GgmlType, x: &[f32], k: usize) -> Vec
             let dh = model::quant::f16_to_f32(f32_to_f16(d));
             b.iter_mut().for_each(|v| *v = (*v * id).round() * dh);
         }),
-        G::Q4K | G::Q5K | G::Q6K | G::IQ4XS => y.chunks_exact_mut(256).for_each(|b| {
+        G::BF16 => y.iter_mut().for_each(|v| *v = model::quant::bf16_to_f32(f32_to_bf16(*v))),
+        G::F16 => y.iter_mut().for_each(|v| *v = model::quant::f16_to_f32(f32_to_f16(*v))),
+        G::F32 => {}
+        _ => y.chunks_exact_mut(256).for_each(|b| {
             let mx = b.iter().copied().fold(0f32, |m, v| if v.abs() > m.abs() { v } else { m });
             if mx == 0.0 {
                 b.fill(0.0);
@@ -128,9 +131,6 @@ pub fn ggml_act_roundtrip(ty: model::ggml::GgmlType, x: &[f32], k: usize) -> Vec
             let d = 1.0 / is;
             b.iter_mut().for_each(|v| *v = ((*v * is).round().min(127.0)) * d);
         }),
-        G::BF16 => y.iter_mut().for_each(|v| *v = model::quant::bf16_to_f32(f32_to_bf16(*v))),
-        G::F16 => y.iter_mut().for_each(|v| *v = model::quant::f16_to_f32(f32_to_f16(*v))),
-        G::F32 => {}
     }
     debug_assert_eq!(y.len() % k, 0);
     y

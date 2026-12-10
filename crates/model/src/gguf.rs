@@ -122,6 +122,16 @@ impl Rd<'_> {
 }
 
 impl Gguf {
+    /// Tells the kernel that `data` (a view into a mapped file) is read at random: no readahead, so a page fault
+    /// reads 4 KiB, not a window around it (which would evict other cached pages of a big lookup table).
+    pub fn advise_random(data: &[u8]) {
+        let page = 4096;
+        let start = data.as_ptr() as usize / page * page;
+        let len = data.as_ptr() as usize + data.len() - start;
+        // SAFETY: an advice on pages of a live read-only mapping; it changes no contents
+        unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_RANDOM) };
+    }
+
     /// Opens a GGUF file; for a split model (`-00001-of-0000N.gguf`) every part is opened and merged.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();

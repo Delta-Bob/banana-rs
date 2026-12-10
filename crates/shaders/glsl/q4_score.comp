@@ -1,26 +1,72 @@
 #version 460
 // Qwen4 QSA indexer scores for token t = t0 + workgroup y at pos = params[0] + t (iqr [t][512], scores [y][stride]): score[b] = sum over the 4 indexer heads of relu(q_h · pooled[b])
 // / sqrt(128), for the nv = (pos + 1) / 4 complete blocks. Nothing to do while nv <= `top` (all blocks are kept).
-// A thread per block.
+// Eight adjacent lanes score a pooled key against up to four queries that share the same sequence.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
+#include "q4_slots.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; } p;
-shared vec4 q[128];
+layout(constant_id = 0) const uint KEY_LANES = 1u;
+layout(constant_id = 1) const uint BATCH = 0u;
+layout(constant_id = 2) const uint QUERIES = 1u;
+layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; uint pg; uint mask; uint kvf; } p;
+shared vec4 q[128 * QUERIES];
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer KeyWords { uvec2 v[]; };
+
+void score_block(uint b, uint lane, uint row, uint64_t pooled, uint pos) {
+    uint64_t key = pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 16) + uint64_t(b & 255u) * (p.kvf >= 2u ? 256ul : 512ul);
+    V4 k = V4(key);
+    KeyWords half_key = KeyWords(key);
+    vec4 dots[QUERIES];
+    [[unroll]] for (uint j = 0u; j < QUERIES; j++) dots[j] = vec4(0.0);
+    [[unroll]] for (uint i = lane; i < 32u; i += KEY_LANES) {
+        vec4 v;
+        if (p.kvf >= 2u) {
+            uvec2 packed = half_key.v[i];
+            v = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+        } else {
+            v = k.v[i];
+        }
+        [[unroll]] for (uint j = 0u; j < QUERIES; j++) {
+            uint start = 128u * j + i;
+            dots[j] += vec4(dot(q[start], v), dot(q[start + 32u], v),
+                            dot(q[start + 64u], v), dot(q[start + 96u], v));
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < QUERIES; j++) {
+        vec4 d = dots[j];
+        [[unroll]] for (uint offset = KEY_LANES / 2u; offset > 0u; offset >>= 1u)
+            d += subgroupShuffleXor(d, offset);
+        uint nv = (pos + j + 1u) / 4u;
+        if (lane == 0u && nv > p.top && b < nv) {
+            float s = 0.0;
+            [[unroll]] for (uint h = 0u; h < 4u; h++) s += max(d[h], 0.0) * inversesqrt(128.0);
+            F32(p.scores).v[(row + j) * p.stride + b] = s;
+        }
+    }
+}
 
 void main() {
-    uint tok = p.t0 + gl_WorkGroupID.y, nv = (RwU32(p.params).v[0] + tok + 1u) / 4u, b = gl_GlobalInvocationID.x;
-    if (nv <= p.top || gl_WorkGroupID.x * 256u >= nv) return;
-    if (gl_LocalInvocationID.x < 128u) q[gl_LocalInvocationID.x] = V4(p.iqr).v[tok * 128u + gl_LocalInvocationID.x];
-    barrier();
-    if (b >= nv) return;
-    V4 k = V4(p.pooled + uint64_t(b) * 512ul);
-    float d[4] = float[](0.0, 0.0, 0.0, 0.0);
-    for (uint i = 0u; i < 32u; i++) {
-        vec4 kv = k.v[i];
-        for (uint h = 0u; h < 4u; h++) d[h] += dot(q[h * 32u + i], kv);
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * QUERIES, tok = p.t0 + row;
+    uint64_t params = p.params, pooled = p.pooled;
+    if (BATCH != 0u) {
+        row = tok = gl_WorkGroupID.z;
+        uint slot = decode_slot(p.mask, row);
+        params = U64(p.params).v[3u * slot];
+        pooled += U64(p.params).v[3u * slot + 2u];
     }
-    float s = 0.0;
-    for (uint h = 0u; h < 4u; h++) s += max(d[h], 0.0) * inversesqrt(128.0);
-    F32(p.scores).v[gl_WorkGroupID.y * p.stride + b] = s;
+    uint pos = RwU32(params).v[0] + (BATCH != 0u ? 0u : tok);
+    uint nv = (pos + QUERIES) / 4u;
+    uint base = gl_WorkGroupID.x * 256u;
+    if (nv <= p.top || base >= nv) return;
+    for (uint i = tid; i < 128u * QUERIES; i += 256u) q[i] = V4(p.iqr).v[tok * 128u + i];
+    barrier();
+
+    uint b = base + tid / KEY_LANES;
+    uint lane = tid % KEY_LANES;
+    [[unroll]] for (uint i = 0u; i < KEY_LANES; i++, b += 256u / KEY_LANES) {
+        if (b < nv) score_block(b, lane, row, pooled, pos);
+    }
 }

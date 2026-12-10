@@ -13,23 +13,40 @@
 //             streams of res (a0 [nt][4][d]): the hyper-connection write-back of a sublayer output (a2, a3 point at
 //             zeros and a 1 with stride 0 when unused: no pointer here may be null, compilers hoist loads out of
 //             branches)
+//  4 router:  plain (y = logits [nt][257]), then the last workgroup to finish (counter a3, left at 0) runs the
+//             top-k of every token (q4_topk.glsl: ids a0, wts a1, routes a2 with token stride s3): no barrier
+//             and dispatch between the router and the experts
+//  5 output:  plain (y = logits [nt][ys]), and each token's argmax (ties: the last index, as the CLI's) to a0[t]:
+//             each workgroup leaves its best (value, row) in a1 [nt][workgroups][2], the last one done (counter a3)
+//             reduces them
 // A row is split over tpr = min(subgroup size, k / 64) lanes (a quarter of that in mode 2, so the 4 streams of a
-// channel share a subgroup), and a subgroup does sg / tpr rows at a time, `rows` times. nt is a specialization
-// constant (NTS), as is the LDS size (XSN >= nt x k floats + pads: as small as the matrix allows, for occupancy).
+// channel share a subgroup), a subgroup does sg / tpr rows. A lane takes the row's 64-column blocks in passes of
+// tpr blocks, and x is staged in LDS a pass at a time. nt is a specialization constant (NTS), as is the LDS size
+// (XSN >= nt x (64 tpr + pads) floats: as small as the matrix allows, for occupancy).
+// BAT (plain, combine, output; multiple decode rows, k a multiple of 2048, wave32): 8 lanes a row, a lane doing 4
+// of the 32 tasks a pass the one-token kernel gives its lanes, x staged in LDS a pass at a time (in registers,
+// nt x 64 floats a lane spill at nt = 4). Same arithmetic, same rounding as without.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define WG_REDUCE
-#define NTD 2u
+#define NTD 4u
 layout(constant_id = 2) const uint NTS = 1u;
-layout(constant_id = 3) const uint XSN = 8320u;
+layout(constant_id = 3) const uint XSN = 8704u;
+layout(constant_id = 4) const uint BAT = 0u;
 shared float xs[XSN];
 #define XS(i) xs[XP(i)]
-#include "q4.glsl"
+// plain, combine: a lane's 64 activations per token come straight from memory into registers (no staging, no
+// barrier: activation and weight loads overlap); hc down and hc up stage their (normed / summed) input in LDS
+// (every row of a workgroup reads all of it)
+float xr[NTD * 64u];
 layout(constant_id = 1) const uint MODE = 0u;
+#define XL(u, l) (MODE == 1u || MODE == 2u || BAT != 0u ? xs[xo[u] + (l)] : xr[(u) * 64u + (l)])
+#include "q4.glsl"
+#include "q4_topk.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t w; uint64_t x; uint64_t y; uint64_t a0; uint64_t a1; uint64_t a2; uint64_t a3;
-    uint n; uint k; uint rows; uint d; uint rank; float eps; uint s2; uint s3; uint ys;
+    uint n; uint k; uint d; uint rank; float eps; uint s2; uint s3; uint ys;
 } p;
 const uint NT = NTD;
 
@@ -38,75 +55,159 @@ float silu(float v) { return v / (1.0 + exp(-v)); }
 void main() {
     uint tid = gl_LocalInvocationID.x, s = gl_WorkGroupID.y, nl = p.rank + 4u;
     F32 x = F32(p.x);
-    uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // LDS floats per token
-    float ss[NT], r[NT];
-    [[unroll]] for (uint t = 0u; t < NT; t++) { ss[t] = 0.0; r[t] = 1.0; }
-    [[unroll]] for (uint t = 0u; t < NT; t++) {
-        if (t >= NTS) break;
-        if (MODE == 1u) {
-            // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products (its reduction then
-            // overlaps the weight loads)
-            uint o = (t * 4u + s) * p.d;   // d = 2048: 2 vec4 per lane, all loads issued up front
+    uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // input floats per token
+    uint ntask = ks / 64u, sg = gl_SubgroupSize;
+    uint tpr = BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
+    uint rpp = sg / tpr, passes = ntask / tpr;
+    uint cs = 64u * tpr;   // hc down, hc up: LDS floats per token
+    q4_init(tid);
+    float acc[NT], ss[NT], r[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) { acc[t] = 0.0; ss[t] = 0.0; r[t] = 1.0; }
+    if (MODE == 1u) {
+        // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (t >= NTS) break;
+            uint o = (t * 4u + s) * p.d;   // d = 2048: 2 vec4 per lane
             [[unroll]] for (uint j = 0u; j < 2u; j++) {
                 uint i = 4u * (tid + 256u * j);
-                vec4 v = V4(p.x).v[(o + i) / 4u], w = v * V4(p.a0).v[(s * p.d + i) / 4u];
+                vec4 v = V4(p.x).v[(o + i) / 4u], wv = v * V4(p.a0).v[(s * p.d + i) / 4u];
                 ss[t] += dot(v, v);
-                XS(t * ks + i) = w.x; XS(t * ks + i + 1u) = w.y; XS(t * ks + i + 2u) = w.z; XS(t * ks + i + 3u) = w.w;
+                XS(t * cs + i) = wv.x; XS(t * cs + i + 1u) = wv.y; XS(t * cs + i + 2u) = wv.z; XS(t * cs + i + 3u) = wv.w;
             }
-        } else if (MODE == 2u) {
+        }
+        barrier();
+    } else if (MODE == 2u) {
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (t >= NTS) break;
             uint o = t * 4u * nl;
             for (uint i = tid; i < nl; i += 256u) {
                 float v = x.v[o + i] + x.v[o + nl + i] + x.v[o + 2u * nl + i] + x.v[o + 3u * nl + i];
-                if (i < p.rank) XS(t * ks + i) = silu(v);
+                if (i < p.rank) XS(t * cs + i) = silu(v);
                 else if (gl_WorkGroupID.x == 0u) x.v[o + i] = v;
             }
-        } else {
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {   // k <= 4096: up to 4 vec4 per lane, issued up front
-                uint i = 4u * (tid + 256u * j);
-                if (i < p.k) {
-                    vec4 v = V4(p.x).v[(t * p.k + i) / 4u];
-                    XS(t * ks + i) = v.x; XS(t * ks + i + 1u) = v.y; XS(t * ks + i + 2u) = v.z; XS(t * ks + i + 3u) = v.w;
-                }
-            }
         }
-    }
-    barrier();
+        barrier();
+    } else if (TY == T_IQ4XS) barrier();
 
-    uint ntask = ks / 64u, sg = gl_SubgroupSize, tpr = min(MODE == 2u ? sg / 4u : sg, ntask), rpp = sg / tpr, passes = ntask / tpr;
     uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;
     uint rb = row_bytes(p.k);
     uint64_t w = MODE == 1u ? p.w + uint64_t(s * row_bytes(p.d)) : p.w;
-    for (uint rr = 0u; rr < p.rows; rr++) {
-        uint L = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
-        bool valid = L < p.n;
-        uint row = MODE == 2u ? (L % 4u) * p.d + L / 4u : L;
-        float acc[NT];
-        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
-        if (valid) for (uint q = 0u; q < passes; q++) dotn(w + uint64_t(row) * rb, tl + q * tpr, 0u, ks, NTS, acc);
-        [[unroll]] for (uint t = 0u; t < NT; t++) for (uint o = tpr / 2u; o >= 1u; o >>= 1) acc[t] += subgroupShuffleXor(acc[t], o);
-        if (MODE == 1u && rr == 0u) {
-            [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) {
-                r[t] = inversesqrt(wg_sum(ss[t]) / float(p.d) + p.eps);
-                if (gl_WorkGroupID.x == 0u && tid == 0u) F32(p.a1).v[t * 4u + s] = r[t];
+    uint L = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
+    bool valid = L < p.n;
+    uint row = MODE == 2u ? (L % 4u) * p.d + L / 4u : L;
+    if (BAT != 0u) {
+        // lane tl's partial j is the one-token kernel's lane tl + 8 j: its tasks in the same order, in one
+        // accumulator from a zero unknown to the compiler (as that loop's is: a literal 0 lets it reshape the
+        // K-quant sums), then added as that kernel's xor-16 and xor-8 steps add them (fp add commutes exactly)
+        float zero = uintBitsToFloat(p.n >> 31), part[4][NTD];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint t = 0u; t < NT; t++) part[j][t] = zero;
+        for (uint q = 0u; q < ks / 2048u; q++) {
+            barrier();
+            for (uint i = tid; i < NTS * 512u; i += 256u) {
+                uint t = i / 512u, c = 4u * (i % 512u);
+                vec4 v = V4(p.x).v[(t * p.k + 2048u * q + c) / 4u];
+                uint f = t * 2048u + c;
+                XS(f) = v.x; XS(f + 1u) = v.y; XS(f + 2u) = v.z; XS(f + 3u) = v.w;
+            }
+            barrier();
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                if (valid) dotn(w + uint64_t(row) * rb, tl + 8u * j + 32u * q, 0u - 2048u * q, 2048u, NTS, part[j]);
+        }
+        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = (part[0][t] + part[2][t]) + (part[1][t] + part[3][t]);
+    } else {
+        for (uint q = 0u; q < passes; q++) {
+            uint c0 = 64u * (tl + q * tpr);   // this lane's columns
+            if (MODE == 0u || MODE == 3u || MODE == 4u || MODE == 5u) {
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    if (t >= NTS) break;
+                    V4 xb = V4(p.x + 4ul * (t * p.k + c0));   // one address, constant offsets
+                    [[unroll]] for (uint v = 0u; v < 16u; v++) {
+                        vec4 a = xb.v[v];
+                        xr[t * 64u + 4u * v] = a.x; xr[t * 64u + 4u * v + 1u] = a.y; xr[t * 64u + 4u * v + 2u] = a.z; xr[t * 64u + 4u * v + 3u] = a.w;
+                    }
+                }
+            }
+            if (valid) dotn(w + uint64_t(row) * rb, tl + q * tpr, 0u - q * cs, cs, NTS, acc);
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < NT; t++) for (uint o = tpr / 2u; o >= 1u; o >>= 1) acc[t] += subgroupShuffleXor(acc[t], o);
+    if (MODE == 1u) {
+        [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) {
+            r[t] = inversesqrt(wg_sum(ss[t]) / float(p.d) + p.eps);
+            if (gl_WorkGroupID.x == 0u && tid == 0u) F32(p.a1).v[t * 4u + s] = r[t];
+        }
+    }
+    bool lead = valid && tl == 0u;
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        if (t >= NTS) break;
+        if (MODE == 0u || MODE == 4u || MODE == 5u) {
+            if (lead) F32(p.y).v[t * p.ys + L] = acc[t];
+        } else if (MODE == 1u) {
+            if (lead) F32(p.y).v[(t * 4u + s) * nl + L] = acc[t] * r[t] * 0.25;   // stride rank + 4 also for the head (no inject rows)
+        } else if (MODE == 2u) {
+            uint st = L % 4u, i = L / 4u;
+            float c = lead ? F32(p.a0).v[(t * 4u + st) * p.d + i] * F32(p.a2).v[t * 4u + st] * F32(p.a1).v[st * p.d + i] * sigmoid(acc[t]) : 0.0;
+            c += subgroupShuffleXor(c, tpr);
+            c += subgroupShuffleXor(c, 2u * tpr);
+            if (lead && st == 0u) F32(p.y).v[t * p.d + i] = c * 0.25;
+        } else {
+            if (lead) {
+                float v = acc[t] * F32(p.a3).v[t * p.s3] + F32(p.a2).v[t * p.s2 + L];
+                for (uint st = 0u; st < 4u; st++) F32(p.a0).v[(t * 4u + st) * p.d + L] += 2.0 * sigmoid(F32(p.a1).v[t * 4u * nl + st]) * v;
             }
         }
-        bool lead = valid && tl == 0u;
-        [[unroll]] for (uint t = 0u; t < NT; t++) {
-            if (t >= NTS) break;
-            if (MODE == 0u) {
-                if (lead) F32(p.y).v[t * p.ys + L] = acc[t];
-            } else if (MODE == 1u) {
-                if (lead) F32(p.y).v[(t * 4u + s) * nl + L] = acc[t] * r[t] * 0.25;   // stride rank + 4 also for the head (no inject rows)
-            } else if (MODE == 2u) {
-                uint st = L % 4u, i = L / 4u;
-                float c = lead ? F32(p.a0).v[(t * 4u + st) * p.d + i] * F32(p.a2).v[t * 4u + st] * F32(p.a1).v[st * p.d + i] * sigmoid(acc[t]) : 0.0;
-                c += subgroupShuffleXor(c, tpr);
-                c += subgroupShuffleXor(c, 2u * tpr);
-                if (lead && st == 0u) F32(p.y).v[t * p.d + i] = c * 0.25;
-            } else {
-                if (lead) {
-                    float v = acc[t] * F32(p.a3).v[t * p.s3] + F32(p.a2).v[t * p.s2 + L];
-                    for (uint st = 0u; st < 4u; st++) F32(p.a0).v[(t * 4u + st) * p.d + L] += 2.0 * sigmoid(F32(p.a1).v[t * 4u * nl + st]) * v;
+    }
+    if (MODE == 4u) {
+        // the last workgroup done sees every logit (stores reach L2 before the count; it reads coherently)
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) tk_sel[0] = atomicAdd(RwU32(p.a3).v[0], 1u);
+        barrier();
+        if (tk_sel[0] == gl_NumWorkGroups.x - 1u) {
+            if (tid == 0u) RwU32(p.a3).v[0] = 0u;
+            [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) topk(p.y, t, p.a0, p.a1, p.a2, p.s3);
+        }
+    }
+    if (MODE == 5u) {
+        uint nwg = gl_NumWorkGroups.x;
+        [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) {
+            // this workgroup's best row (a subgroup's rows: lanes tl == 0)
+            float v = lead ? acc[t] : -1.0 / 0.0;
+            uint i = lead ? L : 0u;
+            float m = subgroupMax(v);
+            i = subgroupMax(v == m ? i : 0u);
+            if (subgroupElect()) { tk_bv[gl_SubgroupID] = m; tk_bi[gl_SubgroupID] = i; }
+            barrier();
+            if (tid == 0u) {
+                float b = tk_bv[0]; uint w = tk_bi[0];
+                for (uint s = 1u; s < gl_NumSubgroups; s++) if (tk_bv[s] > b || (tk_bv[s] == b && tk_bi[s] > w)) { b = tk_bv[s]; w = tk_bi[s]; }
+                F32(p.a1).v[2u * (t * nwg + gl_WorkGroupID.x)] = b;
+                RwU32(p.a1).v[2u * (t * nwg + gl_WorkGroupID.x) + 1u] = w;
+            }
+            barrier();
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) tk_sel[0] = atomicAdd(RwU32(p.a3).v[0], 1u);
+        barrier();
+        if (tk_sel[0] == nwg - 1u) {
+            if (tid == 0u) RwU32(p.a3).v[0] = 0u;
+            [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) {
+                float b = -1.0 / 0.0; uint w = 0u;
+                for (uint j = tid; j < nwg; j += 256u) {
+                    float v = CF32(p.a1).v[2u * (t * nwg + j)];
+                    uint i = floatBitsToUint(CF32(p.a1).v[2u * (t * nwg + j) + 1u]);
+                    if (v > b || (v == b && i > w)) { b = v; w = i; }
+                }
+                float m = subgroupMax(b);
+                w = subgroupMax(b == m ? w : 0u);
+                barrier();
+                if (subgroupElect()) { tk_bv[gl_SubgroupID] = m; tk_bi[gl_SubgroupID] = w; }
+                barrier();
+                if (tid == 0u) {
+                    float bb = tk_bv[0]; uint ww = tk_bi[0];
+                    for (uint s = 1u; s < gl_NumSubgroups; s++) if (tk_bv[s] > bb || (tk_bv[s] == bb && tk_bi[s] > ww)) { bb = tk_bv[s]; ww = tk_bi[s]; }
+                    RwU32(p.a0).v[t] = ww;
                 }
             }
         }

@@ -6,7 +6,7 @@
 //!   kv-gate needle <corpus.txt> <len,len,..> <mode;mode;..>
 //!     A pass phrase hidden at 10/50/90% depth of a `len`-token haystack; greedy answer must contain it.
 //!
-//! Modes: fp8, or kbits,vbits[,norot] (see engine::parse_kvq). Model: models/Inkling-2-Mini or BANANA_MODEL.
+//! Modes: fp8, or kbits,vbits[,norot] (see engine::parse_kvq). Model: Inkling 2 Mini in the Hugging Face cache, or BANANA_MODEL.
 
 use anyhow::{Context, Result, ensure};
 
@@ -23,7 +23,10 @@ fn argmax(x: &[f32]) -> usize {
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 5, "usage: kv-gate kl|needle <corpus> <lens> <modes> [scored]");
-    let dir = std::env::var("BANANA_MODEL").unwrap_or("models/Inkling-2-Mini".into());
+    let dir = match std::env::var_os("BANANA_MODEL") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => model::hf::inkling().context("Inkling 2 Mini not in the Hugging Face cache: set BANANA_MODEL")?,
+    };
     let tok = text::Tokenizer::load(&dir)?;
     let corpus = std::fs::read_to_string(&a[2])?;
     let lens: Vec<usize> = a[3].split(',').map(|s| s.parse()).collect::<Result<_, _>>()?;

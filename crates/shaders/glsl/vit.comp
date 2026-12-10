@@ -1,0 +1,62 @@
+#version 460
+// Qwen4 vision encoder (see engine qwen4/vision.rs), the steps around its matrix multiplies. Row r = workgroup y.
+//  mode 0: layer norm of x f32 [n][1152] (weight w, bias b) -> o f16 [n][1152] (one workgroup per row)
+//  mode 1: x[r][c] += y[r][c] + b[c] (+ aux[r][c] if aux != 0), c < cols
+//  mode 2: o f16 [n][kp] = gelu(y[r][c] + b[c]) for c < cols, 0 for cols <= c < kp (padding to K steps of 32)
+//  mode 3: y [n][3 x 1152] + b -> q, k, v f16 [3][16][n][80] (head dims 72 .. 79 zero); q, k turned by 2D RoPE
+//          (aux: cos, sin [n][36]; pair (i, i + 36)), q scaled by 1 / sqrt(72)
+//  mode 4: o f32 [r][c] = y[r][c] + b[c]
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t y; uint64_t b; uint64_t w; uint64_t o; uint64_t aux; uint n; uint cols; uint kp; uint mode; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+
+float gelu(float x) { return 0.5 * x * (1.0 + tanh_s(0.7978846 * (x + 0.044715 * x * x * x))); }
+
+void main() {
+    uint t = gl_LocalInvocationID.x, r = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256u + t;
+    if (p.mode == 0u) {
+        F32 x = F32(p.x + uint64_t(r * 1152u) * 4ul);
+        float v[5], s = 0.0;
+        for (uint j = 0u; j < 5u; j++) { uint i = t + 256u * j; v[j] = i < 1152u ? x.v[i] : 0.0; s += v[j]; }
+        float mean = wg_sum(s) / 1152.0, q = 0.0;
+        for (uint j = 0u; j < 5u; j++) { uint i = t + 256u * j; float d = i < 1152u ? v[j] - mean : 0.0; q += d * d; }
+        float rs = inversesqrt(wg_sum(q) / 1152.0 + uintBitsToFloat(p.kp));   // kp: eps
+        for (uint j = 0u; j < 5u; j++) {
+            uint i = t + 256u * j;
+            if (i < 1152u) H16(p.o).v[r * 1152u + i] = float16_t((v[j] - mean) * rs * F32(p.w).v[i] + F32(p.b).v[i]);
+        }
+    } else if (p.mode == 1u) {
+        if (c >= p.cols) return;
+        uint i = r * p.cols + c;
+        float a = p.aux != 0ul ? F32(p.aux).v[i] : 0.0;
+        F32(p.x).v[i] += F32(p.y).v[i] + F32(p.b).v[c] + a;
+    } else if (p.mode == 2u) {
+        if (c >= p.kp) return;
+        H16(p.o).v[r * p.kp + c] = float16_t(c < p.cols ? gelu(F32(p.y).v[r * p.cols + c] + F32(p.b).v[c]) : 0.0);
+    } else if (p.mode == 3u) {
+        // c: (part, head, dim) of 3 x 16 x 80
+        if (c >= 3840u) return;
+        uint part = c / 1280u, hd = c / 80u % 16u, d = c % 80u;
+        float v = 0.0;
+        if (d < 72u) {
+            uint base = part * 1152u + hd * 72u;
+            float a = F32(p.y).v[r * 3456u + base + d % 36u] + F32(p.b).v[base + d % 36u];
+            if (part == 2u) {
+                v = F32(p.y).v[r * 3456u + base + d] + F32(p.b).v[base + d];
+            } else {
+                float e = F32(p.y).v[r * 3456u + base + d % 36u + 36u] + F32(p.b).v[base + d % 36u + 36u];
+                vec2 cs = vec2(F32(p.aux).v[(r * 36u + d % 36u) * 2u], F32(p.aux).v[(r * 36u + d % 36u) * 2u + 1u]);
+                v = d < 36u ? a * cs.x - e * cs.y : a * cs.y + e * cs.x;
+                if (part == 0u) v *= 0.11785113;   // 1 / sqrt(72)
+            }
+        }
+        H16(p.o).v[((part * 16u + hd) * p.n + r) * 80u + d] = float16_t(v);
+    } else {
+        if (c >= p.cols) return;
+        F32(p.o).v[r * p.cols + c] = F32(p.y).v[r * p.cols + c] + F32(p.b).v[c];
+    }
+}

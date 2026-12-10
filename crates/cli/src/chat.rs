@@ -1,0 +1,780 @@
+//! One model behind the server: prompt building (chat template, images), the prompt cache, sampling with MTP
+//! drafts, and parsing the output into reasoning, text and tool calls.
+
+use std::io::IsTerminal;
+use std::time::Instant;
+
+use anyhow::{Result, anyhow, ensure};
+use engine::qwen4::{Engine, vision};
+use serde_json::{Value, json};
+
+use crate::speculate::Lookahead;
+
+const THINK: u32 = 248068;
+const THINK_END: u32 = 248069;
+const TOOL: u32 = 248058;
+const TOOL_END: u32 = 248059;
+/// candidates kept for sampling when top_k is 0 (llama.cpp keeps all; the rest have no mass that matters)
+const MAX_CANDIDATES: usize = 1000;
+
+#[derive(Clone, Copy)]
+pub struct Sampling {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub seed: Option<u64>,
+}
+
+/// A generation request, API-independent.
+pub struct Gen {
+    /// messages in the chat template's form; image parts are {"type": "image"}, their files in `images` in order
+    pub messages: Vec<Value>,
+    /// OpenAI-style tools ({"type": "function", "function": {name, description, parameters}})
+    pub tools: Vec<Value>,
+    pub images: Vec<Vec<u8>>,
+    /// the template's reasoning_effort (off, low, high, xhigh); None: the template's default
+    pub effort: Option<String>,
+    pub max_tokens: Option<usize>,
+    pub sampling: Sampling,
+    pub stop: Vec<String>,
+}
+
+pub enum Ev {
+    /// the prompt is in: its token count, of which `cached` came from the prompt cache
+    Start { prompt: usize, cached: usize },
+    Think(String),
+    Text(String),
+    Tool { name: String, args: Value },
+}
+
+#[derive(PartialEq)]
+pub enum Finish {
+    Stop,
+    Length,
+    Tools,
+    StopSeq(String),
+}
+
+pub struct Done {
+    pub finish: Finish,
+    pub prompt: usize,
+    pub cached: usize,
+    pub generated: usize,
+    pub prompt_ms: f64,
+    pub gen_ms: f64,
+}
+
+pub struct Model {
+    pub name: String,
+    pub ctx: usize,
+    e: Engine,
+    vision: Option<vision::Vision>,
+    tok: text::Tokenizer,
+    tpl: text::ChatTemplate,
+    eos: Vec<u32>,
+    pad: u32,
+    pub sampling: Sampling,
+    pub spec: bool,
+    /// (first slot, content hash) of the images in the engine
+    imgs: Vec<(usize, u64)>,
+    batch_images: Vec<Vec<(usize, u64)>>,
+}
+
+/// An image ready for the encoder: RGB at its target size.
+struct Img {
+    key: u64,
+    rgb: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+fn image_key(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hs);
+    hs.finish()
+}
+
+fn load_img(b: &[u8]) -> Result<Img> {
+    let img = image::load_from_memory(b)?.to_rgb8();
+    let (w, h) = vision::target_size(img.width() as usize, img.height() as usize);
+    let img = if (img.width() as usize, img.height() as usize) == (w, h) {
+        img
+    } else {
+        image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::CatmullRom)
+    };
+    Ok(Img { key: image_key(b), rgb: img.into_raw(), w, h })
+}
+
+/// Size only (for token counts): (nx, ny) merged tokens.
+fn img_grid(b: &[u8]) -> Result<(usize, usize)> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format()?.into_dimensions()?;
+    let (w, h) = vision::target_size(w as usize, h as usize);
+    Ok((w / 32, h / 32))
+}
+
+impl Model {
+    pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, ctx: usize, parallel: usize, kv: &str, spec: bool) -> Result<Self> {
+        let g = model::gguf::Gguf::open(path)?;
+        let tok = text::Tokenizer::from_gguf(&g)?;
+        let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
+        let eos = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.special(s)).collect();
+        let f = |k: &str, d: f32| g.f32(&format!("general.sampling.{k}")).unwrap_or(d);
+        let sampling = Sampling { temp: f("temp", 0.8), top_k: g.u64("general.sampling.top_k").unwrap_or(40) as usize, top_p: f("top_p", 0.95), min_p: f("min_p", 0.0), seed: None };
+        let pad = g.u64("qwen4exp.ple.image_token_id").unwrap_or(248056) as u32;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("qwen4").trim_end_matches(".gguf");
+        let name = name.split("-00001-of-").next().unwrap_or(name).to_string();
+        let vision = mmproj.map(vision::Vision::load).transpose()?;
+        let e = if parallel == 1 {
+            match Engine::load_with(path, ctx, spec, kv) {
+                Err(e) if spec && e.is::<engine::qwen4::NoFit>() => {
+                    let fit = e.downcast_ref::<engine::qwen4::NoFit>().map_or(0, |n| n.fit);
+                    eprintln!("  note      MTP speculative decoding off: VRAM is short at {ctx} tokens (with it, -c {fit} fits)");
+                    Engine::load_with(path, ctx, false, kv)?
+                }
+                r => r?,
+            }
+        } else {
+            Engine::load_batch_with(path, ctx, parallel, kv)?
+        };
+        let spec = spec && e.has_mtp();
+        Ok(Self { name, ctx, e, vision, tok, tpl, eos, pad, sampling, spec, imgs: Vec::new(), batch_images: vec![Vec::new(); parallel] })
+    }
+
+    /// The prompt text, and whether it leaves the model thinking.
+    fn render(&self, g: &Gen) -> Result<(String, bool)> {
+        let mut ctx = json!({"messages": g.messages, "add_generation_prompt": true});
+        if let Some(effort) = &g.effort {
+            ctx["reasoning_effort"] = effort.as_str().into();
+        }
+        if !g.tools.is_empty() {
+            ctx["tools"] = Value::from(g.tools.clone());
+        }
+        let text = self.tpl.render(ctx)?;
+        let thinking = text.ends_with("<think>");
+        Ok((text, thinking))
+    }
+
+    /// The prompt's token count (images by their size alone).
+    pub fn count(&self, g: &Gen) -> Result<usize> {
+        let ids = self.tok.encode(&self.render(g)?.0, true);
+        let mut n = ids.len();
+        for b in &g.images {
+            let (nx, ny) = img_grid(b)?;
+            n += nx * ny - 1;
+        }
+        Ok(n)
+    }
+
+    fn prompt(&self, g: &Gen, sizes: &[(usize, usize)]) -> Result<(Vec<u32>, Vec<(usize, usize, usize, usize)>, bool)> {
+        let (text, thinking) = self.render(g)?;
+        let raw = self.tok.encode(&text, true);
+        // each image placeholder becomes the image's nx ny pads
+        let mut ids = Vec::with_capacity(raw.len());
+        let mut placed = Vec::new(); // (start, image index, nx, ny)
+        for &t in &raw {
+            if t != self.pad {
+                ids.push(t);
+                continue;
+            }
+            let k = placed.len();
+            let &(nx, ny) = sizes.get(k).ok_or_else(|| anyhow!("more image placeholders than images"))?;
+            placed.push((ids.len(), k, nx, ny));
+            ids.extend(std::iter::repeat_n(self.pad, nx * ny));
+        }
+        ensure!(placed.len() == sizes.len(), "{} images but {} placeholders", sizes.len(), placed.len());
+        ensure!(!ids.is_empty(), "empty prompt");
+        ensure!(ids.len() < self.ctx, "the prompt ({} tokens) does not fit the context ({})", ids.len(), self.ctx);
+        ensure!(self.vision.is_some() || sizes.is_empty(), "no vision encoder (mmproj) loaded");
+
+        Ok((ids, placed, thinking))
+    }
+
+    /// Runs a request; `out` gets the events and returns false to stop (the client is gone).
+    pub fn generate(&mut self, g: &Gen, out: &mut dyn FnMut(Ev) -> bool) -> Result<Done> {
+        let t0 = Instant::now();
+        let imgs = g.images.iter().map(|b| load_img(b)).collect::<Result<Vec<_>>>()?;
+        let sizes: Vec<_> = imgs.iter().map(|img| (img.w / 32, img.h / 32)).collect();
+        let (ids, placed, thinking) = self.prompt(g, &sizes)?;
+
+        // prompt cache: continue the engine's tokens, or restore the snapshot taken one token before the last
+        // prompt's end, or start over; images in the reused part must be the same
+        let have = self.e.tokens();
+        let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        for &(s, key) in &self.imgs {
+            if s < common && !placed.iter().any(|&(ps, k, _, _)| ps == s && imgs[k].key == key) {
+                common = common.min(s);
+            }
+        }
+        let from = if common == have.len() && common < ids.len() {
+            common
+        } else if let Some(p) = self.e.saved().filter(|&p| p <= common && p < ids.len()) {
+            self.e.restore()?;
+            p
+        } else {
+            self.e.reset()?;
+            0
+        };
+        self.imgs.retain(|&(s, _)| s < from);
+        for &(s, k, nx, ny) in placed.iter().filter(|p| p.0 >= from) {
+            let im = &imgs[k];
+            let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &im.rgb, im.w, im.h)?;
+            ensure!((enx, eny) == (nx, ny), "image grid");
+            self.e.add_image(s, nx, ny, emb)?;
+            self.imgs.push((s, im.key));
+        }
+        let n = ids.len();
+        if from < n - 1 {
+            // progress on one line that rewrites itself, on a terminal only
+            let (t, total, tty) = (Instant::now(), n - from, std::io::stderr().is_terminal());
+            self.e.prefill_with(&ids[from..n - 1], &mut |done| {
+                let s = t.elapsed().as_secs_f64();
+                if tty {
+                    eprint!("\r\x1b[K    prefill {}/{total} tokens, {s:.1} s, {:.0} tok/s", done + 1, done as f64 / s.max(1e-9));
+                }
+            })?;
+            if tty {
+                eprint!("\r\x1b[K");
+            }
+        }
+        self.e.save()?;
+        if self.spec {
+            // step does not write the MTP row of the token it runs: the draft block's row for the last prompt
+            // token (it would read stale memory there, which can hang the GPU)
+            self.e.draft_history(&ids[n - 1..])?;
+        }
+        let mut logits = self.e.prefill(&ids[n - 1..])?;
+        let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
+        let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if !out(Ev::Start { prompt: n, cached: from }) {
+            return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
+        }
+
+        let t1 = Instant::now();
+        let s = g.sampling;
+        let mut rng = initial_seed(s);
+        let vocab = logits.len();
+        let mut p = Parser::new(thinking, g.stop.clone(), g.tools.clone());
+        let max = g.max_tokens.unwrap_or(usize::MAX);
+        let mut generated = 0;
+        let mut next = vec![sample(&logits, &s, &mut rng)];
+        let profile_decode = std::env::var_os("BANANA_PROFILE").is_some();
+        let mut proposals = 0;
+        let mut accepted = 0;
+        let mut draft_time = std::time::Duration::ZERO;
+        let mut verify_time = std::time::Duration::ZERO;
+        let finish = 'run: loop {
+            for &t in &next {
+                generated += 1;
+                if self.eos.contains(&t) {
+                    break 'run p.end(out).unwrap_or(Finish::Stop);
+                }
+                match p.push(&self.tok, t, out) {
+                    Some(f) => break 'run f,
+                    None if !p.alive => break 'run Finish::Stop,
+                    None => {}
+                }
+                if generated >= max || self.e.room() == 0 {
+                    p.end(out);
+                    break 'run Finish::Length;
+                }
+            }
+            let x = *next.last().unwrap();
+            next = if let Some(lookup) = &mut lookahead {
+                lookup.step(&mut self.e, &next, max - generated + 1)?
+            } else if !self.spec || self.e.room() < 2 {
+                logits = self.e.verify(&[x])?;
+                vec![sample(&logits, &s, &mut rng)]
+            } else {
+                let start_draft = profile_decode.then(Instant::now);
+                self.e.draft(&next)?;
+                let proposal = Distribution::new(&self.e.draft_logits(), &s, true);
+                let d = proposal.draw(&mut rng);
+                if let Some(start) = start_draft { draft_time += start.elapsed(); }
+                let start_verify = profile_decode.then(Instant::now);
+                logits = self.e.verify(&[x, d])?;
+                if let Some(start) = start_verify { verify_time += start.elapsed(); }
+                let target = Distribution::new(&logits[..vocab], &s, true);
+                proposals += 1;
+                let offered = proposal.probability(d);
+                let wanted = target.probability(d);
+                let draw = uniform(&mut rng);
+                if wanted >= offered || draw * offered < wanted {
+                    accepted += 1;
+                    vec![d, Distribution::new(&logits[vocab..], &s, true).draw(&mut rng)]
+                } else {
+                    self.e.rewind(1);
+                    vec![target.residual(&proposal).draw(&mut rng)]
+                }
+            };
+        };
+        if profile_decode {
+            let kernels = self.e.profile(false)?;
+            eprintln!("  decode profile: {accepted}/{proposals} sampled drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
+                100.0 * self.e.cache_hit_rate(), draft_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64,
+                verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels[..kernels.len().min(12)]);
+        }
+        Ok(Done { finish, prompt: n, cached: from, generated, prompt_ms, gen_ms: t1.elapsed().as_secs_f64() * 1e3 })
+    }
+
+    pub fn admit(&mut self, g: Gen, free: &[usize]) -> Result<(usize, BatchGen)> {
+        let started = Instant::now();
+        let sizes = g.images.iter().map(|bytes| img_grid(bytes)).collect::<Result<Vec<_>>>()?;
+        let keys: Vec<_> = g.images.iter().map(|bytes| image_key(bytes)).collect();
+        let (ids, placed, thinking) = self.prompt(&g, &sizes)?;
+        let reusable = |sequence: usize| {
+            let have = self.e.sequence_history(sequence);
+            let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            for &(pos, key) in &self.batch_images[sequence] {
+                if pos < common && !placed.iter().any(|&(start, image, _, _)| start == pos && keys[image] == key) {
+                    common = pos;
+                }
+            }
+            for &(pos, image, _, _) in &placed {
+                if pos < common && !self.batch_images[sequence].contains(&(pos, keys[image])) {
+                    common = pos;
+                }
+            }
+            if common == have.len() && common < ids.len() {
+                (common, false)
+            } else if let Some(at) = self.e.saved_sequence(sequence).filter(|&at| at <= common && at < ids.len()) {
+                (at, true)
+            } else {
+                (0, false)
+            }
+        };
+        let (slot, (cached, restore)) = free.iter().map(|&slot| (slot, reusable(slot)))
+            .max_by_key(|&(_, (cached, _))| cached).expect("admission needs a free slot");
+        if restore {
+            self.e.restore_sequence(slot)?;
+            self.batch_images[slot].retain(|&(pos, _)| pos < cached);
+        } else if cached == 0 {
+            self.reset_batch_slot(slot)?;
+        }
+        let mut images: Vec<_> = placed.into_iter().zip(g.images).filter_map(|((pos, index, nx, ny), bytes)| {
+            let key = keys[index];
+            (pos >= cached && !self.batch_images[slot].contains(&(pos, key)))
+                .then_some((pos, nx, ny, bytes))
+        }).collect();
+        images.reverse();
+        Ok((slot, BatchGen {
+            ids, images, text_only: sizes.is_empty(), cached, started, decoding: None, next: None, generated: 0,
+            parser: Parser::new(thinking, g.stop, g.tools),
+            sampling: g.sampling, rng: initial_seed(g.sampling), max: g.max_tokens.unwrap_or(usize::MAX),
+        }))
+    }
+
+    /// Process at most one prompt chunk so active requests can decode between chunks.
+    pub fn prefill_batch_chunk(&mut self, slot: usize, g: &mut BatchGen, decoding: bool, limit: usize) -> Result<()> {
+        let pos = self.e.sequence_history(slot).len();
+        if let Some((start, nx, ny, bytes)) = g.images.last().filter(|entry| entry.0 == pos) {
+            self.e.release_serving_scratch()?;
+            let image = load_img(bytes)?;
+            let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &image.rgb, image.w, image.h)?;
+            ensure!((*nx, *ny) == (enx, eny), "image grid");
+            self.e.add_sequence_image(slot, *start, *nx, *ny, emb)?;
+            self.batch_images[slot].push((*start, image.key));
+            g.images.pop();
+            return Ok(());
+        }
+        let chunk = if decoding { self.e.chunk.min(256) } else { self.e.chunk };
+        let end = (pos + chunk).min(limit).min(g.ids.len() - 1).min(g.images.last().map_or(usize::MAX, |image| image.0));
+        // While no client is decoding, use GPU prefill time to fault in the next PLE rows.
+        let next = if decoding {
+            &[]
+        } else {
+            &g.ids[end..(end + chunk).min(g.ids.len() - 1)]
+        };
+        self.e.prefill_serving(slot, &g.ids[pos..end], next)
+    }
+
+    pub fn prefix_len(&self, slot: usize) -> usize {
+        self.e.sequence_history(slot).len()
+    }
+
+    pub fn shared_prompt(&self, target: usize, dst: &BatchGen, source: usize, src: &BatchGen) -> Option<usize> {
+        if !dst.text_only || !src.text_only || src.decoding.is_some() {
+            return None;
+        }
+        let at = dst.ids[..dst.ids.len() - 1].iter().zip(&src.ids[..src.ids.len() - 1])
+            .take_while(|(a, b)| a == b).count();
+        (at >= self.prefix_len(target) + self.e.chunk && at >= self.prefix_len(source)).then_some(at)
+    }
+
+    pub fn fork_prompt(&mut self, source: usize, target: usize, dst: &mut BatchGen) -> Result<()> {
+        dst.cached = self.e.fork_sequence(source, target)?;
+        self.batch_images[target].clear();
+        Ok(())
+    }
+
+    pub fn release_prefill_scratch(&mut self) -> Result<()> {
+        self.e.release_serving_scratch()
+    }
+
+    pub fn save_prompt(&mut self, slot: usize, g: &BatchGen) -> Result<()> {
+        if g.decoding.is_none() && self.e.sequence_history(slot).len() >= self.e.chunk {
+            self.e.save_sequence(slot)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_batch_slot(&mut self, slot: usize) -> Result<()> {
+        self.e.reset_sequence(slot)?;
+        self.batch_images[slot].clear();
+        Ok(())
+    }
+
+    pub fn needs_prefill(&self, slot: usize, g: &BatchGen) -> bool {
+        g.decoding.is_none() && (!g.images.is_empty() || self.e.sequence_history(slot).len() < g.ids.len() - 1)
+    }
+
+    pub fn decode_batch(&mut self, tokens: &[(usize, u32)]) -> Result<Vec<Vec<f32>>> {
+        self.e.step_active(tokens)
+    }
+
+    pub fn accept_batch(&self, slot: usize, g: &mut BatchGen, token: u32, out: &mut dyn FnMut(Ev) -> bool) -> Option<Done> {
+        let n = g.ids.len();
+        if g.decoding.is_none() {
+            g.decoding = Some(Instant::now());
+            if !out(Ev::Start { prompt: n, cached: g.cached }) {
+                return Some(g.done(Finish::Stop));
+            }
+        }
+        g.generated += 1;
+        let finish = if self.eos.contains(&token) {
+            Some(g.parser.end(out).unwrap_or(Finish::Stop))
+        } else if let Some(finish) = g.parser.push(&self.tok, token, out) {
+            Some(finish)
+        } else if !g.parser.alive {
+            Some(Finish::Stop)
+        } else if g.generated >= g.max || self.e.sequence_history(slot).len() >= self.ctx {
+            g.parser.end(out);
+            Some(Finish::Length)
+        } else {
+            g.next = Some(token);
+            None
+        };
+        finish.map(|finish| g.done(finish))
+    }
+
+}
+
+pub struct BatchGen {
+    ids: Vec<u32>,
+    images: Vec<(usize, usize, usize, Vec<u8>)>,
+    text_only: bool,
+    cached: usize,
+    started: Instant,
+    decoding: Option<Instant>,
+    next: Option<u32>,
+    generated: usize,
+    parser: Parser,
+    sampling: Sampling,
+    rng: u64,
+    max: usize,
+}
+
+impl BatchGen {
+    pub fn token(&self) -> u32 {
+        self.next.unwrap_or_else(|| *self.ids.last().unwrap())
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        sample_with_candidates(logits, &self.sampling, &mut self.rng, true)
+    }
+
+    fn done(&self, finish: Finish) -> Done {
+        let decoding = self.decoding.expect("started decoding");
+        Done {
+            finish, prompt: self.ids.len(), cached: self.cached, generated: self.generated,
+            prompt_ms: decoding.duration_since(self.started).as_secs_f64() * 1e3,
+            gen_ms: decoding.elapsed().as_secs_f64() * 1e3,
+        }
+    }
+}
+
+fn initial_seed(sampling: Sampling) -> u64 {
+    sampling.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)) | 1
+}
+
+/// llama.cpp's default chain for the samplers we take: top-k, top-p, min-p, then temperature.
+fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
+    sample_with_candidates(l, s, rng, false)
+}
+
+fn select_candidates(logits: &[f32], k: usize) -> Vec<u32> {
+    let mut indices: Vec<u32> = (0..logits.len() as u32).collect();
+    let compare = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+    indices.select_nth_unstable_by(k - 1, compare);
+    indices.truncate(k);
+    indices.sort_by(compare);
+    indices
+}
+
+/// The usual small top-k can reject most of the vocabulary against one retained threshold.
+/// Defer to the original selection whenever ties could affect a seeded sample.
+fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    fn rank(value: f32) -> u32 {
+        let bits = value.to_bits();
+        if bits & 0x8000_0000 != 0 { !bits } else { bits ^ 0x8000_0000 }
+    }
+
+    let mut top = BinaryHeap::from(logits[..k].iter().enumerate()
+        .map(|(i, &value)| Reverse((rank(value), i as u32))).collect::<Vec<_>>());
+    let mut threshold = top.peek().unwrap().0.0;
+    let mut tied = false;
+    for (i, &value) in logits.iter().enumerate().skip(k) {
+        let value = rank(value);
+        if value > threshold {
+            *top.peek_mut().unwrap() = Reverse((value, i as u32));
+            let next = top.peek().unwrap().0.0;
+            tied = next == threshold;
+            threshold = next;
+        } else if value == threshold {
+            tied = true;
+        }
+    }
+    let ranked = top.into_sorted_vec();
+    if tied || ranked.windows(2).any(|p| p[0].0.0 == p[1].0.0) {
+        select_candidates(logits, k)
+    } else {
+        ranked.into_iter().map(|Reverse((_, i))| i).collect()
+    }
+}
+
+fn sample_with_candidates(l: &[f32], s: &Sampling, rng: &mut u64, batched: bool) -> u32 {
+    if s.temp <= 0.0 {
+        return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    }
+    Distribution::new(l, s, batched).draw(rng)
+}
+
+struct Distribution {
+    tokens: Vec<u32>,
+    weights: Vec<f32>,
+    total: f32,
+}
+
+impl Distribution {
+    fn new(l: &[f32], s: &Sampling, batched: bool) -> Self {
+        let k = if s.top_k == 0 { MAX_CANDIDATES } else { s.top_k.min(MAX_CANDIDATES) }.min(l.len());
+        let ix = if batched && k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) };
+        let m = l[ix[0] as usize];
+        let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();
+        let z: f32 = p.iter().sum();
+        let mut keep = ix.len();
+        let mut cum = 0.0;
+        for (i, q) in p.iter().enumerate() {
+            cum += q / z;
+            if cum >= s.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        keep = keep.min(p.iter().take_while(|&&q| q >= s.min_p * p[0]).count().max(1));
+        let weights: Vec<f32> = ix[..keep].iter().map(|&i| ((l[i as usize] - m) / s.temp).exp()).collect();
+        let total = weights.iter().sum();
+        Self { tokens: ix[..keep].to_vec(), weights, total }
+    }
+
+    fn probability(&self, token: u32) -> f32 {
+        self.tokens.iter().position(|&id| id == token)
+            .map_or(0.0, |index| self.weights[index] / self.total)
+    }
+
+    // After rejection, the residual restores the target probability mass that neither
+    // distribution could assign to an accepted proposal.
+    fn residual(&self, proposal: &Self) -> Self {
+        let weights: Vec<_> = self.tokens.iter().zip(&self.weights).map(|(&token, &weight)| {
+            (weight / self.total - proposal.probability(token)).max(0.0)
+        }).collect();
+        let total = weights.iter().sum();
+        Self { tokens: self.tokens.clone(), weights, total }
+    }
+
+    fn draw(&self, rng: &mut u64) -> u32 {
+        let u = uniform(rng) * self.total;
+        let mut cumulative = 0.0;
+        for (&token, &weight) in self.tokens.iter().zip(&self.weights) {
+            cumulative += weight;
+            if u < cumulative {
+                return token;
+            }
+        }
+        *self.tokens.last().unwrap()
+    }
+}
+
+fn uniform(rng: &mut u64) -> f32 {
+    *rng ^= *rng >> 12;
+    *rng ^= *rng << 25;
+    *rng ^= *rng >> 27;
+    (rng.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+#[derive(PartialEq)]
+enum Mode {
+    Think,
+    Text,
+    Tool,
+}
+
+/// Token stream -> events: reasoning until `</think>`, then text, with `<tool_call>` blocks parsed whole. Stop
+/// strings cut the text (held back by their length so a stop string is never sent).
+struct Parser {
+    mode: Mode,
+    bytes: Vec<u8>,
+    held: String,
+    tool: String,
+    /// whether the current think / text segment has had a non-whitespace character yet
+    started: bool,
+    tools_called: bool,
+    stop: Vec<String>,
+    tools: Vec<Value>,
+    alive: bool,
+}
+
+impl Parser {
+    fn new(thinking: bool, stop: Vec<String>, tools: Vec<Value>) -> Self {
+        let mode = if thinking { Mode::Think } else { Mode::Text };
+        Self { mode, bytes: Vec::new(), held: String::new(), tool: String::new(), started: false, tools_called: false, stop, tools, alive: true }
+    }
+
+    fn push(&mut self, tok: &text::Tokenizer, t: u32, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        match t {
+            THINK_END if self.mode == Mode::Think => {
+                self.flush(out);
+                self.mode = Mode::Text;
+                self.started = false;
+            }
+            TOOL if self.mode != Mode::Tool => {
+                self.flush(out);
+                self.mode = Mode::Tool;
+                self.tool.clear();
+            }
+            TOOL_END if self.mode == Mode::Tool => {
+                if let Some((name, args)) = parse_tool(&self.tool, &self.tools) {
+                    self.tools_called = true;
+                    self.alive &= out(Ev::Tool { name, args });
+                }
+                self.mode = Mode::Text;
+            }
+            THINK | THINK_END | TOOL | TOOL_END => {}
+            _ if tok.is_special(t) => {}
+            _ => {
+                self.bytes.extend(tok.token_bytes(t));
+                let n = match std::str::from_utf8(&self.bytes) {
+                    Ok(s) => s.len(),
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => self.bytes.len(),
+                };
+                let s = String::from_utf8_lossy(&self.bytes[..n]).into_owned();
+                self.bytes.drain(..n);
+                return self.text(s, out);
+            }
+        }
+        None
+    }
+
+    fn text(&mut self, s: String, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        if self.mode == Mode::Tool {
+            self.tool += &s;
+            return None;
+        }
+        let s = if self.started { s } else { s.trim_start().to_string() };
+        if s.is_empty() {
+            return None;
+        }
+        self.started = true;
+        self.held += &s;
+        if let Some((i, st)) = self.stop.iter().filter_map(|st| self.held.find(st.as_str()).map(|i| (i, st))).min_by_key(|x| x.0) {
+            let st = st.clone();
+            self.held.truncate(i);
+            self.flush(out);
+            return Some(Finish::StopSeq(st));
+        }
+        let keep = self.stop.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
+        let mut cut = self.held.len().saturating_sub(keep);
+        while !self.held.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            let rest = self.held.split_off(cut);
+            let s = std::mem::replace(&mut self.held, rest);
+            self.emit(s, out);
+        }
+        None
+    }
+
+    fn emit(&mut self, s: String, out: &mut dyn FnMut(Ev) -> bool) {
+        if s.is_empty() {
+            return;
+        }
+        let ev = if self.mode == Mode::Think { Ev::Think(s) } else { Ev::Text(s) };
+        self.alive &= out(ev);
+    }
+
+    fn flush(&mut self, out: &mut dyn FnMut(Ev) -> bool) {
+        let s = std::mem::take(&mut self.held);
+        let s = if self.mode == Mode::Think { s.trim_end().to_string() } else { s };
+        self.emit(s, out);
+    }
+
+    /// End of output: flushes; Some(Tools) when tools were called.
+    fn end(&mut self, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        self.flush(out);
+        self.tools_called.then_some(Finish::Tools)
+    }
+}
+
+/// `<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>` -> (NAME, {P: VALUE}); values are JSON
+/// unless the tool's schema says the parameter is a string.
+fn parse_tool(s: &str, tools: &[Value]) -> Option<(String, Value)> {
+    let s = s.trim().strip_prefix("<function=")?;
+    let (name, mut rest) = s.split_once('>')?;
+    let name = name.trim().to_string();
+    let schema = tools.iter().find(|t| t["function"]["name"] == name.as_str()).map(|t| &t["function"]["parameters"]["properties"]);
+    let mut args = serde_json::Map::new();
+    while let Some(i) = rest.find("<parameter=") {
+        let (p, after) = rest[i + 11..].split_once('>')?;
+        let end = after.find("</parameter>").unwrap_or(after.len());
+        let v = after[..end].strip_prefix('\n').unwrap_or(&after[..end]);
+        let v = v.strip_suffix('\n').unwrap_or(v);
+        let is_str = schema.map(|s| &s[p.trim()]["type"]).is_some_and(|t| t == "string");
+        let val = if is_str { Value::from(v) } else { serde_json::from_str(v).unwrap_or_else(|_| Value::from(v)) };
+        args.insert(p.trim().to_string(), val);
+        rest = &after[(end + 12).min(after.len())..];
+    }
+    Some((name, Value::Object(args)))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{Distribution, heap_candidates, select_candidates};
+
+    #[test]
+    fn speculative_acceptance_and_residual_recover_target_mass() {
+        let target = Distribution { tokens: vec![5, 9, 12], weights: vec![3.0, 3.0, 2.0], total: 8.0 };
+        let proposal = Distribution { tokens: vec![5, 9, 21], weights: vec![2.0, 4.0, 2.0], total: 8.0 };
+        let residual = target.residual(&proposal);
+        for token in [5, 9, 12, 21] {
+            let accepted = target.probability(token).min(proposal.probability(token));
+            assert_eq!(accepted + residual.total * residual.probability(token), target.probability(token));
+        }
+    }
+
+    #[test]
+    fn batch_selection_keeps_seeded_order_even_with_ties() {
+        let mixed = [f32::NEG_INFINITY, -2.0, -0.0, 0.0, 7.0, 3.0, 7.0, -1.0, 4.0, 5.0];
+        for scores in [&mixed[..], &[0.0, -1.0, -2.0, 0.0, 9.0, -0.0][..]] {
+            for k in 1..=scores.len() {
+                assert_eq!(heap_candidates(scores, k), select_candidates(scores, k));
+            }
+        }
+    }
+}

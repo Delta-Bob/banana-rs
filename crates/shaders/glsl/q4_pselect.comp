@@ -1,0 +1,133 @@
+#version 460
+// Qwen4 QSA block selection in prefill: q4_select's result (the `top` highest-scoring of the nv = (pos + 1) / 4
+// blocks of token t = t0 + workgroup x, ties to the lower index, as sorted ids in sel [t][top]) from two reads of
+// the scores instead of six. Scores are >= 0, so their bits order like the floats.
+//  1. Histograms of 12, then 12, then 7 bits from the top narrow the `top`-th score down to one bin (prefix P under
+//     mask M), until that bin holds at most CAP blocks (usually after the first).
+//  2. One read sets a bit per block whose high bits beat P (the sure winners) in a bitmask in shared memory, and
+//     appends the blocks in the bin to a candidate list; a bitonic sort by (score desc, index asc) picks the `want`
+//     still needed. (More than CAP equal scores: the lowest indices, from a third read.)
+//  3. The ids come out of the bitmask in order: a scan of the bit counts, no further reads.
+// Bitmask words are dealt to threads round-robin (word w: thread w % 1024), 8192 words: nv <= 262144 (1M tokens).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "q4_slots.glsl"
+layout(local_size_x = 1024) in;
+layout(constant_id = 1) const uint BATCH = 0u;
+layout(push_constant) uniform P { uint64_t scores; uint64_t sel; uint64_t params; uint top; uint t0; uint stride; uint mask; } p;
+const uint CAP = 2048u;
+shared uint U[8192];            // the histogram, then the bitmask
+shared uint64_t cand[CAP];
+shared uint sums[32], ncand, sbin, sabove, scnt;
+
+// exclusive prefix sum over the workgroup; `total` = the sum of all
+uint scan(uint v, out uint total) {
+    uint x = subgroupExclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) sums[gl_SubgroupID] = x + v;
+    barrier();
+    uint group_sum = sums[gl_SubgroupInvocationID];
+    uint before = subgroupShuffle(subgroupExclusiveAdd(group_sum), gl_SubgroupID);
+    total = subgroupAdd(group_sum);
+    barrier();
+    return before + x;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, tok = p.t0 + row;
+    uint64_t params = p.params;
+    if (BATCH != 0u) {
+        row = tok = gl_WorkGroupID.z;
+        params = U64(p.params).v[3u * decode_slot(p.mask, row)];
+    }
+    uint nv = (RwU32(params).v[0] + (BATCH != 0u ? 0u : tok) + 1u) / 4u;
+    if (nv <= p.top) return;
+    RwU32 sc = RwU32(p.scores + uint64_t(row * p.stride) * 4ul);
+    uint nw = (nv + 31u) / 32u, P = 0u, M = 0u, want = p.top, cnt = 0u, tot;
+    // 1. narrow down
+    for (uint lv = 0u; lv < 3u; lv++) {
+        uint sh = lv == 0u ? 19u : lv == 1u ? 7u : 0u, nb = lv < 2u ? 4096u : 128u;
+        for (uint i = t; i < 8192u; i += 1024u) U[i] = 0u;
+        barrier();
+        uint shard = t & 1u;
+        for (uint b = t; b < nv; b += 1024u) {
+            uint u = sc.v[b];
+            uint bin = (u >> sh) & (nb - 1u);
+            if ((u & M) == P) atomicAdd(U[shard * 4096u + (bin ^ shard)], 1u);
+        }
+        barrier();
+        // thread t: bins nb - 1 - 4t .. (from the top)
+        uint c4[4], s = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint bin = nb - 1u - 4u * t - j;
+            c4[j] = 4u * t + j < nb ? U[bin] + U[4096u + (bin ^ 1u)] : 0u;
+            s += c4[j];
+        }
+        uint above = scan(s, tot);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (above < want && above + c4[j] >= want) { sbin = nb - 1u - 4u * t - j; sabove = above; scnt = c4[j]; }
+            above += c4[j];
+        }
+        barrier();
+        P |= sbin << sh; M |= (nb - 1u) << sh; want -= sabove; cnt = scnt;
+        barrier();
+        if (cnt <= CAP) break;
+    }
+    // 2. sure winners into the bitmask, the bin's blocks into cand (key: score, then the complement of the index)
+    if (t == 0u) ncand = 0u;
+    barrier();
+    bool eqmode = cnt > CAP;   // M covers every bit: all cnt candidates are equal
+    for (uint w = t; w < nw; w += 1024u) {
+        uint bits = 0u;
+        for (uint k = 0u; k < 32u; k++) {
+            uint b = 32u * w + k;
+            if (b >= nv) break;
+            uint u = sc.v[b], hi = u & M;
+            if (hi > P) bits |= 1u << k;
+            else if (hi == P && !eqmode) cand[atomicAdd(ncand, 1u)] = (uint64_t(u) << 32) | uint64_t(~b);
+        }
+        U[w] = bits;
+    }
+    barrier();
+    if (!eqmode) {
+        uint n = 2u;
+        while (n < cnt) n <<= 1;
+        for (uint i = cnt + t; i < n; i += 1024u) cand[i] = 0ul;
+        barrier();
+        for (uint k = 2u; k <= n; k <<= 1) {
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                for (uint i = t; i < n; i += 1024u) {
+                    uint ij = i ^ j;
+                    if (ij > i) {
+                        uint64_t a = cand[i], b = cand[ij];
+                        if ((a < b) == ((i & k) == 0u)) { cand[i] = b; cand[ij] = a; }   // descending
+                    }
+                }
+                barrier();
+            }
+        }
+        for (uint i = t; i < want; i += 1024u) {
+            uint b = ~uint(cand[i]);
+            atomicOr(U[b >> 5], 1u << (b & 31u));
+        }
+    } else {
+        // the `want` lowest-indexed blocks equal to P, by a scan over the words in order
+        uint base = 0u;
+        for (uint w0 = 0u; w0 < nw; w0 += 1024u) {
+            uint w = w0 + t, eq = 0u;
+            if (w < nw) for (uint k = 0u; k < 32u && 32u * w + k < nv; k++) eq |= (sc.v[32u * w + k] & M) == P ? 1u << k : 0u;
+            uint r = base + scan(bitCount(eq), tot);
+            while (eq != 0u && r < want) { U[w] |= 1u << findLSB(eq); eq &= eq - 1u; r++; }
+            base += tot;
+        }
+    }
+    barrier();
+    // 3. the ids in order
+    uint out_n = 0u;
+    for (uint w0 = 0u; w0 < nw; w0 += 1024u) {
+        uint w = w0 + t, bits = w < nw ? U[w] : 0u;
+        uint o = out_n + scan(bitCount(bits), tot);
+        while (bits != 0u) { RwU32(p.sel).v[tok * p.top + o] = 32u * w + findLSB(bits); o++; bits &= bits - 1u; }
+        out_n += tot;
+    }
+}

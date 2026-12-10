@@ -1,10 +1,12 @@
-//! Qwen4 GPU decode vs the CPU reference: every layer's residual streams, token by token, and (with all layers)
-//! the logits. Off the GPU it runs on lavapipe:
+//! Qwen4 GPU decode checks on the RX 9070. Set QWEN4_GGUF to the first GGUF part.
 //!
-//!   BANANA_VK_CPU=1 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json QWEN4_LAYERS=4 \
-//!   QWEN4_IDX_TOP_K=8 QWEN4_CACHE_GB=0 QWEN4_GGUF=<first .gguf part> cargo test --release -p engine --test qwen4_gpu -- --nocapture
-//!
-//! (QWEN4_IDX_TOP_K=8 keeps only 2 blocks, so a few tokens exercise QSA selection; skipped without QWEN4_GGUF).
+//! QWEN4_LAYERS=4 and QWEN4_IDX_TOP_K=8 exercise the first four layers and sparse attention
+//! on short inputs. Tests that require all layers or logits should use the full model.
+
+/// The KV format under test: QWEN4_KV, default q8.
+fn kv() -> String {
+    std::env::var("QWEN4_KV").unwrap_or_else(|_| "q8".into())
+}
 
 fn rel(a: &[f32], b: &[f32]) -> f64 {
     let (mut n, mut d) = (0f64, 0f64);
@@ -21,7 +23,7 @@ fn qwen4_gpu_matches_cpu() -> anyhow::Result<()> {
     let n_tok: usize = std::env::var("QWEN4_TOKENS").ok().map_or(16, |v| v.parse().unwrap());
     // decode is f32: the other tests leave the CPU reference's f16 GEMM rounding on
     cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);
-    let mut gpu = engine::qwen4::Engine::load(&path, 256)?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 256, true, &kv())?;
     let cpu = cpu_ref::qwen4::Model::new(model::qwen4::Weights::load(&path)?);
     let mut st = cpu.new_state();
     // a fixed mix of ordinary tokens, with an EOS (it cuts the PLE n-grams) in the middle
@@ -72,17 +74,13 @@ fn qwen4_gemm_formats() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
     let g = model::gguf::Gguf::open(&path)?;
     cpu_ref::ops::EMULATE_F16_MM.store(true, std::sync::atomic::Ordering::Relaxed);
-    for name in [
-        "blk.0.ffn_gate_exps.weight",
-        "blk.8.ffn_gate_exps.weight",
-        "blk.32.ffn_gate_exps.weight",
-        "blk.0.ssm_out.weight",
-        "blk.3.indexer.q_proj.weight",
-        "blk.0.ffn_gate_inp.weight",
-        "blk.0.hc_attn_down_inject.weight",
-        "blk.0.ffn_down_exps.weight",
-        "blk.32.ffn_down_exps.weight",
-    ] {
+    // a few dense matrices, and an expert gate and down matrix of every format the file has
+    let mut names: Vec<&str> = vec!["blk.0.ssm_out.weight", "blk.3.indexer.q_proj.weight", "blk.0.ffn_gate_inp.weight", "blk.0.hc_attn_down_inject.weight"];
+    let mut ex: Vec<&String> = g.tensors.keys().filter(|n| n.ends_with("gate_exps.weight") || n.ends_with("down_exps.weight")).collect();
+    ex.sort();
+    let mut seen = std::collections::HashSet::new();
+    names.extend(ex.into_iter().filter(|n| seen.insert((n.ends_with("down_exps.weight"), g.tensors[*n].ty))).map(|n| n.as_str()));
+    for name in names {
         let t = &g.tensors[name];
         let (k, m, n) = (t.cols(), 300, 100);
         let x: Vec<f32> = (0..m * k).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 0.5).collect();
@@ -116,7 +114,7 @@ fn qwen4_gemm_formats() -> anyhow::Result<()> {
 fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
     let n_tok: usize = std::env::var("QWEN4_TOKENS").ok().map_or(40, |v| v.parse().unwrap());
-    let mut gpu = engine::qwen4::Engine::load(&path, 4096)?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 4096, true, &kv())?;
     let cpu = cpu_ref::qwen4::Model::new(model::qwen4::Weights::load(&path)?);
     let mut st = cpu.new_state();
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374, 1430, 11, 1079, 2525, 30, 1207, 525, 3555, 279, 6722, 315, 9625];
@@ -173,7 +171,7 @@ fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
 #[test]
 fn qwen4_verify_matches_steps() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load(&path, 1024)?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 1024, true, &kv())?;
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374, 1430, 11, 1079, 2525, 30, 1207, 525, 3555];
     let toks: Vec<u32> = (0..60).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
     let (prompt, mid) = (5, 30); // prefill toks[..prompt], decode, prefill toks[mid .. mid + 6], decode the rest
@@ -229,6 +227,48 @@ fn qwen4_verify_matches_steps() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify longer drafts with sparse attention active, including a rollback into a verified batch.
+#[test]
+fn qwen4_wide_verify_matches_steps() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 9216, true, &kv())?;
+    let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 785, 4226, 374, 1430, 11, 1079];
+    let prompt: Vec<_> = (0..8190).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
+    gpu.prefill(&prompt)?;
+    gpu.save()?;
+    let width = engine::qwen4::NT;
+    let mut want = Vec::new();
+    for &token in &base[..2 * width] {
+        want.extend(gpu.verify_top(&[token])?);
+    }
+    for count in 2..=width {
+        gpu.restore()?;
+        let mut draft = base[..count].to_vec();
+        draft[count - 1] = 248044;
+        let top = gpu.verify_top(&draft)?;
+        assert_eq!(&top[..count - 1], &want[..count - 1], "width {count}");
+        gpu.rewind(1);
+        let top = gpu.verify_top(&base[count - 1..count - 1 + width])?;
+        assert_eq!(&top, &want[count - 1..count - 1 + width], "width {count} after rewind");
+    }
+    // Skipping the draft head and feed-forward work must leave identical MTP history.
+    gpu.restore()?;
+    for &token in &base[..width] {
+        gpu.draft(&[token])?;
+        gpu.verify_top(&[token])?;
+    }
+    let draft = gpu.draft(&base[width..width + 1])?;
+    let logits = gpu.draft_logits();
+    gpu.restore()?;
+    for &token in &base[..width] {
+        gpu.draft_history(&[token])?;
+        gpu.verify_top(&[token])?;
+    }
+    assert_eq!(gpu.draft(&base[width..width + 1])?, draft);
+    assert_eq!(gpu.draft_logits(), logits);
+    Ok(())
+}
+
 /// The GPU MTP block against the CPU one, its rows built by decode (f32, like the reference): the draft after p
 /// steps, then a 2-row draft after a 2-token verify. Rows built by prefill (f16 GEMMs) drift from those as much as
 /// the trunk's own logits do between prefill and decode (KL up to ~1e-2, the MoE routing flipping on near-ties),
@@ -250,7 +290,7 @@ fn qwen4_mtp_matches_cpu() -> anyhow::Result<()> {
     let cl = cpu.mtp_forward(&mut cpu.new_mtp_state(), &toks[..p + 3], &hs);
     drop(cpu);
 
-    let mut gpu = engine::qwen4::Engine::load(&path, 1024)?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 1024, true, &kv())?;
     gpu.draft(&toks[..1])?;
     for i in 0..p {
         gpu.step(toks[i])?;
@@ -277,4 +317,128 @@ fn kl(a: &[f32], b: &[f32]) -> f64 {
     };
     let (la, lb) = (lse(a), lse(b));
     a.iter().zip(b).map(|(&x, &y)| (x as f64 - la).exp() * ((x as f64 - la) - (y as f64 - lb))).sum()
+}
+
+/// The GPU vision encoder vs the CPU one (QWEN4_MMPROJ=<mmproj .gguf>), on a noisy gradient image whose patch
+/// count (660) is not a multiple of the attention's 64-key blocks.
+#[test]
+fn qwen4_vision_gpu() -> anyhow::Result<()> {
+    let (Ok(path), Ok(mm)) = (std::env::var("QWEN4_GGUF"), std::env::var("QWEN4_MMPROJ")) else { return Ok(()) };
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 4096, false, &kv())?;
+    let v = engine::qwen4::vision::Vision::load(&mm)?;
+    // QWEN4_VISION_SIZE=WxH (multiples of 32) for another size, e.g. 1472x1472 (the largest: 8464 patches)
+    let (w, h) = std::env::var("QWEN4_VISION_SIZE").map_or((480, 352), |v| {
+        let (a, b) = v.split_once('x').unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    });
+    let mut s = 1u32;
+    let rgb: Vec<u8> = (0..w * h * 3)
+        .map(|i| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((i / 3 % w + i / 3 / w) as u32 / 4 + (s >> 27)) as u8
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let (nx, ny, g) = gpu.encode_image(&v, &rgb, w, h)?;
+    let t1 = t.elapsed();
+    let t = std::time::Instant::now();
+    let (_, _, g2) = gpu.encode_image(&v, &rgb, w, h)?;
+    let tg = t.elapsed();
+    assert_eq!(g, g2);
+    assert_eq!((nx, ny), (w / 32, h / 32));
+    assert_eq!(g.len(), nx * ny * v.dim);
+    assert!(g.iter().all(|x| x.is_finite()) && g.iter().any(|&x| x != 0.0));
+    println!("vision {nx} x {ny} on GPU: first call {t1:.2?}, second {tg:.2?}");
+    Ok(())
+}
+
+/// Compares independent decode with shared projections at unequal sequence positions.
+/// With QWEN4_LAYERS, compare residuals instead of logits.
+#[test]
+fn qwen4_batch_matches_serial() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
+    let mut gpu = engine::qwen4::Engine::load_batch_with(path, 256, 4, &kv())?;
+    let trace = [
+        9707, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374,
+        1430, 11, 1079, 2525, 30, 1207, 525, 3555,
+    ];
+    let token = |sequence: usize, step: usize| trace[(step + 5 * sequence) % trace.len()];
+    let prompts: Vec<Vec<_>> = (0..4).map(|sequence| {
+        (0..sequence + 3).map(|i| token(sequence, i + 9)).collect()
+    }).collect();
+    let mut expected = vec![Vec::new(); 4];
+    let output = |gpu: &engine::qwen4::Engine, logits: Vec<f32>, sequence: Option<usize>| -> Vec<Vec<f32>> {
+        if !logits.is_empty() {
+            return vec![logits];
+        }
+        let offset = sequence.unwrap_or(0) * gpu.n_layers;
+        (0..gpu.n_layers).map(|layer| gpu.layer_res(offset + layer).unwrap()).collect()
+    };
+
+    for (sequence, expected) in expected.iter_mut().enumerate() {
+        gpu.reset()?;
+        gpu.prefill(&prompts[sequence])?;
+        for step in 0..16 {
+            let logits = gpu.step(token(sequence, step))?;
+            expected.push(output(&gpu, logits, None));
+        }
+    }
+    gpu.reset()?;
+    for (sequence, prompt) in prompts.iter().enumerate() {
+        gpu.prefill_serving(sequence, prompt, &[])?;
+        gpu.save_sequence(sequence)?;
+    }
+    gpu.release_serving_scratch()?;
+    for step in 0..16 {
+        let tokens = std::array::from_fn::<_, 4, _>(|sequence| token(sequence, step));
+        let mut actual = vec![Vec::new(); tokens.len()];
+        // Run all four, arbitrary subsets, and individual slots against the same serial reference.
+        let groups: &[&[usize]] = match step % 4 {
+            0 => &[&[0, 1, 2, 3]],
+            1 => &[&[0, 2, 3], &[1]],
+            2 => &[&[1, 3], &[0, 2]],
+            _ => &[&[0], &[1], &[2], &[3]],
+        };
+        for group in groups {
+            let input: Vec<_> = group.iter().map(|&sequence| (sequence, tokens[sequence])).collect();
+            for (row, (&sequence, logits)) in group.iter().zip(gpu.step_active(&input)?).enumerate() {
+                actual[sequence] = output(&gpu, logits, Some(row));
+            }
+        }
+        for (sequence, actual) in actual.into_iter().enumerate() {
+            for (layer, (a, b)) in actual.iter().zip(&expected[sequence][step]).enumerate() {
+                assert_eq!(a.len(), b.len());
+                let error = rel(a, b);
+                assert!(error < 1e-5, "step {step}, sequence {sequence}, output {layer}: rel {error:.3e}");
+            }
+        }
+    }
+    for (sequence, prompt) in prompts.iter().enumerate() {
+        assert_eq!(gpu.restore_sequence(sequence)?, prompt.len());
+        assert_eq!(gpu.sequence_history(sequence), prompt);
+    }
+    let input: Vec<_> = (0..4).map(|sequence| (sequence, token(sequence, 0))).collect();
+    for (sequence, logits) in gpu.step_active(&input)?.into_iter().enumerate() {
+        for (a, b) in output(&gpu, logits, Some(sequence)).iter().zip(&expected[sequence][0]) {
+            assert_eq!(a.len(), b.len());
+            assert!(rel(a, b) < 1e-5, "restored sequence {sequence} changed its output");
+        }
+    }
+    for step in 1..16 {
+        gpu.step_sequence(3, token(3, step))?;
+    }
+    for (source, target) in [(3, 0), (0, 1), (1, 2)] {
+        assert_eq!(gpu.fork_sequence(source, target)?, gpu.sequence_history(source).len());
+        assert_eq!(gpu.sequence_history(source), gpu.sequence_history(target));
+        let mut slots = [source, target];
+        slots.sort_unstable();
+        let logits = gpu.step_active(&slots.map(|slot| (slot, 9707)))?;
+        let a = output(&gpu, logits[0].clone(), Some(0));
+        let b = output(&gpu, logits[1].clone(), Some(1));
+        for (a, b) in a.iter().zip(&b) {
+            let error = rel(a, b);
+            assert!(error < 1e-5, "fork from {source} to {target} changed its output by {error:.3e}");
+        }
+    }
+    Ok(())
 }

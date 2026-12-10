@@ -286,6 +286,7 @@ impl Engine {
             .into_iter()
             .map(|(run, fmt, ram, blob)| cache::OuterLayer {
                 table: unsafe { dense.ptr().add(offs[cfg.run_schedule()[run].0].table as usize) } as *mut u64,
+                home: (0..128).map(|e| Some(ram.addr + e * blob)).collect(),
                 run,
                 fmt,
                 ram,
@@ -318,8 +319,8 @@ impl Engine {
         let (budget, used, _) = ctx.memory_budget().into_iter().find(|h| h.2).unwrap();
         let headroom = std::env::var("BANANA_VRAM_HEADROOM_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
         let free = budget.saturating_sub(used).saturating_sub((headroom * (1u64 << 30) as f64) as u64);
-        let cache = cache::ExpertCache::new(&ctx, outer, n_runs, free, 128, "expert-usage.bin")?;
-        eprintln!("[expert cache: {:.2} GiB of outer experts in VRAM]", cache.cached_bytes() as f64 / (1u64 << 30) as f64);
+        let cache = cache::ExpertCache::new(&ctx, outer, n_runs, free, None, 128, "expert-usage.bin")?;
+        eprintln!("  cache     {:.2} GiB of outer experts in VRAM", cache.cached_bytes() as f64 / (1u64 << 30) as f64);
 
         // BANANA_PROFILE=1: a timestamp after every dispatch, summed per kernel by `profile()`
         let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 4096)).transpose()?;
@@ -604,11 +605,12 @@ impl Engine {
         }
         let tn = tokens.len().min(CHUNK);
         let bytes = Scratch::new(0, tn, self.n_runs).1;
-        let own = match self.cache.borrow(bytes) {
+        let lent = self.cache.borrow(bytes, 0)?;
+        let own = match lent {
             Some(_) => None,
             None => Some(Buffer::new(&self.ctx, bytes, Mem::Device)?),
         };
-        let base = own.as_ref().map_or_else(|| self.cache.borrow_addr(), |b| b.addr);
+        let base = lent.unwrap_or_else(|| own.as_ref().unwrap().addr);
         let sc = Scratch::new(base, tn, self.n_runs).0;
         let mut logits = Vec::new();
         for chunk in tokens.chunks(CHUNK) {
@@ -629,7 +631,7 @@ impl Engine {
             logits = self.logits.read(0, self.vocab);
         }
         if own.is_none() {
-            self.cache.give_back()?;
+            self.cache.give_back(0)?;
         }
         Ok(logits)
     }

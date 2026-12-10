@@ -71,6 +71,8 @@ pub struct Context {
     pub pdev: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: vk::Queue,
+    /// a second queue of the family (or `queue` again if it has one): its work runs alongside `queue`'s
+    pub queue2: vk::Queue,
     pub queue_family: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -96,20 +98,14 @@ impl Context {
         }
         .context("vkCreateInstance (is the validation layer installed?)")?;
 
-        // BANANA_VK_CPU: a CPU implementation (lavapipe) with whatever features it has, to test kernels off the GPU
-        let cpu = std::env::var_os("BANANA_VK_CPU").is_some();
         let pdevs = unsafe { instance.enumerate_physical_devices()? };
         let pdev = *pdevs
             .iter()
             .find(|&&p| {
                 let pr = unsafe { instance.get_physical_device_properties(p) };
-                if cpu {
-                    pr.device_type == vk::PhysicalDeviceType::CPU
-                } else {
-                    pr.vendor_id == 0x1002 && pr.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
-                }
+                pr.vendor_id == 0x1002 && pr.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
             })
-            .context(if cpu { "no CPU Vulkan device found" } else { "no discrete AMD GPU found" })?;
+            .context("no discrete AMD GPU found")?;
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
 
@@ -175,7 +171,7 @@ impl Context {
             ("shaderInt16", base.shader_int16),
         ];
         let missing: Vec<&str> = need.iter().filter(|(_, v)| *v == 0).map(|(n, _)| *n).collect();
-        if !missing.is_empty() && !cpu {
+        if !missing.is_empty() {
             bail!("device lacks required features: {missing:?}");
         }
 
@@ -221,14 +217,10 @@ impl Context {
             .shader_float64(true)
             .shader_int16(true);
 
-        let prios = [1.0f32];
-        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prios)];
-        let mut exts: Vec<*const i8> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
-        if cpu {
-            let have = unsafe { instance.enumerate_device_extension_properties(pdev)? };
-            exts.retain(|&e| have.iter().any(|h| unsafe { CStr::from_ptr(h.extension_name.as_ptr()) == CStr::from_ptr(e) }));
-        }
-        let dinfo_cpu = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&exts);
+        let n_queues = families[queue_family as usize].queue_count.min(2) as usize;
+        let prios = [1.0f32, 0.5];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prios[..n_queues])];
+        let exts: Vec<*const i8> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&exts)
@@ -243,17 +235,9 @@ impl Context {
             .push_next(&mut prioe)
             .push_next(&mut atomfe)
             .push_next(&mut pexece);
-        // on the CPU device, enable exactly the core features it reports
-        let mut c11 = vk::PhysicalDeviceVulkan11Features::default();
-        let mut c12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut c13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut cf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut c11).push_next(&mut c12).push_next(&mut c13);
-        if cpu {
-            unsafe { instance.get_physical_device_features2(pdev, &mut cf2) };
-        }
-        let dinfo = if cpu { dinfo_cpu.push_next(&mut cf2) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let queue2 = unsafe { device.get_device_queue(queue_family, n_queues as u32 - 1) };
         let ext_host = ash::ext::external_memory_host::Device::new(&instance, &device);
 
         let cache_path = std::env::var_os("HOME")
@@ -271,6 +255,7 @@ impl Context {
             pdev,
             device,
             queue,
+            queue2,
             queue_family,
             props,
             mem_props,
@@ -278,11 +263,6 @@ impl Context {
             pipeline_cache,
             cache_path,
         })
-    }
-
-    /// A CPU implementation (BANANA_VK_CPU): 8-lane subgroups, no wave32.
-    pub fn is_cpu(&self) -> bool {
-        self.props.device_type == vk::PhysicalDeviceType::CPU
     }
 
     pub fn device_name(&self) -> String {

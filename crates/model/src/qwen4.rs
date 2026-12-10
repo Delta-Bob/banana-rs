@@ -301,7 +301,13 @@ impl Weights {
                 down: t("output_hc_down.weight")?,
                 up: t("output_hc_up.weight")?,
             },
-            ple_table: if cfg.ple.is_some() { Some(t("per_layer_token_embd.weight")?) } else { None },
+            ple_table: if cfg.ple.is_some() {
+                let t = t("per_layer_token_embd.weight")?;
+                crate::gguf::Gguf::advise_random(t.data);
+                Some(t)
+            } else {
+                None
+            },
             layers,
             cfg,
             gguf: g,
@@ -351,7 +357,7 @@ fn load_layer(g: &Gguf, c: &Config, i: usize) -> Result<Layer> {
     let ple = match &c.ple {
         Some(p) if p.layer == i => {
             let conv = t("ple_conv1d.weight")?;
-            ensure!(conv.ty == GgmlType::F16 || conv.ty == GgmlType::F32, "ple_conv1d type");
+            ensure!(matches!(conv.ty, GgmlType::F16 | GgmlType::BF16 | GgmlType::F32), "ple_conv1d type");
             Some(PleWeights {
                 key: t("ple_key.weight")?,
                 value: t("ple_value.weight")?,

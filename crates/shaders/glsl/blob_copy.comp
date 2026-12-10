@@ -1,0 +1,22 @@
+#version 460
+// Copies `bytes` (a multiple of 16) from src to dst, any device addresses. Built for reading host memory over
+// PCIe, which runs at full speed only with coalesced loads and many of them in flight: workgroup g copies bytes
+// [64 KiB g, 64 KiB (g + 1)), each wave's loads are contiguous, and each thread issues its 16 loads before any store.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint64_t bytes; } p;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer RwVec4 { uvec4 v[]; };
+
+void main() {
+    uint64_t base = uint64_t(gl_WorkGroupID.x) * 65536ul + 16ul * gl_LocalInvocationID.x;
+    uvec4 v[16];
+    [[unroll]] for (uint j = 0u; j < 16u; j++) {
+        uint64_t o = base + 4096ul * j;
+        if (o < p.bytes) v[j] = RoVec4(p.src + o).v[0];
+    }
+    [[unroll]] for (uint j = 0u; j < 16u; j++) {
+        uint64_t o = base + 4096ul * j;
+        if (o < p.bytes) RwVec4(p.dst + o).v[0] = v[j];
+    }
+}

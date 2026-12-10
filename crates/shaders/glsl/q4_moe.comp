@@ -3,60 +3,114 @@
 // table[id] (VRAM, or host memory read over PCIe: same bytes either way).
 //  MODE 0 gate/up: act[e][i] = silu(G_e[i]·x_t) (U_e[i]·x_t) for expert id = ids[e], e = workgroup y, of token
 //                  t = e / ne (ne experts per token); x [t][k]
-//  MODE 1 down:    y[t][r] = sum_e wts[t][e] (D_e[r]·act_te) over token t's ne experts (t = workgroup y; act
+//  MODE 1 down:    m = sum_e wts[t][e] (D_e[r]·act_te) over token t's ne experts (t = workgroup y; act
 //                  [t][ne][k], ids [t][ne], wts [t][9] as q4_topk writes them). Lane cluster c of a row does
-//                  experts c, c + sg/tpr, ...; one subgroup sum, so the order is fixed.
+//                  experts c, c + sg/tpr, ...; one subgroup sum, so the order is fixed. Then the hyper-connection
+//                  write-back of the MoE output v = sh[t][r] wts[t][8] + m (sh: the shared expert's output): the
+//                  residual streams y [t][4][n] get y[t][s][r] += 2 sigmoid(inj[t ist + s]) v.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-shared float xs[4160];
-#define XS(i) xs[XP(i)]
-#include "q4.glsl"
+// Gate/up: each lane reads its task's 64 activations straight into registers (repeats hit the caches): no
+// staging, no barrier. Down: the token's 8 x 512 activations are staged in shared memory once (every row reads
+// all of them), and a lane's two experts are done together (their weight loads in flight at once).
+// Mode 2 evaluates the shared expert's gate/up for two rows using the same weights.
+// Mode 3 evaluates routed gate/up, reusing the weights when both rows choose an expert.
 layout(constant_id = 1) const uint MODE = 0u;
+#define NTD 2u
+const uint TOKENS = MODE == 2u ? 2u : 1u;
+shared float xs[MODE == 1u ? 4352u : 4u];
+#define XS(i) xs[XP(i)]
+float xr[NTD * 64u];
+#define XL(u, l) (MODE == 1u ? xs[xo[u] + (l)] : xr[(u) * 64u + (l)])
+#define GRID_LDS
+#include "q4.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t x; uint64_t ids; uint64_t wts; uint64_t table; uint64_t y; uint up; uint down; uint k; uint n; uint ne; uint rows;
+    uint64_t inj; uint64_t sh; uint ist; uint64_t grid;
 } p;
+
+// xr = x[o .. o + 64)
+void load_x(uint o, uint dst) {
+    V4 b = V4(p.x + 4ul * o);   // one address, constant offsets
+    [[unroll]] for (uint v = 0u; v < 16u; v++) {
+        vec4 a = b.v[v];
+        xr[dst + 4u * v] = a.x; xr[dst + 4u * v + 1u] = a.y; xr[dst + 4u * v + 2u] = a.z; xr[dst + 4u * v + 3u] = a.w;
+    }
+}
+
+void gate_up(uint64_t base, uint i, uint tl, uint tpr, uint passes, uint tok, uint first, uint second, uint count) {
+    float g[NTD], u[NTD];
+    [[unroll]] for (uint t = 0u; t < NTD; t++) { g[t] = 0.0; u[t] = 0.0; }
+    if (i < p.n) {
+        uint64_t row = uint64_t(i) * row_bytes(p.k);
+        for (uint q = 0u; q < passes; q++) {
+            uint task = tl + q * tpr;
+            [[unroll]] for (uint t = 0u; t < count; t++) load_x((tok + t) * p.k + 64u * task, 64u * t);
+            dotn(base + row, task, 0u, 0u, count, g);
+            dotn(base + p.up + row, task, 0u, 0u, count, u);
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < count; t++) {
+        for (uint o = tpr / 2u; o >= 1u; o >>= 1u) { g[t] += subgroupShuffleXor(g[t], o); u[t] += subgroupShuffleXor(u[t], o); }
+        if (i < p.n && tl == 0u) F32(p.y).v[(t == 0u ? first : second) * p.n + i] = g[t] / (1.0 + exp(-g[t])) * u[t];
+    }
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint nx = MODE == 0u ? p.k : p.ne * p.k, tok = MODE == 0u ? gl_WorkGroupID.y / p.ne : gl_WorkGroupID.y;
-    [[unroll]] for (uint j = 0u; j < 4u; j++) {   // nx <= 4096: up to 4 vec4 per lane, issued up front
-        uint i = 4u * (tid + 256u * j);
-        if (i < nx) {
-            vec4 v = V4(p.x).v[(tok * nx + i) / 4u];
-            XS(i) = v.x; XS(i + 1u) = v.y; XS(i + 2u) = v.z; XS(i + 3u) = v.w;
+    uint tok = MODE == 0u || MODE == 3u ? gl_WorkGroupID.y / p.ne : gl_WorkGroupID.y * TOKENS;
+    q4_grid = p.grid;
+    q4_init(tid);
+    grid_init(tid);
+    if (MODE == 1u) {
+        // k = 512, ne = 8 (the host checks): stage act [tok][8][512]
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint i = tid + 256u * j;
+            vec4 v = V4(p.x).v[tok * 1024u + i];
+            XS(4u * i) = v.x; XS(4u * i + 1u) = v.y; XS(4u * i + 2u) = v.z; XS(4u * i + 3u) = v.w;
         }
-    }
-    barrier();
+        barrier();
+    } else if (TY == T_IQ4XS || TY >= T_IQ2XXS) barrier();
     uint ntask = p.k / 64u, tpr = min(gl_SubgroupSize, ntask), rpp = gl_SubgroupSize / tpr, passes = ntask / tpr;
     uint lane = gl_SubgroupInvocationID, sub = lane / tpr, tl = lane % tpr;
     uint64_t rb = row_bytes(p.k);
     for (uint rr = 0u; rr < p.rows; rr++) {
-        if (MODE == 0u) {
-            uint e = gl_WorkGroupID.y, i = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
-            uint64_t base = U64(p.table).v[RwU32(p.ids).v[e]];
-            float g = 0.0, u = 0.0;
-            if (i < p.n) {
-                for (uint q = 0u; q < passes; q++) {
-                    g += dot64(base + uint64_t(i) * rb, tl + q * tpr, 0u);
-                    u += dot64(base + p.up + uint64_t(i) * rb, tl + q * tpr, 0u);
+        if (MODE != 1u) {
+            uint e = gl_WorkGroupID.y * TOKENS, i = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
+            uint id = RwU32(p.ids).v[MODE == 2u ? 0u : e];
+            uint other = ~0u;
+            if (MODE == 3u) {
+                uint first = (tok ^ 1u) * p.ne;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (RwU32(p.ids).v[first + j] == id) other = first + j;
                 }
+                // A matched expert's first-row workgroup writes both rows.
+                if ((tok & 1u) != 0u && other != ~0u) return;
             }
-            for (uint o = tpr / 2u; o >= 1u; o >>= 1) { g += subgroupShuffleXor(g, o); u += subgroupShuffleXor(u, o); }
-            if (i < p.n && tl == 0u) F32(p.y).v[e * p.n + i] = g / (1.0 + exp(-g)) * u;
+            uint64_t base = U64(p.table).v[id];
+            if (MODE == 2u || (MODE == 3u && other != ~0u)) {
+                gate_up(base, i, tl, tpr, passes, tok, e, MODE == 2u ? e + 1u : other, 2u);
+            } else {
+                gate_up(base, i, tl, tpr, passes, tok, e, e, 1u);
+            }
         } else {
             uint r = (gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID;
             float acc = 0.0;
             if (r < p.n) {
-                for (uint e = sub; e < p.ne; e += rpp) {
-                    uint64_t row = U64(p.table).v[RwU32(p.ids).v[tok * p.ne + e]] + p.down + uint64_t(r) * rb;
-                    float a = 0.0;
-                    for (uint q = 0u; q < passes; q++) a += dot64(row, tl + q * tpr, e * p.k);
-                    acc += F32(p.wts).v[tok * 9u + e] * a;
+                // lane cluster sub (tpr = 8 lanes, one task each) does experts sub and sub + 4
+                float a[2];
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    uint e = sub + 4u * h;
+                    a[h] = dot64(U64(p.table).v[RwU32(p.ids).v[tok * 8u + e]] + p.down + uint64_t(r) * rb, tl, 512u * e);
                 }
+                [[unroll]] for (uint h = 0u; h < 2u; h++) acc += F32(p.wts).v[tok * 9u + sub + 4u * h] * a[h];
             }
             acc = subgroupAdd(acc);
-            if (r < p.n && lane == 0u) F32(p.y).v[tok * p.n + r] = acc;
+            if (r < p.n && lane == 0u) {
+                float v = F32(p.sh).v[tok * p.n + r] * F32(p.wts).v[tok * 9u + 8u] + acc;
+                for (uint st = 0u; st < 4u; st++) F32(p.y).v[(tok * 4u + st) * p.n + r] += 2.0 * sigmoid(F32(p.inj).v[tok * p.ist + st]) * v;
+            }
         }
     }
 }

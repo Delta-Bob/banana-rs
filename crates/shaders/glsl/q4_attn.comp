@@ -3,20 +3,23 @@
 // sel [t][top], part [t][16][splits][258]) runs an online softmax over its share of the token's
 // cells and writes (max, sum, unnormalized output [256]) to part. The cells: all positions 0..pos while there are
 // at most `top` complete blocks of 4, else the selected blocks' cells (sel, see q4_select) and the incomplete
-// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V f16 [pos][2][256]); qr is pre-scaled. A lane holds 256 / SG
+// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) or 4-bit ones (kvf 2, 3: see q4_attn_prep's q4_put) in pages of 1024 positions, pg x 64 KiB apart); qr is pre-scaled. A lane holds 256 / SG
 // dims (8 in wave32); the NW subgroups take every NW-th cell and are merged at the end.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 7) const uint SG = 32u;
 const uint NW = 256u / SG, DPL = 256u / SG, V4L = DPL / 4u;
-layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; } p;
-shared float wm[NW], wl[NW], wacc[NW][256];
+layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint kvf; } p;
+shared float wm[NW], wl[NW], wacc[NW][256], lut[16];
 
 vec4 h4(uint a, uint b) { return vec4(unpackHalf2x16(a), unpackHalf2x16(b)); }
+vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, int(w)) >> 24); }
 
 void main() {
     uint h = gl_WorkGroupID.x, sp = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, t = gl_LocalInvocationID.x;
+    if (t < 16u) lut[t] = KV_LEVELS[t];
+    barrier();
     uint tok = gl_WorkGroupID.z, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
     bool dense = nv <= p.top;
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
@@ -29,20 +32,40 @@ void main() {
     float m = -1e30, l = 0.0;
     for (uint i = start + w; i < end; i += NW) {
         uint c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
-        uint64_t off = uint64_t((c * 2u + kvh) * 256u + lane * DPL) * 2ul;
-        RoVec4 kr = RoVec4(p.kc + off), vr = RoVec4(p.vc + off);
-        float d = 0.0;
-        [[unroll]] for (uint j = 0u; j < V4L / 2u; j++) {
-            uvec4 kw = kr.v[j];
-            d += dot(q[2u * j], h4(kw.x, kw.y)) + dot(q[2u * j + 1u], h4(kw.z, kw.w));
+        uint64_t page = uint64_t(c >> 10) * (uint64_t(p.pg) << 16);
+        vec4 kv[V4L], vv[V4L];
+        if (p.kvf == 0u) {
+            uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * 256u + lane * DPL) * 2ul;
+            RoVec4 kr = RoVec4(p.kc + off), vr = RoVec4(p.vc + off);
+            [[unroll]] for (uint j = 0u; j < V4L / 2u; j++) {
+                uvec4 kw = kr.v[j], vw = vr.v[j];
+                kv[2u * j] = h4(kw.x, kw.y); kv[2u * j + 1u] = h4(kw.z, kw.w);
+                vv[2u * j] = h4(vw.x, vw.y); vv[2u * j + 1u] = h4(vw.z, vw.w);
+            }
+        } else if (p.kvf >= 2u) {
+            uint bs = p.kvf == 2u ? 32u : 16u, nsw = 128u / bs;
+            uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * (nsw + 32u) * 4u);
+            RwU32 kr = RwU32(p.kc + off), vr = RwU32(p.vc + off);
+            [[unroll]] for (uint j = 0u; j < V4L; j++) {
+                uint d0 = lane * DPL + 4u * j, si = d0 / bs, sh = 16u * (si & 1u), nb = 4u * (d0 & 7u);
+                uint kn = kr.v[nsw + d0 / 8u] >> nb, vn = vr.v[nsw + d0 / 8u] >> nb;
+                kv[j] = vec4(lut[kn & 15u], lut[(kn >> 4) & 15u], lut[(kn >> 8) & 15u], lut[(kn >> 12) & 15u]) * unpackHalf2x16(kr.v[si / 2u] >> sh).x;
+                vv[j] = vec4(lut[vn & 15u], lut[(vn >> 4) & 15u], lut[(vn >> 8) & 15u], lut[(vn >> 12) & 15u]) * unpackHalf2x16(vr.v[si / 2u] >> sh).x;
+            }
+        } else {
+            uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * 272u);
+            RwU32 kr = RwU32(p.kc + off), vr = RwU32(p.vc + off);
+            [[unroll]] for (uint j = 0u; j < V4L; j++) {
+                uint d0 = lane * DPL + 4u * j, sw = d0 / 64u, sh = 16u * ((d0 / 32u) & 1u);
+                kv[j] = i8x4(kr.v[4u + d0 / 4u]) * unpackHalf2x16(kr.v[sw] >> sh).x;
+                vv[j] = i8x4(vr.v[4u + d0 / 4u]) * unpackHalf2x16(vr.v[sw] >> sh).x;
+            }
         }
+        float d = 0.0;
+        [[unroll]] for (uint j = 0u; j < V4L / 2u; j++) d += dot(q[2u * j], kv[2u * j]) + dot(q[2u * j + 1u], kv[2u * j + 1u]);   // the f16 path's order
         float s = subgroupAdd(d);
         float mn = max(m, s), corr = exp(m - mn), e = exp(s - mn);
-        [[unroll]] for (uint j = 0u; j < V4L / 2u; j++) {
-            uvec4 vw = vr.v[j];
-            acc[2u * j] = acc[2u * j] * corr + e * h4(vw.x, vw.y);
-            acc[2u * j + 1u] = acc[2u * j + 1u] * corr + e * h4(vw.z, vw.w);
-        }
+        [[unroll]] for (uint j = 0u; j < V4L; j++) acc[j] = acc[j] * corr + e * vv[j];
         l = l * corr + e;
         m = mn;
     }

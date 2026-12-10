@@ -1,5 +1,4 @@
 /target
-/models
 /.venv
 /ref/dumps
 __pycache__/

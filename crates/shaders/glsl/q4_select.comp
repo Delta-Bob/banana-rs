@@ -1,11 +1,12 @@
 #version 460
 // Qwen4 QSA block selection for token t = t0 + workgroup x (scores [x][stride], sel [t][top]): the `top` highest-scoring of the nv = (pos + 1) / 4 blocks (ties: lower
-// index), as sorted block ids in sel[0 .. top]. Nothing to do while nv <= top. One workgroup: a 4-pass radix
-// select (scores are >= 0, so their bits order like the floats) finds the threshold T and how many blocks equal
-// to T to take; an ordered compaction then writes the winners in index order.
+// index), as sorted block ids in sel[0 .. top]. Nothing to do while nv <= top. One workgroup of 1024: a 4-pass
+// radix select (scores are >= 0, so their bits order like the floats; each pass's bin is found by a scan over the
+// bins from the top) finds the threshold T and how many blocks equal to T to take; then each thread compacts a
+// contiguous chunk of blocks, at an offset from a scan of the chunks' counts, so the winners land in index order.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 layout(push_constant) uniform P { uint64_t scores; uint64_t sel; uint64_t params; uint top; uint t0; uint stride; } p;
 shared uint hist[256], sums[32], prefix, want;
 
@@ -29,38 +30,41 @@ void main() {
     if (nv <= p.top) return;
     RwU32 sc = RwU32(p.scores + uint64_t(gl_WorkGroupID.x * p.stride) * 4ul);
     if (t == 0u) { prefix = 0u; want = p.top; }
-    uint mask = 0u;
+    uint mask = 0u, tot;
     for (int d = 3; d >= 0; d--) {
         uint sh = uint(d) * 8u;
-        hist[t] = 0u;
+        if (t < 256u) hist[t] = 0u;
         barrier();
-        uint pre = prefix;
-        for (uint b = t; b < nv; b += 256u) {
+        uint pre = prefix, w = want;
+        for (uint b = t; b < nv; b += 1024u) {
             uint u = sc.v[b];
             if ((u & mask) == pre) atomicAdd(hist[(u >> sh) & 255u], 1u);
         }
         barrier();
-        if (t == 0u) {
-            uint acc = 0u, w = want;
-            for (int bin = 255; bin >= 0; bin--) {
-                uint c = hist[bin];
-                if (acc + c >= w) { want = w - acc; prefix = pre | (uint(bin) << sh); break; }
-                acc += c;
-            }
-        }
+        // thread i < 256 holds bin 255 - i: the bin where the count from the top reaches w
+        uint c = t < 256u ? hist[255u - t] : 0u;
+        uint above = scan(c, tot);
+        if (t < 256u && above < w && above + c >= w) { want = w - above; prefix = pre | ((255u - t) << sh); }
         mask |= 255u << sh;
         barrier();
     }
-    uint T = prefix, need = want, eq_seen = 0u, out_n = 0u;
-    for (uint base = 0u; base < nv; base += 256u) {
-        uint b = base + t, u = b < nv ? sc.v[b] : 0u;
-        bool eq = b < nv && u == T, gt = b < nv && u > T;
-        uint eq_tot, take_tot;
-        uint er = scan(eq ? 1u : 0u, eq_tot);
-        bool take = gt || (eq && eq_seen + er < need);
-        uint r = scan(take ? 1u : 0u, take_tot);
-        if (take) RwU32(p.sel).v[tok * p.top + out_n + r] = b;
-        eq_seen += eq_tot;
-        out_n += take_tot;
+    uint T = prefix, need = want;
+    uint C = (nv + 1023u) / 1024u, b0 = t * C, b1 = min(b0 + C, nv), gt = 0u, eq = 0u;
+    for (uint b = b0; b < b1; b++) {
+        uint u = sc.v[b];
+        gt += u > T ? 1u : 0u;
+        eq += u == T ? 1u : 0u;
+    }
+    uint eq_before = scan(eq, tot);
+    uint eq_take = min(eq, need - min(need, eq_before));   // the blocks equal to T go to the lowest indices
+    uint out_n = scan(gt + eq_take, tot);
+    for (uint b = b0; b < b1; b++) {
+        uint u = sc.v[b];
+        bool take = u > T || (u == T && eq_take > 0u);
+        if (take) {
+            RwU32(p.sel).v[tok * p.top + out_n] = b;
+            out_n++;
+            if (u <= T) eq_take--;
+        }
     }
 }

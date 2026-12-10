@@ -1,0 +1,69 @@
+#version 460
+// Qwen4 QSA indexer scores in prefill, as q4_score but on cooperative matrices (f16 x f16 -> f32): for tokens
+// t0 + 32 y + i (i < 32, t < t0 + g; pos = params[0] + t) and blocks b of workgroup x's 256, scores [t - t0][stride]
+// [b] = sum over the 4 indexer heads h of relu(q_th · pooled[b]) / sqrt(128), for b < nv = (pos + 1) / 4. Q rows
+// (token, head) = iqr [t][4][128]; subgroup s holds rows 16 s .. (tokens 4 s .. 4 s + 3) as 8 fragments for the
+// whole block range; the pooled keys are staged 64 blocks at a time as f16.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; } p;
+shared uvec4 As[128 * 16], Bs[64 * 16];
+shared float Cs[8 * 256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint tb = 32u * gl_WorkGroupID.y, nt = min(32u, p.g - tb), pos0 = RwU32(p.params).v[0] + p.t0 + tb;
+    uint nvmax = (pos0 + nt) / 4u, b0 = 256u * gl_WorkGroupID.x;
+    if (b0 >= nvmax) return;
+    // Q rows (clamped to the last token) as f16
+    [[unroll]] for (uint r = 0u; r < 8u; r++) {
+        uint u = tid + 256u * r, row = min(u >> 4, 4u * nt - 1u), part = u & 15u;
+        V4 q = V4(p.iqr + (uint64_t(p.t0 + tb) * 512ul + uint64_t(row) * 128ul + 8ul * part) * 4ul);
+        vec4 a = q.v[0], b = q.v[1];
+        As[u] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
+    }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[8];
+    [[unroll]] for (uint k = 0u; k < 8u; k++) coopMatLoad(ma[k], As, 16u * 16u * sg + 2u * k, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint bt = b0; bt < min(b0 + 256u, nvmax); bt += 64u) {
+        barrier();   // the previous tile's Bs reads are done
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            uint u = tid + 256u * r, b = bt + (u >> 4), part = u & 15u;
+            uint64_t page = p.pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 16);
+            if (p.kvf >= 2u) {
+                Bs[u] = RoVec4(page + uint64_t(b & 255u) * 256ul).v[part];
+            } else {
+                V4 k = V4(page + uint64_t(b & 255u) * 512ul + 32ul * part);
+                vec4 x = k.v[0], y = k.v[1];
+                Bs[u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
+            }
+        }
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[4];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatLoad(mb, Bs, 16u * 16u * j + 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                c[j] = coopMatMulAdd(ma[k], mb, c[j]);
+            }
+        }
+        // per 16 blocks: Cs rows 4 tl + h, columns blocks; lane does (token tl, block) pairs lane, lane + 32
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            coopMatStore(c[j], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint e = 0u; e < 2u; e++) {
+                uint x = lane + 32u * e, tl = x >> 4, cc = x & 15u, ti = 4u * sg + tl, b = bt + 16u * j + cc;
+                float s = 0.0;
+                [[unroll]] for (uint h = 0u; h < 4u; h++) s += max(Cs[sg * 256u + (4u * tl + h) * 16u + cc], 0.0) * inversesqrt(128.0);
+                if (ti < nt && b < (pos0 + ti + 1u) / 4u) F32(p.scores).v[(tb + ti) * p.stride + b] = s;
+            }
+            subgroupBarrier();
+        }
+    }
+}

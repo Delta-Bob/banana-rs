@@ -1,0 +1,103 @@
+#version 460
+// Qwen4 vision encoder attention (non-causal, all n patches) on cooperative matrices: workgroup (64 queries q0 ..,
+// head = workgroup y), subgroup s: queries q0 + 16 s .. + 15. q, k, v f16 [3][16][n][80] (see vit.comp mode 3; q
+// pre-scaled); out f16 [n][1152] at columns 72 head ... Keys go 64 at a time through shared memory; S = Q K^T and
+// the block's P V run on 16 x 16 tiles, the online softmax and the running output (40 values a lane) in registers.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t qkv; uint64_t o; uint n; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+// f16 rows of 80 as 10 uvec4
+shared uvec4 Ks[64 * 10], Vs[64 * 10], Ps[4 * 16 * 8];
+shared float Ss[4 * 1280], rowv[4 * 16];
+
+void main() {
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, hd = gl_WorkGroupID.y;
+    uint q0 = gl_WorkGroupID.x * 64u, n = p.n;
+    uint64_t hq = p.qkv + uint64_t(hd * n) * 160ul, hk = hq + uint64_t(16u * n) * 160ul, hv = hk + uint64_t(16u * n) * 160ul;
+    // the queries' rows into Ks, then into A tiles
+    for (uint i = t; i < 640u; i += 128u) Ks[i] = RoVec4(hq + uint64_t(min(q0 + i / 10u, n - 1u)) * 160ul).v[i % 10u];
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[5];
+    [[unroll]] for (uint kk = 0u; kk < 5u; kk++) coopMatLoad(qa[kk], Ks, 16u * sg * 10u + 2u * kk, 10u, gl_CooperativeMatrixLayoutRowMajor);
+    // lane: row r = lane / 2 of the subgroup's 16, keys (lane & 1) 32 .. + 31 of a block; output elements lane + 32 j
+    uint r = lane >> 1, h = lane & 1u;
+    float m = -1e30, l = 0.0, o[40];
+    [[unroll]] for (uint j = 0u; j < 40u; j++) o[j] = 0.0;
+    for (uint k0 = 0u; k0 < n; k0 += 64u) {
+        barrier();
+        for (uint i = t; i < 640u; i += 128u) {
+            uint key = k0 + i / 10u;
+            Ks[i] = key < n ? RoVec4(hk + uint64_t(key) * 160ul).v[i % 10u] : uvec4(0u);
+            Vs[i] = key < n ? RoVec4(hv + uint64_t(key) * 160ul).v[i % 10u] : uvec4(0u);
+        }
+        barrier();
+        // S [16][64]
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint kk = 0u; kk < 5u; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+                coopMatLoad(kb, Ks, 16u * j * 10u + 2u * kk, 10u, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(qa[kk], kb, s);
+            }
+            coopMatStore(s, Ss, sg * 1280u + 16u * j, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // online softmax: this lane's 32 scores of row r
+        float sv[32], mx = -1e30;
+        [[unroll]] for (uint c = 0u; c < 32u; c++) {
+            sv[c] = k0 + 32u * h + c < n ? Ss[sg * 1280u + r * 64u + 32u * h + c] : -1e30;
+            mx = max(mx, sv[c]);
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        float mn = max(m, mx), corr = exp(m - mn), sum = 0.0;
+        [[unroll]] for (uint c = 0u; c < 32u; c += 2u) {
+            float a = exp(sv[c] - mn), b = exp(sv[c + 1u] - mn);
+            sum += a + b;
+            uint w = packHalf2x16(vec2(a, b));
+            uint e = r * 8u + 4u * h + c / 8u;   // uvec4 of the row's 64 halves
+            if ((c & 7u) == 0u) Ps[sg * 128u + e].x = w;
+            else if ((c & 7u) == 2u) Ps[sg * 128u + e].y = w;
+            else if ((c & 7u) == 4u) Ps[sg * 128u + e].z = w;
+            else Ps[sg * 128u + e].w = w;
+        }
+        sum += subgroupShuffleXor(sum, 1u);
+        l = l * corr + sum;
+        m = mn;
+        if (h == 0u) rowv[sg * 16u + r] = corr;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // the block's P V [16][80] into Ss, then into the running output
+        [[unroll]] for (uint d = 0u; d < 5u; d++) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+                coopMatLoad(pa, Ps, sg * 128u + 2u * kk, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(vb, Vs, 16u * kk * 10u + 2u * d, 10u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(pa, vb, acc);
+            }
+            coopMatStore(acc, Ss, sg * 1280u + 16u * d, 80u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint j = 0u; j < 40u; j++) {
+            uint e = lane + 32u * j;
+            o[j] = o[j] * rowv[sg * 16u + e / 80u] + Ss[sg * 1280u + e];
+        }
+        subgroupBarrier();
+    }
+    if (h == 0u) rowv[sg * 16u + r] = l;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    [[unroll]] for (uint j = 0u; j < 40u; j++) {
+        uint e = lane + 32u * j, row = e / 80u, d = e % 80u, q = q0 + 16u * sg + row;
+        if (d < 72u && q < n) H16(p.o).v[q * 1152u + hd * 72u + d] = float16_t(o[j] / rowv[sg * 16u + row]);
+    }
+}

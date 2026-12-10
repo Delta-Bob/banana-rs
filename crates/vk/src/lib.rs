@@ -9,6 +9,6 @@ pub mod context;
 pub mod pipeline;
 
 pub use buffer::{Buffer, HostAlloc, Mem, SparseBuffer};
-pub use cmd::{Cmd, Handle, Timeline, Timestamps};
+pub use cmd::{Cmd, Handle, HostEvent, Timeline, Timestamps};
 pub use context::Context;
 pub use pipeline::{Pipeline, PipelineOptions, Push};

@@ -36,7 +36,10 @@ fn main() -> Result<()> {
     let prefill = args.iter().any(|a| a == "--prefill");
     args.retain(|a| a != "--prefill");
     let dump = SafeTensors::open(args.get(1).context("usage: gpu-golden <dump> [model dir]")?)?;
-    let dir = args.get(2).map(String::as_str).unwrap_or("models/Inkling-2-Mini");
+    let dir = match args.get(2) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => model::hf::inkling().context("Inkling 2 Mini not in the Hugging Face cache: pass a model dir")?,
+    };
     let ids: Vec<u32> = dump.get("input_ids")?.to_i64().into_iter().map(|x| x as u32).collect();
     let keep: Vec<i64> = dump.get("positions")?.to_i64();
     let last_row = keep.iter().position(|&p| p as usize == ids.len() - 1).context("last position not kept")?;

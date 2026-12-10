@@ -27,6 +27,10 @@ float rne16(float x) {
 }
 uint pack16(float a, float b) { return packHalf2x16(vec2(rne16(a), rne16(b))); }
 
+// 4-bit KV (q4_attn_prep, q4_attn): the 16 Lloyd-Max reconstruction levels of a unit Gaussian, by code
+const float KV_LEVELS[16] = float[16](-2.7326, -2.0690, -1.6181, -1.2562, -0.9424, -0.6568, -0.3881, -0.1284,
+                                      0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6181, 2.0690, 2.7326);
+
 // tanh without the overflow (inf/inf) of the exp-ratio form
 float tanh_s(float x) { float e = exp(-2.0 * abs(x)); return sign(x) * (1.0 - e) / (1.0 + e); }
 float softcap(float x, float c) { return tanh_s(x / c) * c; }

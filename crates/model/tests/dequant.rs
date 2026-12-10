@@ -9,8 +9,11 @@ use model::{SafeTensors, Weights};
 fn experts_match_reference_bit_for_bit() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dump_path = root.join("ref/dumps/dequant.safetensors");
-    let model_dir = root.join("models/Inkling-2-Mini");
-    if !dump_path.exists() || !model_dir.exists() {
+    let Some(model_dir) = model::hf::inkling() else {
+        eprintln!("skipping: Inkling 2 Mini not in the Hugging Face cache");
+        return;
+    };
+    if !dump_path.exists() {
         eprintln!("skipping: reference dump or checkpoint missing");
         return;
     }

@@ -1,14 +1,18 @@
 #version 460
 // Qwen4 attention inputs for token t (workgroup y) at pos = params[0] + t, from proj [t][12352] = [q|gate 16 x 512 | k 512 | v 512 | iq 4 x 128 | ik 128]:
 //  workgroups 0..15:  q head: RMS norm * q_norm, RoPE -> qr[h] (pre-scaled by 1/16)
-//  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both f16 [pos][2][256])
+//  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both [pos][2][256] as f16 (kvf 0), q8_0 (kvf 1: see q8_put)
+//                     or 4-bit (kvf 2, 3: see q4_put); K, V and pooled
+//                     keys sit in pages of 1024 positions, pg x 64 KiB apart)
 //  18..21:            indexer q head: RMS norm * iq_norm, RoPE -> iqr[h]
-//  22:                indexer key: raw key -> ik cache [pos][128]; when pos ends a block of 4, the block's pooled
+//  22:                indexer key: raw key -> ik ring [pos % 16384][128]; when pos ends a block of 4, the block's pooled
 //                     key rope(rms(mean of the 4) * ik_norm, 4 b) -> pooled[b]
 // Stage 0 does all of it (decode); prefill runs stage 1 (all but the pooled keys) for every token, then stage 2
 // (pooled keys only: a block's raw keys come from other workgroups of stage 1).
-// RoPE: NeoX pairs (i, i + 32) on the first 64 dims, theta_i = pos * theta_scale^i built by repeated f32
-// multiplication as ggml does, reduced mod 2 pi in double before sin/cos (positions reach 262k).
+// RoPE: NeoX pairs (i, i + 32) on the first 64 dims, theta_i = P * theta_scale^i built by repeated f32
+// multiplication as ggml does, reduced mod 2 pi in double before sin/cos (positions reach 262k). Interleaved
+// M-RoPE: P is component i % 3 (time, height, width) of the position's entry in rpos [pos][4]; text has all three
+// equal to its rope position, image tokens differ.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
 #define WG_REDUCE
@@ -16,9 +20,94 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t proj; uint64_t q_norm; uint64_t k_norm; uint64_t iq_norm; uint64_t ik_norm; uint64_t qr; uint64_t kc;
-    uint64_t vc; uint64_t iqr; uint64_t ikc; uint64_t pooled; uint64_t params; float eps; float theta_scale; uint stage;
+    uint64_t vc; uint64_t iqr; uint64_t ikc; uint64_t pooled; uint64_t params; uint64_t rpos; float eps; float theta_scale; uint stage; uint pg; uint kvf;
 } p;
 shared float xs[256];
+uint kvf_, sim_;   // kvf_: the format; sim_ (TEMP, kvf 0 only): bit 0 rounds K, bit 1 V through q4r
+shared float q8s[16], cerr[256], csc[256];
+
+// xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): q8_0 KV stores rotated K
+// and V, which spreads outlier channels over the 32-value scale blocks; q is rotated alike (q·k is unchanged) and
+// the attention output rotated back. Call with xs written and a barrier behind; ends with one.
+void fwht(uint t) {
+    for (uint h = 1u; h < 256u; h <<= 1) {
+        if (t < 128u) {
+            uint i = ((t & ~(h - 1u)) << 1) | (t & (h - 1u));
+            float a = xs[i], b = xs[i + h];
+            xs[i] = a + b; xs[i + h] = a - b;
+        }
+        barrier();
+    }
+    xs[t] *= 0.0625;
+    barrier();
+}
+
+// q8_0 KV record of the 256 values in xs at word o of r: 8 f16 scales (amax / 127 per 32, as words of 2), then
+// 256 int8 (round to nearest even of x / scale, the scale rounded to f16 first)
+void q8_put(RwU32 r, uint o, uint t) {
+    if (t < 8u) {
+        float m = 0.0;
+        for (uint i = 0u; i < 32u; i++) m = max(m, abs(xs[32u * t + i]));
+        q8s[t] = unpackHalf2x16(pack16(m / 127.0, 0.0)).x;
+    }
+    barrier();
+    if (t < 4u) r.v[o + t] = pack16(q8s[2u * t], q8s[2u * t + 1u]);
+    if (t < 64u) {
+        float sc = q8s[t / 8u], inv = sc > 0.0 ? 1.0 / sc : 0.0;
+        uint w = 0u;
+        for (uint i = 0u; i < 4u; i++) w |= (uint(int(clamp(roundEven(xs[4u * t + i] * inv), -127.0, 127.0))) & 255u) << (8u * i);
+        r.v[o + 4u + t] = w;
+    }
+}
+
+// 4-bit KV record (kvf 2: a scale per 32 values, 144 bytes; kvf 3: per 16, 160 bytes) of the 256 rotated values in
+// xs at word o of r: the f16 scales (as words of 2), then 256 nibbles (value i in word i / 8, bits 4 (i % 8)), each
+// a code into the 16 Lloyd-Max levels of a unit Gaussian (KV_LEVELS): after the rotation the values are close to
+// Gaussian. A block's scale is the best of 16 candidates amax / c (one thread each) by squared error, refit by least squares to the
+// codes it chose, rounded to f16; the codes are then chosen again for the rounded scale.
+uint q4_code(float x, float inv) {
+    float a = abs(x) * inv;
+    uint m = uint(a > 0.25825) + uint(a > 0.52245) + uint(a > 0.79960) + uint(a > 1.09930) + uint(a > 1.43715) + uint(a > 1.84355) + uint(a > 2.40080);
+    return x >= 0.0 ? 8u + m : 7u - m;
+}
+void q4_put(RwU32 r, uint o, uint t, uint bs, bool sim) {
+    // thread (block t / 16, candidate t % 16): the candidate scale amax / (1.5 + 0.1 c), refit, its squared error
+    uint nb = 256u / bs, b0 = bs * (t / 16u);
+    if (t < nb * 16u) {
+        float m = 0.0;
+        for (uint i = 0u; i < bs; i++) m = max(m, abs(xs[b0 + i]));
+        float sc = m / (1.5 + 0.1 * float(t & 15u)), inv = sc > 0.0 ? 1.0 / sc : 0.0, xl = 0.0, ll = 0.0;
+        for (uint i = 0u; i < bs; i++) { float l = KV_LEVELS[q4_code(xs[b0 + i], inv)]; xl += xs[b0 + i] * l; ll += l * l; }
+        sc = ll > 0.0 ? xl / ll : 0.0;   // least squares for these codes
+        float e = 0.0;
+        for (uint i = 0u; i < bs; i++) { float d = xs[b0 + i] - sc * KV_LEVELS[q4_code(xs[b0 + i], inv)]; e += d * d; }
+        cerr[t] = e;
+        csc[t] = sc;
+    }
+    barrier();
+    if (t < nb) {
+        uint k = 16u * t;
+        for (uint c = 1u; c < 16u; c++) if (cerr[16u * t + c] < cerr[k]) k = 16u * t + c;
+        q8s[t] = unpackHalf2x16(pack16(csc[k], 0.0)).x;
+    }
+    barrier();
+    if (sim) {
+        float sc = q8s[t / bs];
+        float v = sc * KV_LEVELS[q4_code(xs[t], sc > 0.0 ? 1.0 / sc : 0.0)];
+        barrier();
+        xs[t] = v;
+        barrier();
+        return;
+    }
+    uint nsw = nb / 2u;
+    if (t < nsw) r.v[o + t] = pack16(q8s[2u * t], q8s[2u * t + 1u]);
+    if (t < 32u) {
+        float sc = q8s[8u * t / bs], inv = sc > 0.0 ? 1.0 / sc : 0.0;
+        uint w = 0u;
+        for (uint i = 0u; i < 8u; i++) w |= q4_code(xs[8u * t + i], inv) << (4u * i);
+        r.v[o + nsw + t] = w;
+    }
+}
 
 // RMS norm of n (<= 256) values (thread t holds x, 0 beyond n) times w, then RoPE at position pos
 float norm_rope(float x, uint n, uint64_t w, uint pos) {
@@ -29,7 +118,7 @@ float norm_rope(float x, uint n, uint64_t w, uint pos) {
     barrier();
     if (t < 64u) {
         uint i = t & 31u;
-        float theta = float(pos), sc = p.theta_scale;   // base^(-2/64), from the host as ggml computes it
+        float theta = float(RwU32(p.rpos).v[pos * 4u + i % 3u]), sc = p.theta_scale;   // base^(-2/64), from the host as ggml computes it
         for (uint m = 0u; m < i; m++) theta *= sc;
         float a = float(mod(double(theta), 6.283185307179586lf));
         float c = cos(a), s = sin(a);
@@ -41,35 +130,59 @@ float norm_rope(float x, uint n, uint64_t w, uint pos) {
 }
 
 void main() {
+    kvf_ = p.kvf & 255u; sim_ = p.kvf >> 8;
     uint t = gl_LocalInvocationID.x, g = p.stage == 2u ? 22u : gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
     uint pos = RwU32(p.params).v[0] + tok;
     F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
     if (g < 16u) {
         float y = norm_rope(pr.v[g * 512u + t], 256u, p.q_norm, pos);
+        if (kvf_ != 0u) { xs[t] = y; barrier(); fwht(t); y = xs[t]; }
         F32(p.qr).v[tok * 4096u + g * 256u + t] = y * 0.0625;
     } else if (g < 18u) {
         uint h = g - 16u;
         float y = norm_rope(pr.v[8192u + h * 256u + t], 256u, p.k_norm, pos);
         xs[t] = y;
         barrier();
-        if (t < 128u) {
-            uint o = (pos * 2u + h) * 128u + t;   // f16 pairs
-            RwU32(p.kc).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
-            RwU32(p.vc).v[o] = pack16(pr.v[8704u + h * 256u + 2u * t], pr.v[8704u + h * 256u + 2u * t + 1u]);
+        uint64_t pa = uint64_t(pos >> 10) * (uint64_t(p.pg) << 16);
+        if (kvf_ == 0u) {
+            uint o = ((pos & 1023u) * 2u + h) * 128u + t;   // f16 pairs
+            if ((sim_ & 1u) != 0u) { fwht(t); q4_put(RwU32(p.kc), 0u, t, 32u, true); fwht(t); }
+            if (t < 128u) RwU32(p.kc + pa).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
+            barrier();
+            xs[t] = pr.v[8704u + h * 256u + t];
+            barrier();
+            if ((sim_ & 2u) != 0u) { fwht(t); q4_put(RwU32(p.vc), 0u, t, 32u, true); fwht(t); }
+            if (t < 128u) RwU32(p.vc + pa).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
+        } else {
+            uint bs = kvf_ == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (kvf_ == 1u ? 68u : 128u / bs + 32u);   // record words
+            fwht(t);
+            if (kvf_ == 1u) q8_put(RwU32(p.kc + pa), o, t); else q4_put(RwU32(p.kc + pa), o, t, bs, false);
+            barrier();
+            xs[t] = pr.v[8704u + h * 256u + t];
+            barrier();
+            fwht(t);
+            if (kvf_ == 1u) q8_put(RwU32(p.vc + pa), o, t); else q4_put(RwU32(p.vc + pa), o, t, bs, false);
         }
     } else if (g < 22u) {
         uint h = g - 18u;
         float y = norm_rope(t < 128u ? pr.v[9216u + h * 128u + t] : 0.0, 128u, p.iq_norm, pos);
         if (t < 128u) F32(p.iqr).v[tok * 512u + h * 128u + t] = y;
     } else {
-        F32 ikc = F32(p.ikc);
+        F32 ikc = F32(p.ikc);   // raw keys: a ring of 16384 (only a block's pooling reads them)
+        const uint IKR = 16383u;
         float raw = t < 128u ? pr.v[9728u + t] : 0.0;
-        if (t < 128u && p.stage != 2u) ikc.v[pos * 128u + t] = raw;
+        if (t < 128u && p.stage != 2u) ikc.v[(pos & IKR) * 128u + t] = raw;
         if ((pos & 3u) == 3u && p.stage != 1u) {   // uniform
             float m = raw;
-            if (t < 128u) for (uint j = 1u; j < 4u; j++) m += ikc.v[(pos - j) * 128u + t];
+            if (t < 128u) for (uint j = 1u; j < 4u; j++) m += ikc.v[((pos - j) & IKR) * 128u + t];
             float y = norm_rope(m * 0.25, 128u, p.ik_norm, pos - 3u);
-            if (t < 128u) F32(p.pooled).v[(pos / 4u) * 128u + t] = y;
+            uint64_t page = p.pooled + uint64_t(pos >> 10) * (uint64_t(p.pg) << 16);
+            uint block = (pos / 4u) & 255u;
+            if (kvf_ >= 2u) {
+                if (t < 128u) xs[t] = y;
+                barrier();
+                if (t < 64u) RwU32(page).v[block * 64u + t] = pack16(xs[2u * t], xs[2u * t + 1u]);
+            } else if (t < 128u) F32(page).v[block * 128u + t] = y;
         }
     }
 }

@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::quant::{bf16_to_f32, f16_to_f32};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GgmlType {
     F32,
     F16,
@@ -18,6 +18,12 @@ pub enum GgmlType {
     Q6K,
     IQ4NL,
     IQ4XS,
+    IQ2XXS,
+    IQ2XS,
+    IQ2S,
+    IQ3XXS,
+    IQ3S,
+    IQ1M,
 }
 
 impl GgmlType {
@@ -31,6 +37,12 @@ impl GgmlType {
             14 => Self::Q6K,
             20 => Self::IQ4NL,
             23 => Self::IQ4XS,
+            16 => Self::IQ2XXS,
+            17 => Self::IQ2XS,
+            22 => Self::IQ2S,
+            18 => Self::IQ3XXS,
+            21 => Self::IQ3S,
+            29 => Self::IQ1M,
             30 => Self::BF16,
             _ => bail!("unsupported ggml type id {id}"),
         })
@@ -41,7 +53,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q8_0 | Self::IQ4NL => 32,
-            Self::Q4K | Self::Q5K | Self::Q6K | Self::IQ4XS => 256,
+            _ => 256,
         }
     }
 
@@ -55,6 +67,12 @@ impl GgmlType {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::IQ4XS => 136,
+            Self::IQ2XXS => 66,
+            Self::IQ2XS => 74,
+            Self::IQ2S => 82,
+            Self::IQ3XXS => 98,
+            Self::IQ3S => 110,
+            Self::IQ1M => 56,
         }
     }
 
@@ -66,6 +84,28 @@ impl GgmlType {
 
 /// The 16 IQ4_NL / IQ4_XS levels.
 pub const IQ4NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// The IQ1/IQ2/IQ3 codebooks (`ref/iq_grids.py`): grid entries of 8 (IQ2, IQ1) or 4 (IQ3) signed bytes.
+pub static IQ_GRIDS: &[u8; 33792] = include_bytes!("iq_grids.bin");
+const G_IQ2XXS: usize = 0;
+const G_IQ2XS: usize = 2048;
+const G_IQ2S: usize = 6144;
+const G_IQ3XXS: usize = 14336;
+const G_IQ3S: usize = 15360;
+const G_IQ1S: usize = 17408;
+
+/// ggml's ksigns_iq2xs: 7 sign bits plus an 8th that makes their count even.
+fn ksigns(i: u32) -> u32 {
+    i & 127 | (i & 127).count_ones() << 7 & 128
+}
+
+/// y[j] = db * grid byte j of entry e (n bytes each, at table offset g), negated where sign bit j is set.
+fn grid(y: &mut [f32], db: f32, g: usize, n: usize, e: usize, signs: u32) {
+    for (j, y) in y[..n].iter_mut().enumerate() {
+        let v = db * IQ_GRIDS[g + n * e + j] as i8 as f32;
+        *y = if signs >> j & 1 != 0 { -v } else { v };
+    }
+}
 
 fn h(b: &[u8], i: usize) -> f32 {
     f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]))
@@ -107,6 +147,79 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], out: &mut [f32]) {
                     for j in 0..16 {
                         y[j] = dl * IQ4NL_VALUES[(q[j] & 0xF) as usize] as f32;
                         y[j + 16] = dl * IQ4NL_VALUES[(q[j] >> 4) as usize] as f32;
+                    }
+                }
+            }
+            GgmlType::IQ2XXS => {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let q = &b[2 + 8 * ib..10 + 8 * ib];
+                    let a1 = u32::from_le_bytes(q[4..8].try_into().unwrap());
+                    let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                    for l in 0..4 {
+                        grid(&mut o[32 * ib + 8 * l..], db, G_IQ2XXS, 8, q[l] as usize, ksigns(a1 >> (7 * l)));
+                    }
+                }
+            }
+            GgmlType::IQ2XS => {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let sc = b[66 + ib];
+                    for l in 0..4 {
+                        let q = u16::from_le_bytes([b[2 + 8 * ib + 2 * l], b[3 + 8 * ib + 2 * l]]) as u32;
+                        let db = d * (0.5 + (sc >> (4 * (l / 2)) & 15) as f32) * 0.25;
+                        grid(&mut o[32 * ib + 8 * l..], db, G_IQ2XS, 8, (q & 511) as usize, ksigns(q >> 9));
+                    }
+                }
+            }
+            GgmlType::IQ2S => {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let (qh, sc) = (b[66 + ib] as usize, b[74 + ib]);
+                    for l in 0..4 {
+                        let db = d * (0.5 + (sc >> (4 * (l / 2)) & 15) as f32) * 0.25;
+                        let e = b[2 + 4 * ib + l] as usize | (qh << (8 - 2 * l)) & 0x300;
+                        grid(&mut o[32 * ib + 8 * l..], db, G_IQ2S, 8, e, b[34 + 4 * ib + l] as u32);
+                    }
+                }
+            }
+            GgmlType::IQ3XXS => {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let a = u32::from_le_bytes(b[66 + 4 * ib..70 + 4 * ib].try_into().unwrap());
+                    let db = d * (0.5 + (a >> 28) as f32) * 0.5;
+                    for l in 0..4 {
+                        let s = ksigns(a >> (7 * l));
+                        let y = &mut o[32 * ib + 8 * l..];
+                        grid(y, db, G_IQ3XXS, 4, b[2 + 8 * ib + 2 * l] as usize, s);
+                        grid(&mut y[4..], db, G_IQ3XXS, 4, b[3 + 8 * ib + 2 * l] as usize, s >> 4);
+                    }
+                }
+            }
+            GgmlType::IQ3S => {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let db = d * (1 + 2 * (b[106 + ib / 2] >> (4 * (ib % 2)) & 15)) as f32;
+                    let qh = b[66 + ib] as usize;
+                    for m in 0..8 {
+                        let e = b[2 + 8 * ib + m] as usize | (qh >> m & 1) << 8;
+                        grid(&mut o[32 * ib + 4 * m..], db, G_IQ3S, 4, e, (b[74 + 4 * ib + m / 2] >> (4 * (m % 2))) as u32);
+                    }
+                }
+            }
+            GgmlType::IQ1M => {
+                let sc = |i: usize| u16::from_le_bytes([b[48 + 2 * i], b[49 + 2 * i]]);
+                let d = f16_to_f32((sc(0) >> 12) | (sc(1) >> 8) & 0xf0 | (sc(2) >> 4) & 0xf00 | sc(3) & 0xf000);
+                for ib in 0..8 {
+                    for l in 0..4 {
+                        let s = sc(ib / 2) >> (6 * (ib % 2) + 3 * (l / 2)) & 7;
+                        let dl = d * (2 * s + 1) as f32;
+                        let qh = (b[32 + 2 * ib + l / 2] >> (4 * (l % 2))) as usize;
+                        let e = b[4 * ib + l] as usize | (qh & 7) << 8;
+                        let delta = if qh & 8 != 0 { -0.125 } else { 0.125 };
+                        for j in 0..8 {
+                            o[32 * ib + 8 * l + j] = dl * (IQ_GRIDS[G_IQ1S + 8 * e + j] as i8 as f32 + delta);
+                        }
                     }
                 }
             }

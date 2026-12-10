@@ -14,19 +14,22 @@
 // 0: from the state). The conv ring needs no checkpoint for nt <= 2: a rejected token's row is rewritten before
 // any read.
 #extension GL_GOOGLE_include_directive : require
-#define WG_REDUCE
 #include "common.glsl"
+#include "q4_slots.glsl"
 layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint BATCH = 0u;
 layout(push_constant) uniform P {
     uint64_t proj; uint64_t conv_w; uint64_t ring; uint64_t dt_bias; uint64_t a; uint64_t norm; uint64_t state;
     uint64_t dst; uint64_t params; uint64_t ck; float eps; uint nt;
+    uint64_t descriptors; uint mask;
 } p;
-shared float qs[128], ks[128], part[4][128];
+shared float qs[128], ks[128], vs[128], part[4][128];
+shared vec2 qk_norm[4];
+shared float out_norm[4];
 
 float silu(float v) { return v / (1.0 + exp(-v)); }
 
-float conv(uint c, uint pos, F32 pr) {
-    F32 ring = F32(p.ring);
+float conv(uint c, uint pos, F32 pr, F32 ring) {
     ring.v[(pos & 7u) * 8192u + c] = pr.v[c];
     vec4 w = V4(p.conv_w).v[c];
     float acc = w.w * pr.v[c];
@@ -38,24 +41,41 @@ float conv(uint c, uint pos, F32 pr) {
 
 void main() {
     uint t = gl_LocalInvocationID.x, j = t & 127u, qt = t >> 7, h = gl_WorkGroupID.x, kh = h & 15u;
-    uint pos0 = RwU32(p.params).v[0], from = RwU32(p.params).v[1];
-    uint64_t hs = uint64_t(h) * 65536ul;
+    uint row = gl_WorkGroupID.y;
+    uint64_t params = p.params, state_offset = 0ul;
+    if (BATCH != 0u) {
+        uint slot = decode_slot(p.mask, row);
+        U64 descriptor = U64(p.descriptors);
+        params = descriptor.v[slot * 3u];
+        state_offset = descriptor.v[slot * 3u + 1u];
+    }
+    uint pos0 = RwU32(params).v[0], from = RwU32(params).v[1];
+    uint64_t hs = uint64_t(h) * 65536ul + state_offset;
     F32 st = F32(p.state + hs);
+    F32 ring = F32(p.ring + state_offset);
     F32 src = from == 0u ? st : F32(p.ck + uint64_t(from - 1u) * 32ul * 65536ul + hs);
     float s[32];
     [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = src.v[(32u * qt + i) * 128u + j];
     for (uint tok = 0u; tok < p.nt; tok++) {
         uint pos = pos0 + tok;
-        F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
+        F32 pr = F32(p.proj + uint64_t((tok + (BATCH != 0u ? row : 0u)) * 12352u) * 4ul);
         barrier();   // the previous token's reads of qs, ks, part are done
-        float q = 0.0, k = 0.0, v = 0.0;
+        uint groups = 128u / gl_SubgroupSize;
+        vec2 qk = vec2(0.0);
         if (qt == 0u) {
-            q = conv(kh * 128u + j, pos, pr);
-            k = conv(2048u + kh * 128u + j, pos, pr);
-            v = conv(4096u + h * 128u + j, pos, pr);
+            qk.x = conv(kh * 128u + j, pos, pr, ring);
+            qk.y = conv(2048u + kh * 128u + j, pos, pr, ring);
+            vs[j] = conv(4096u + h * 128u + j, pos, pr, ring);
+            vec2 norm = subgroupAdd(qk * qk);
+            if (subgroupElect()) qk_norm[gl_SubgroupID] = norm;
         }
-        float rq = inversesqrt(wg_sum(q * q) + p.eps), rk = inversesqrt(wg_sum(k * k) + p.eps);
-        if (qt == 0u) { qs[j] = q * rq; ks[j] = k * rk; }
+        barrier();
+        if (qt == 0u) {
+            vec2 norm = vec2(0.0);
+            for (uint w = 0u; w < groups; w++) norm += qk_norm[w];
+            vec2 x = qk * inversesqrt(norm + vec2(p.eps));
+            qs[j] = x.x; ks[j] = x.y;
+        }
         barrier();
         float beta = sigmoid(pr.v[12288u + h]);
         float g = pr.v[12320u + h] + F32(p.dt_bias).v[h];
@@ -70,11 +90,7 @@ void main() {
         part[qt][j] = sk;
         barrier();
         sk = part[0][j] + part[1][j] + part[2][j] + part[3][j];
-        // every thread of column j needs v_j: the quarter-0 thread has it
-        barrier();
-        if (qt == 0u) part[0][j] = v;
-        barrier();
-        float delta = (part[0][j] - sk) * beta;
+        float delta = (vs[j] - sk) * beta;
         barrier();
         F32 dst = tok + 1u == p.nt ? st : F32(p.ck + uint64_t(tok) * 32ul * 65536ul + hs);
         float o = 0.0;
@@ -86,8 +102,17 @@ void main() {
         }
         part[qt][j] = o;
         barrier();
-        o = (part[0][j] + part[1][j] + part[2][j] + part[3][j]) * inversesqrt(128.0);
-        float r = inversesqrt(wg_sum(qt == 0u ? o * o : 0.0) / 128.0 + p.eps);
-        if (qt == 0u) F32(p.dst).v[tok * 4096u + h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
+        if (qt == 0u) {
+            o = (part[0][j] + part[1][j] + part[2][j] + part[3][j]) * inversesqrt(128.0);
+            float norm = subgroupAdd(o * o);
+            if (subgroupElect()) out_norm[gl_SubgroupID] = norm;
+        }
+        barrier();
+        if (qt == 0u) {
+            float norm = 0.0;
+            for (uint w = 0u; w < groups; w++) norm += out_norm[w];
+            float r = inversesqrt(norm / 128.0 + p.eps);
+            F32(p.dst).v[(tok + (BATCH != 0u ? row : 0u)) * 4096u + h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
+        }
     }
 }

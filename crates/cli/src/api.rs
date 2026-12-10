@@ -1,0 +1,421 @@
+//! The OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) APIs: requests to `Gen`, events to JSON
+//! responses or SSE streams.
+
+use std::io::Write;
+
+use anyhow::{Result, anyhow, bail};
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+
+use crate::chat::{Done, Ev, Finish, Gen, Model, Sampling};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Api {
+    OpenAi,
+    Anthropic,
+}
+
+fn image_bytes(url: &str) -> Result<Vec<u8>> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, data) = rest.split_once(',').ok_or_else(|| anyhow!("bad data URL"))?;
+        return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?);
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        bail!("image URLs are not fetched: send the image as a base64 data URL");
+    }
+    Ok(std::fs::read(url.strip_prefix("file://").unwrap_or(url))?)
+}
+
+/// Template content from API content: text parts stay, images become {"type": "image"} (bytes to `imgs`).
+fn content(c: &Value, imgs: &mut Vec<Vec<u8>>) -> Result<Value> {
+    let Some(parts) = c.as_array() else { return Ok(c.clone()) };
+    let mut out = Vec::new();
+    for p in parts {
+        match p["type"].as_str() {
+            Some("text") | Some("input_text") => out.push(json!({"type": "text", "text": p["text"]})),
+            Some("image_url") => {
+                let u = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).ok_or_else(|| anyhow!("image_url without url"))?;
+                imgs.push(image_bytes(u)?);
+                out.push(json!({"type": "image"}));
+            }
+            Some("image") => {
+                let src = &p["source"];
+                imgs.push(match src["type"].as_str() {
+                    Some("base64") => base64::engine::general_purpose::STANDARD.decode(src["data"].as_str().unwrap_or("").trim())?,
+                    _ => image_bytes(src["url"].as_str().ok_or_else(|| anyhow!("image without data"))?)?,
+                });
+                out.push(json!({"type": "image"}));
+            }
+            Some(t) => bail!("unsupported content part {t}"),
+            None => out.push(p.clone()),
+        }
+    }
+    Ok(Value::from(out))
+}
+
+fn text_of(c: &Value) -> String {
+    match c {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// OpenAI / OpenRouter / llama.cpp effort names -> the template's.
+fn effort_name(e: &str) -> Option<String> {
+    Some(match e {
+        "none" | "off" | "disabled" => "off",
+        "minimal" | "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" | "max" => "xhigh",
+        _ => return None,
+    }.into())
+}
+
+fn sampling(b: &Value, d: Sampling) -> Sampling {
+    let f = |k: &str, d: f32| b[k].as_f64().map_or(d, |v| v as f32);
+    Sampling {
+        temp: f("temperature", d.temp),
+        top_k: b["top_k"].as_u64().map_or(d.top_k, |v| v as usize),
+        top_p: f("top_p", d.top_p),
+        min_p: f("min_p", d.min_p),
+        seed: b["seed"].as_u64(),
+    }
+}
+
+fn stops(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
+    let mut imgs = Vec::new();
+    let mut messages = Vec::new();
+    let mut tools: Vec<Value> = b["tools"].as_array().cloned().unwrap_or_default();
+    let effort;
+    match api {
+        Api::OpenAi => {
+            for msg in b["messages"].as_array().ok_or_else(|| anyhow!("messages missing"))? {
+                let mut msg = msg.as_object().cloned().ok_or_else(|| anyhow!("bad message"))?;
+                if let Some(c) = msg.get("content") {
+                    let c = content(c, &mut imgs)?;
+                    msg.insert("content".into(), c);
+                }
+                if let Some(Value::Array(calls)) = msg.get_mut("tool_calls") {
+                    for c in calls {
+                        if let Some(Value::String(a)) = c.pointer("/function/arguments") {
+                            let a = serde_json::from_str::<Value>(a).unwrap_or_else(|_| json!({}));
+                            c["function"]["arguments"] = a;
+                        }
+                    }
+                }
+                messages.push(Value::Object(msg));
+            }
+            let kw = &b["chat_template_kwargs"];
+            effort = kw["reasoning_effort"].as_str().map(String::from)
+                .or_else(|| (kw["enable_thinking"] == false).then(|| "off".into()))
+                .or_else(|| b["reasoning_effort"].as_str().and_then(effort_name))
+                .or_else(|| b["reasoning"]["effort"].as_str().and_then(effort_name));
+        }
+        Api::Anthropic => {
+            let sys = text_of(&b["system"]);
+            if !sys.is_empty() {
+                messages.push(json!({"role": "system", "content": sys}));
+            }
+            for msg in b["messages"].as_array().ok_or_else(|| anyhow!("messages missing"))? {
+                let role = msg["role"].as_str().unwrap_or("user");
+                let Some(blocks) = msg["content"].as_array() else {
+                    messages.push(json!({"role": role, "content": msg["content"]}));
+                    continue;
+                };
+                let (mut parts, mut think, mut calls) = (Vec::new(), String::new(), Vec::new());
+                for bl in blocks {
+                    match bl["type"].as_str().unwrap_or("") {
+                        "tool_result" => {
+                            let c = &bl["content"];
+                            let c = if c.is_array() { content(&Value::from(c.as_array().unwrap().iter().filter(|p| p["type"] != "tool_reference").cloned().collect::<Vec<_>>()), &mut imgs)? } else { c.clone() };
+                            messages.push(json!({"role": "tool", "tool_call_id": bl["tool_use_id"], "content": c}));
+                        }
+                        "thinking" => think += bl["thinking"].as_str().unwrap_or(""),
+                        "redacted_thinking" => {}
+                        "tool_use" => calls.push(json!({"id": bl["id"], "type": "function", "function": {"name": bl["name"], "arguments": bl["input"]}})),
+                        _ => parts.push(bl.clone()),
+                    }
+                }
+                if parts.is_empty() && think.is_empty() && calls.is_empty() {
+                    continue;
+                }
+                let mut o = Map::new();
+                o.insert("role".into(), role.into());
+                o.insert("content".into(), content(&Value::from(parts), &mut imgs)?);
+                if !think.is_empty() {
+                    o.insert("reasoning_content".into(), think.into());
+                }
+                if !calls.is_empty() {
+                    o.insert("tool_calls".into(), calls.into());
+                }
+                messages.push(Value::Object(o));
+            }
+            tools = tools
+                .iter()
+                .filter(|t| t["name"].is_string() && t.get("input_schema").is_some())
+                .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}))
+                .collect();
+            let th = &b["thinking"];
+            effort = match th["type"].as_str() {
+                Some("disabled") => Some("off".into()),
+                Some("enabled") => Some(match th["budget_tokens"].as_u64().unwrap_or(0) {
+                    0..=4096 => "low",
+                    4097..=16384 => "high",
+                    _ => "xhigh",
+                }.into()),
+                _ => b["output_config"]["effort"].as_str().and_then(effort_name),
+            };
+        }
+    }
+    if b["tool_choice"] == "none" || b["tool_choice"]["type"] == "none" {
+        tools.clear();
+    }
+    let max_tokens = b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64()).map(|v| v as usize);
+    let stop = stops(if api == Api::OpenAi { &b["stop"] } else { &b["stop_sequences"] });
+    Ok(Gen { messages, tools, images: imgs, effort, max_tokens, sampling: sampling(b, m.sampling), stop })
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn rand_id() -> String {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{:024x}", n ^ (n >> 17).wrapping_mul(0x9E3779B97F4A7C15))
+}
+
+/// Collects (non-stream) or streams (SSE, chunked) one response.
+pub struct Out {
+    api: Api,
+    model: String,
+    id: String,
+    created: u64,
+    w: Option<Box<dyn Write + Send>>,
+    usage_chunk: bool,
+    prompt: usize,
+    cached: usize,
+    think: String,
+    text: String,
+    calls: Vec<(String, String, Value)>,
+    /// Anthropic stream: the open block (index, kind)
+    block: Option<(usize, &'static str)>,
+    blocks: usize,
+}
+
+impl Out {
+    pub fn new(api: Api, model: &str, w: Option<Box<dyn Write + Send>>, b: &Value) -> Self {
+        let id = if api == Api::OpenAi { format!("chatcmpl-{}", rand_id()) } else { format!("msg_{}", rand_id()) };
+        let usage_chunk = b["stream_options"]["include_usage"] == true;
+        Self { api, model: model.into(), id, created: now(), w, usage_chunk, prompt: 0, cached: 0, think: String::new(), text: String::new(), calls: Vec::new(), block: None, blocks: 0 }
+    }
+
+    fn send(&mut self, event: Option<&str>, data: &Value) -> bool {
+        let Some(w) = self.w.as_mut() else { return true };
+        let s = match event {
+            Some(e) => format!("event: {e}\ndata: {data}\n\n"),
+            None => format!("data: {data}\n\n"),
+        };
+        chunk(w, s.as_bytes()).is_ok()
+    }
+
+    pub fn ping(&mut self) -> bool {
+        self.w.as_mut().is_none_or(|w| chunk(w, b": keep-alive\n\n").is_ok())
+    }
+
+    fn oa_chunk(&mut self, delta: Value, finish: Value) -> bool {
+        let d = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        self.send(None, &d)
+    }
+
+    /// Anthropic stream: makes `kind` the open block (closing another), returns its index.
+    fn open(&mut self, kind: &'static str, start: Value) -> (bool, usize) {
+        if let Some((i, k)) = self.block {
+            if k == kind && kind != "tool_use" {
+                return (true, i);
+            }
+            if !self.send(Some("content_block_stop"), &json!({"type": "content_block_stop", "index": i})) {
+                return (false, i);
+            }
+        }
+        let i = self.blocks;
+        self.blocks += 1;
+        self.block = Some((i, kind));
+        (self.send(Some("content_block_start"), &json!({"type": "content_block_start", "index": i, "content_block": start})), i)
+    }
+
+    pub fn ev(&mut self, ev: Ev) -> bool {
+        let streaming = self.w.is_some();
+        match ev {
+            Ev::Start { prompt, cached } => {
+                (self.prompt, self.cached) = (prompt, cached);
+                if !streaming {
+                    return true;
+                }
+                match self.api {
+                    Api::OpenAi => self.oa_chunk(json!({"role": "assistant", "content": null}), Value::Null),
+                    Api::Anthropic => {
+                        let m = json!({"type": "message_start", "message": {"id": self.id, "type": "message", "role": "assistant", "model": self.model,
+                            "content": [], "stop_reason": null, "stop_sequence": null,
+                            "usage": {"input_tokens": prompt - cached, "cache_read_input_tokens": cached, "output_tokens": 0}}});
+                        self.send(Some("message_start"), &m)
+                    }
+                }
+            }
+            Ev::Think(s) => {
+                if !streaming {
+                    self.think += &s;
+                    return true;
+                }
+                match self.api {
+                    Api::OpenAi => self.oa_chunk(json!({"reasoning_content": s}), Value::Null),
+                    Api::Anthropic => {
+                        let (ok, i) = self.open("thinking", json!({"type": "thinking", "thinking": "", "signature": ""}));
+                        ok && self.send(Some("content_block_delta"), &json!({"type": "content_block_delta", "index": i, "delta": {"type": "thinking_delta", "thinking": s}}))
+                    }
+                }
+            }
+            Ev::Text(s) => {
+                if !streaming {
+                    self.text += &s;
+                    return true;
+                }
+                match self.api {
+                    Api::OpenAi => self.oa_chunk(json!({"content": s}), Value::Null),
+                    Api::Anthropic => {
+                        let (ok, i) = self.open("text", json!({"type": "text", "text": ""}));
+                        ok && self.send(Some("content_block_delta"), &json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": s}}))
+                    }
+                }
+            }
+            Ev::Tool { name, args } => {
+                let id = if self.api == Api::OpenAi { format!("call_{}", rand_id()) } else { format!("toolu_{}", rand_id()) };
+                let n = self.calls.len();
+                self.calls.push((id.clone(), name.clone(), args.clone()));
+                if !streaming {
+                    return true;
+                }
+                match self.api {
+                    Api::OpenAi => self.oa_chunk(json!({"tool_calls": [{"index": n, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}), Value::Null),
+                    Api::Anthropic => {
+                        let (ok, i) = self.open("tool_use", json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                        ok && self.send(Some("content_block_delta"), &json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": args.to_string()}}))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends the response: the JSON body (non-stream), or the closing SSE events.
+    pub fn finish(mut self, d: &Done) -> Option<Value> {
+        let n_gen = d.generated;
+        let timings = json!({"cache_n": d.cached, "prompt_n": d.prompt - d.cached, "prompt_ms": d.prompt_ms, "predicted_n": n_gen, "predicted_ms": d.gen_ms,
+            "prompt_per_second": (d.prompt - d.cached) as f64 * 1e3 / d.prompt_ms.max(1e-9), "predicted_per_second": n_gen as f64 * 1e3 / d.gen_ms.max(1e-9)});
+        let oa_finish = match d.finish {
+            Finish::Stop | Finish::StopSeq(_) => "stop",
+            Finish::Length => "length",
+            Finish::Tools => "tool_calls",
+        };
+        let (an_finish, stop_seq) = match &d.finish {
+            Finish::Stop => ("end_turn", Value::Null),
+            Finish::Length => ("max_tokens", Value::Null),
+            Finish::Tools => ("tool_use", Value::Null),
+            Finish::StopSeq(s) => ("stop_sequence", Value::from(s.as_str())),
+        };
+        let oa_usage = json!({"prompt_tokens": d.prompt, "completion_tokens": n_gen, "total_tokens": d.prompt + n_gen, "prompt_tokens_details": {"cached_tokens": d.cached}});
+        let an_usage = json!({"input_tokens": d.prompt - d.cached, "cache_read_input_tokens": d.cached, "cache_creation_input_tokens": 0, "output_tokens": n_gen});
+        if self.w.is_some() {
+            match self.api {
+                Api::OpenAi => {
+                    let mut c = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": oa_finish}], "timings": timings});
+                    if !self.usage_chunk {
+                        c["usage"] = oa_usage.clone();
+                    }
+                    self.send(None, &c);
+                    if self.usage_chunk {
+                        let u = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "usage": oa_usage});
+                        self.send(None, &u);
+                    }
+                    if let Some(w) = self.w.as_mut() {
+                        let _ = chunk(w, b"data: [DONE]\n\n");
+                    }
+                }
+                Api::Anthropic => {
+                    if let Some((i, _)) = self.block {
+                        self.send(Some("content_block_stop"), &json!({"type": "content_block_stop", "index": i}));
+                    }
+                    self.send(Some("message_delta"), &json!({"type": "message_delta", "delta": {"stop_reason": an_finish, "stop_sequence": stop_seq}, "usage": an_usage}));
+                    self.send(Some("message_stop"), &json!({"type": "message_stop"}));
+                }
+            }
+            if let Some(w) = self.w.as_mut() {
+                let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
+            }
+            return None;
+        }
+        Some(match self.api {
+            Api::OpenAi => {
+                let mut msg = json!({"role": "assistant", "content": if self.text.is_empty() && !self.calls.is_empty() { Value::Null } else { Value::from(self.text.clone()) }});
+                if !self.think.is_empty() {
+                    msg["reasoning_content"] = self.think.clone().into();
+                }
+                if !self.calls.is_empty() {
+                    msg["tool_calls"] = self.calls.iter().map(|(id, n, a)| json!({"id": id, "type": "function", "function": {"name": n, "arguments": a.to_string()}})).collect();
+                }
+                json!({"id": self.id, "object": "chat.completion", "created": self.created, "model": self.model,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": oa_finish}], "usage": oa_usage, "timings": timings})
+            }
+            Api::Anthropic => {
+                let mut c = Vec::new();
+                if !self.think.is_empty() {
+                    c.push(json!({"type": "thinking", "thinking": self.think, "signature": ""}));
+                }
+                if !self.text.is_empty() {
+                    c.push(json!({"type": "text", "text": self.text}));
+                }
+                for (id, n, a) in &self.calls {
+                    c.push(json!({"type": "tool_use", "id": id, "name": n, "input": a}));
+                }
+                json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": c,
+                    "stop_reason": an_finish, "stop_sequence": stop_seq, "usage": an_usage})
+            }
+        })
+    }
+
+    /// An error after the stream started.
+    pub fn fail(mut self, msg: &str) {
+        let e = match self.api {
+            Api::OpenAi => json!({"error": {"message": msg, "type": "server_error"}}),
+            Api::Anthropic => json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
+        };
+        self.send(if self.api == Api::Anthropic { Some("error") } else { None }, &e);
+        if let Some(w) = self.w.as_mut() {
+            let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
+        }
+    }
+}
+
+/// One HTTP chunk (chunked transfer encoding), flushed.
+pub fn chunk(w: &mut Box<dyn Write + Send>, b: &[u8]) -> std::io::Result<()> {
+    write!(w, "{:x}\r\n", b.len())?;
+    w.write_all(b)?;
+    w.write_all(b"\r\n")?;
+    w.flush()
+}
+
+pub fn error_body(api: Api, msg: &str) -> Value {
+    match api {
+        Api::OpenAi => json!({"error": {"message": msg, "type": "invalid_request_error", "code": 400}}),
+        Api::Anthropic => json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}),
+    }
+}

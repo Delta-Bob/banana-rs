@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     let nv = 2 * n_vocab.div_ceil(2) + 4;
     let first = n_ctx / 2;
     let p: usize = a.get(3).map_or(first, |s| s.parse().unwrap()).clamp(1, n_ctx - 1);
-    let mut e = engine::qwen4::Engine::load(&a[1], n_ctx)?;
+    let mut e = engine::qwen4::Engine::load_with(&a[1], n_ctx, true, &std::env::var("QWEN4_KV").unwrap_or_else(|_| "q8".into()))?;
     let (mut dense, mut qsa) = (Acc::default(), Acc::default());
     for ch in 0..n_chunk {
         let toks = &tokens[ch * n_ctx..(ch + 1) * n_ctx];

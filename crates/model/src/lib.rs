@@ -1,7 +1,8 @@
-//! Model files and weights: Inkling 2 Mini (HF safetensors) and Qwen4 (llama.cpp GGUF).
+//! Model files and weights: Inkling 2 Mini (HF safetensors) and Qwen4 (llama.cpp GGUF), from the Hugging Face cache.
 
 pub mod config;
 pub mod gguf;
+pub mod hf;
 pub mod ggml;
 pub mod quant;
 pub mod qwen4;

@@ -10,9 +10,9 @@ fn root() -> PathBuf {
 }
 
 fn load() -> Option<(Tokenizer, ChatTemplate, serde_json::Value)> {
-    let dir = root().join("models/Inkling-2-Mini");
+    let dir = model::hf::inkling()?;
     let cases = root().join("ref/dumps/text_cases.json");
-    if !dir.exists() || !cases.exists() {
+    if !cases.exists() {
         eprintln!("skipping: model or ref/dumps/text_cases.json missing");
         return None;
     }
