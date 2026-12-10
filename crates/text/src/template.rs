@@ -4,8 +4,6 @@
 //! the `{% generation %}` block tag (training-only). `tojson` is replaced with a Python-compatible version
 //! and the generation tags are stripped.
 
-use std::path::Path;
-
 use anyhow::Result;
 use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, Value};
@@ -16,11 +14,6 @@ pub struct ChatTemplate {
 }
 
 impl ChatTemplate {
-    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
-        let src = std::fs::read_to_string(model_dir.as_ref().join("chat_template.jinja"))?;
-        Self::from_source(&src)
-    }
-
     pub fn from_source(src: &str) -> Result<Self> {
         let src = src
             .replace("{%- generation -%}", "")

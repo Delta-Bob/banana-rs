@@ -1,6 +1,6 @@
 [package]
 name = "model"
-description = "Model files, number formats and weights (Inkling 2 Mini, Qwen4)"
+description = "Qwen4 GGUF model files, weight formats and the Hugging Face cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,3 @@ license.workspace = true
 anyhow.workspace = true
 memmap2.workspace = true
 libc.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-rayon.workspace = true

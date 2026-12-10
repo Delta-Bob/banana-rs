@@ -20,8 +20,3 @@ pub fn snapshot(repo: &str) -> Option<PathBuf> {
     let rev = std::fs::read_to_string(dir.join("refs/main")).ok()?;
     Some(dir.join("snapshots").join(rev.trim())).filter(|s| s.is_dir())
 }
-
-/// Inkling 2 Mini's checkpoint folder, if cached.
-pub fn inkling() -> Option<PathBuf> {
-    snapshot("thinkingmachines/Inkling-2-Mini")
-}

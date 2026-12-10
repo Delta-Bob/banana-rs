@@ -471,9 +471,6 @@ dependencies = [
  "anyhow",
  "libc",
  "memmap2",
- "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -664,7 +661,6 @@ name = "text"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
  "fancy-regex",
  "minijinja",
  "model",

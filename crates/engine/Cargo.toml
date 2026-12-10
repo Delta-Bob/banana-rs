@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-description = "Inkling 2 Mini on the GPU: weight upload, per-token command recording, decode"
+description = "Qwen4 on the GPU: weight upload, command recording, decode and prefill"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

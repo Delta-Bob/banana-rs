@@ -267,11 +267,6 @@ impl ExpertCache {
         self.slots.iter().filter(|s| s.usable).map(|s| self.size[s.fmt]).sum()
     }
 
-    /// Records one token's routing (8 expert ids per layer).
-    pub fn observe(&mut self, ids: &[u32]) -> Result<()> {
-        self.observe_batch(ids, ids.len())
-    }
-
     /// Consider every sequence's routes before choosing which experts to swap into VRAM.
     pub fn observe_batch(&mut self, ids: &[u32], width: usize) -> Result<()> {
         if ids.is_empty() {

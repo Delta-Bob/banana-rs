@@ -1,15 +1,9 @@
-//! Byte-level BPE tokenizer.
-//!
-//! Inkling 2: ranks come from `tiktoken/tokenizer.model` (base64 token, rank per line, rank = id), special
-//! tokens from `tokenizer_config.json`, and the pre-tokenizer regex from `tokenizer.json`.
-//! Qwen4 (GGUF): GPT-2 byte-level token strings and merges from the GGUF metadata; a token's rank is the
-//! index of the merge that makes it.
+//! Byte-level BPE tokenizer: GPT-2 byte-level token strings and merges from the GGUF metadata; a token's rank is
+//! the index of the merge that makes it.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use base64::Engine as _;
 use fancy_regex::Regex;
 
 /// Qwen3.5 / Qwen4 pre-tokenizer.
@@ -28,42 +22,6 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = model_dir.as_ref();
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let text = std::fs::read_to_string(dir.join("tiktoken/tokenizer.model"))?;
-        let mut ranks = HashMap::new();
-        let mut tokens = Vec::new();
-        for line in text.lines().filter(|l| !l.is_empty()) {
-            let (tok, rank) = line.split_once(' ').context("bad tokenizer.model line")?;
-            let rank: u32 = rank.parse()?;
-            ensure!(rank as usize == tokens.len(), "tokenizer.model ranks must be dense");
-            let bytes = b64.decode(tok)?;
-            ranks.insert(bytes.clone(), rank);
-            tokens.push(bytes);
-        }
-
-        let cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer_config.json"))?)?;
-        let mut specials = HashMap::new();
-        for (id, info) in cfg["added_tokens_decoder"].as_object().context("added_tokens_decoder")? {
-            specials.insert(info["content"].as_str().context("content")?.to_string(), id.parse::<u32>()?);
-        }
-        let special_by_id = specials.iter().map(|(s, &i)| (i, s.clone())).collect();
-        let mut special_list: Vec<(String, u32)> = specials.iter().map(|(s, &i)| (s.clone(), i)).collect();
-        special_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
-
-        let tj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer.json"))?)?;
-        let pattern = tj["pre_tokenizer"]["pretokenizers"]
-            .as_array()
-            .and_then(|a| a.iter().find(|p| p["type"] == "Split"))
-            .and_then(|p| p["pattern"]["Regex"].as_str())
-            .context("pre-tokenizer regex not found in tokenizer.json")?;
-
-        Ok(Self { ids: ranks.clone(), ranks, tokens, specials, special_by_id, special_list, pretok: Regex::new(pattern)? })
-    }
-
-    /// From a llama.cpp GGUF with a GPT-2 style vocabulary (`tokenizer.ggml.model = gpt2`).
     pub fn from_gguf(g: &model::gguf::Gguf) -> Result<Self> {
         ensure!(g.str("tokenizer.ggml.model")? == "gpt2", "only byte-level BPE vocabularies are supported");
         let pattern = match g.str("tokenizer.ggml.pre")? {

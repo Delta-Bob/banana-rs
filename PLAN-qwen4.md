@@ -1,8 +1,7 @@
 # Qwen4 (qwen4exp) in banana-rs
 
-Qwen4-35B-A3B from unsloth's `UD-Q4_K_M` GGUF, next to Inkling 2 Mini on the same RX 9070 (RDNA4, gfx1201).
-Everything shared with Inkling stays shared: the `vk` crate, the expert cache, the recording helpers, the
-tokenizer and template code, the CPU ops, the CLI.
+Qwen4-35B-A3B from unsloth's `UD-Q4_K_M` GGUF on an RX 9070 (RDNA4, gfx1201). The Inkling 2 Mini engine this
+started next to has been removed; its `vk` crate, expert cache and recording helpers remain.
 
 ## Status
 
@@ -21,7 +20,7 @@ tokenizer and template code, the CPU ops, the CLI.
   - **Not yet checked:** contexts past 2051 tokens, where QSA really selects (below that it is dense
     attention). A 4k llama.cpp CPU reference run was OOM-killed (perplexity keeps all 4k x 248k logits) while
     llama-server held RAM; rerun it with the server stopped.
-  - Now only the GPU tests' oracle (`crates/cpu-ref`): `banana run --cpu`, the Inkling CPU reference and its tools
+  - Now only the GPU tests' oracle (`crates/cpu-ref`): `banana run --cpu`, the old CPU references and their tools
     were removed once the GPU paths had passed them.
 - **Q4 done:** GPU decode (`engine::qwen4` + `q4*.glsl`). On the RX 9070 every layer's residual matches
   `cpu_ref::qwen4` to 1e-6 before the first attention layer and ~1e-4 after (f16 KV); `crates/engine/tests/
@@ -160,11 +159,11 @@ tokenizer and template code, the CPU ops, the CLI.
 indexer cache 2.5 KB/token, delta-net states 2 MB per layer. At short context the whole model fits in VRAM.
 Experts (18.8 GiB, more than the card) live in pinned host memory with the shared VRAM expert cache (`cache.rs`,
 now generic over expert count and blob sizes) taking whatever VRAM is left, so long contexts trade cache for
-KV exactly as for Inkling. This needs ~19 GiB of free RAM at load.
+KV. This needs ~19 GiB of free RAM at load.
 
 **Weight layout.** GGUF blocks as they are, padded to u32 alignment: Q8_0 34 -> 36 B (after the scale), Q6_K
 210 -> 212 B. (Planes split for 16-byte loads come with tuning.) An expert blob is `[gate rows | up rows |
-down rows]`; each layer has an address table of its 256 blobs, as for Inkling; the shared expert goes through
+down rows]`; each layer has an address table of its 256 blobs; the shared expert goes through
 the same kernel with a 1-entry table.
 
 **Decode, bandwidth first.** ~3.1 GB is read per token (2.5 GB dense, 0.6 GB experts): ~5 ms at 600 GB/s, so
