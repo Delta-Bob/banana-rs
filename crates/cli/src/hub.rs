@@ -31,10 +31,12 @@ pub const BUILDS: &[Build] = &[
     },
     Build {
         name: "gsq:IQ3_XXS",
-        about: "ISTA-DASLab GSQ-RCO 3-bit (15.5 GB + 41 GB n-gram table): all experts in VRAM, fastest",
+        about: "ISTA-DASLab GSQ-RCO 3-bit (15.5 GB + 21.8 GB n-gram table): all experts in VRAM, fastest",
         repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-        files: &["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf"],
-        alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")),
+        // the n-gram table in Q8_0, not the repo's BF16 one (41 GB): a 4-bit copy of it already costs only 0.4%
+        // perplexity
+        files: &["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf"],
+        alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")),
     },
 ];
 
@@ -129,9 +131,13 @@ impl Build {
 fn link(snap: &Path, name: &str, target: &str) -> Result<()> {
     let l = snap.join(name);
     std::fs::create_dir_all(l.parent().unwrap())?;
-    if l.symlink_metadata().is_err() {
-        std::os::unix::fs::symlink(target, &l)?;
+    // a link to elsewhere (a build that changed files, as GSQ's BF16 n-gram table to Q8_0) is replaced
+    match std::fs::read_link(&l) {
+        Ok(t) if t == Path::new(target) => return Ok(()),
+        Ok(_) => std::fs::remove_file(&l)?,
+        Err(_) => {}
     }
+    std::os::unix::fs::symlink(target, &l)?;
     Ok(())
 }
 

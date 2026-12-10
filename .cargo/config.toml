@@ -1,3 +1,3 @@
-# The engine only targets this machine (Zen 5, AVX-512).
+# Tuned for the CPU it is built on: build banana on the machine that runs it.
 [build]
 rustflags = ["-C", "target-cpu=native"]

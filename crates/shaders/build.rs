@@ -17,7 +17,7 @@ fn main() {
             .arg(&spv)
             .arg(src)
             .status()
-            .expect("glslangValidator not found: sudo dnf install glslang");
+            .expect("glslangValidator not found: install glslang (your distro's glslang or glslang-tools package)");
         assert!(status.success(), "glslangValidator failed on {}", src.display());
         consts += &format!(
             "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.spv\"));\n",

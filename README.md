@@ -4,9 +4,8 @@ rust powered high speed qwen on rdna4 (only tested on a 9070)
 ## Requirements
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
 - `glslangValidator` for the shaders (`glslang` package)
-- 32 GB of ram for the unsloth quant (its experts partly live in host memory on a 16 GB card)
-- disk: 35 GB for `unsloth:UD-Q4_K_M`, 57 GB for `gsq:IQ3_XXS` (+0.9 GB vision)
-- builds for your own cpu (`target-cpu=native`), so build on the machine you run it on
+- minimum of 32GB of combined ram/vram for the unsloth quant at default settings, recommended 16GB vram + 32GB ram for best experience (~140 tok/s on my setup of said specs)
+- disk: 35 GB for `unsloth:UD-Q4_K_M`, 37 GB for `gsq:IQ3_XXS` (+0.9 GB vision)
 
 ## Build
 ```bash
