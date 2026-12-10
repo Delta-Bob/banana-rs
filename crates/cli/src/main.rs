@@ -93,7 +93,8 @@ fn resolve_model(m: Option<String>, vision: bool) -> Result<(PathBuf, Option<&'s
 
 /// Built-in refusal subspaces (bare --ablate), by base model: they hold for every quant of it.
 const REFUSAL: &[(&str, &[u8])] = &[
-    // 3 directions, recovered from an abliterated Qwen4-35B-A3B GGUF's weight edits
+    // 3 directions: the SVD of the weight edits of Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF (Apache-2.0)
+    // against unsloth/Qwen4-35B-A3B-GGUF, an exact rank 3 projection shared by every layer
     ("Qwen4-35B-A3B", include_bytes!("refusal-qwen4-35b-a3b.f32")),
 ];
 

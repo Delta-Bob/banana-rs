@@ -1,6 +1,13 @@
 # Banana-rs
 rust powered high speed qwen on rdna4 (only tested on a 9070)
 
+## Requirements
+- linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
+- `glslangValidator` for the shaders (`glslang` package)
+- 32 GB of ram for the unsloth quant (its experts partly live in host memory on a 16 GB card)
+- disk: 35 GB for `unsloth:UD-Q4_K_M`, 57 GB for `gsq:IQ3_XXS` (+0.9 GB vision)
+- builds for your own cpu (`target-cpu=native`), so build on the machine you run it on
+
 ## Build
 ```bash
 cargo build --release
@@ -24,8 +31,12 @@ cargo build --release
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | decode one token at a time, without MTP speculative decoding |
 | `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
-| `--ablate` | off | removes directions from the hidden state |
+| `--ablate [file]` | off | removes refusals (abliteration, see below). with a file, removes that file's directions from the hidden state instead |
 
 `banana models` lists the models banana runs and which are downloaded.
+
+## Ablation
+`--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.
+the subspace was recovered from the weight edits in [Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF](https://huggingface.co/Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF) (Apache-2.0, from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)): its abliterated tensors differ from unsloth's by an exact rank 3 projection, shared by every layer, which an SVD of the difference gives back.
 
 the end
