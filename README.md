@@ -1,5 +1,5 @@
 # Banana-rs
-rust powered high speed qwen on rdna4 (only tested on a 9070)
+rust powered high speed qwen4 on rdna4 (only tested on a 9070)
 
 ## Requirements
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
