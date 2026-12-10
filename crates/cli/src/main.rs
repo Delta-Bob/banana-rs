@@ -28,9 +28,11 @@ struct Cli {
 enum Cmd {
     /// Serve the OpenAI (/v1/chat/completions) and Anthropic (/v1/messages) APIs.
     Serve {
-        /// A model from `banana models` (downloaded to the Hugging Face cache if not there), or a .gguf (first part
-        /// of a split file) or a folder holding one. Default: the first of `banana models` in the cache. Vision loads
-        /// from an mmproj*.gguf next to the model or one folder up.
+        /// The model loaded at start: one of `banana models` (downloaded to the Hugging Face cache if not there), or a
+        /// .gguf (first part of a split file) or a folder holding one. Default: the first of `banana models` in the
+        /// cache, else the first of them (downloaded). A request naming another of `banana models` (as in
+        /// "model": "gsq") swaps it for that one, loaded with the same flags. Vision loads from an mmproj*.gguf next
+        /// to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
         /// Context per slot, in tokens.
@@ -40,7 +42,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         parallel: usize,
         /// KV cache format.
-        #[arg(long, default_value = "q8", value_parser = ["f16", "q8", "q4r", "q4r16"])]
+        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q4r16"])]
         kv: String,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -48,7 +50,15 @@ enum Cmd {
         port: u16,
         /// Decode one token at a time, without MTP speculative decoding.
         #[arg(long)]
-        no_spec: bool,
+        spec_off: bool,
+        /// No vision: the mmproj is neither downloaded nor loaded.
+        #[arg(long)]
+        vision_off: bool,
+        /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32 (e.g. a
+        /// refusal subspace, for abliteration without editing the weights). Bare --ablate: the built-in refusal
+        /// subspace of the model's base model (any quant of Qwen4-35B-A3B).
+        #[arg(long, num_args = 0..=1)]
+        ablate: Option<Option<PathBuf>>,
     },
     /// The models banana runs, and which are in the Hugging Face cache.
     Models,
@@ -65,13 +75,107 @@ fn first_gguf(d: &Path, depth: usize) -> Option<PathBuf> {
 
 /// The model to load: a path (a folder becomes the GGUF in it), else a model of `banana models`; none: the first of
 /// those in the cache.
-fn resolve_model(m: Option<String>) -> Result<PathBuf> {
+fn resolve_model(m: Option<String>, vision: bool) -> Result<(PathBuf, Option<&'static hub::Build>)> {
     match m {
-        Some(m) if Path::new(&m).is_dir() => first_gguf(Path::new(&m), 3).ok_or_else(|| anyhow::anyhow!("no .gguf in {m}")),
-        Some(m) if Path::new(&m).exists() => Ok(m.into()),
-        Some(m) => hub::find(&m)?.resolve(),
-        None => hub::BUILDS.iter().find_map(|b| b.cached())
-            .ok_or_else(|| anyhow::anyhow!("no model in the Hugging Face cache: `banana serve -m {}` downloads one (see `banana models`)", hub::BUILDS[0].name)),
+        Some(m) if Path::new(&m).is_dir() => Ok((first_gguf(Path::new(&m), 3).ok_or_else(|| anyhow::anyhow!("no .gguf in {m}"))?, None)),
+        Some(m) if Path::new(&m).exists() => Ok((m.into(), None)),
+        Some(m) => {
+            let b = hub::find(&m)?;
+            Ok((b.resolve(vision)?, Some(b)))
+        }
+        // the first supported model in the cache, else the first downloaded
+        None => match hub::BUILDS.iter().find_map(|b| Some((b.cached(vision)?, Some(b)))) {
+            Some(found) => Ok(found),
+            None => Ok((hub::BUILDS[0].resolve(vision)?, Some(&hub::BUILDS[0]))),
+        },
+    }
+}
+
+/// Built-in refusal subspaces (bare --ablate), by base model: they hold for every quant of it.
+const REFUSAL: &[(&str, &[u8])] = &[
+    // 3 directions, recovered from an abliterated Qwen4-35B-A3B GGUF's weight edits
+    ("Qwen4-35B-A3B", include_bytes!("refusal-qwen4-35b-a3b.f32")),
+];
+
+/// The base model a GGUF says it is (general.basename, else general.name).
+fn base_model(path: &Path) -> Result<String> {
+    let g = model::gguf::Gguf::open(path)?;
+    let name = g.str("general.basename").or_else(|_| g.str("general.name"))?;
+    Ok(name.replace(' ', "-"))
+}
+
+/// What every model the server loads gets: the serve flags.
+struct Settings {
+    ctx: usize,
+    parallel: usize,
+    kv: String,
+    spec: bool,
+    vision: bool,
+    ablate: Option<Option<PathBuf>>,
+}
+
+/// The loaded model, swapped for another of `banana models` when a request names one.
+struct Router {
+    s: Settings,
+    /// the model to serve, and the build it is (None: a path)
+    path: PathBuf,
+    build: Option<&'static hub::Build>,
+    m: Option<chat::Model>,
+}
+
+/// The build a request names, if it is one of `banana models` other than `loaded`. Other names (a client's
+/// default, say) mean the loaded model.
+fn wants(loaded: Option<&'static hub::Build>, body: &Value) -> Option<&'static hub::Build> {
+    let b = hub::BUILDS.iter().find(|b| body["model"].as_str().is_some_and(|w| b.matches(w)))?;
+    (!loaded.is_some_and(|l| std::ptr::eq(l, b))).then_some(b)
+}
+
+impl Router {
+    /// Makes `b` the model to serve (loaded by `model`): it must be downloaded.
+    fn select(&mut self, b: &'static hub::Build) -> Result<()> {
+        let path = b.cached(self.s.vision).ok_or_else(|| anyhow::anyhow!("{} is not downloaded (`banana serve -m {}` downloads it)", b.name, b.name))?;
+        eprintln!("banana: switching to {}", b.name);
+        self.m = None; // frees its VRAM and pinned memory before the next loads
+        (self.path, self.build) = (path, Some(b));
+        Ok(())
+    }
+
+    /// The model to serve, loaded if it is not.
+    fn model(&mut self) -> Result<&mut chat::Model> {
+        if self.m.is_none() {
+            self.m = Some(self.load()?);
+        }
+        Ok(self.m.as_mut().unwrap())
+    }
+
+    fn load(&self) -> Result<chat::Model> {
+        let (s, path) = (&self.s, &self.path);
+        let mmproj = find_mmproj(path).filter(|_| s.vision);
+        let t0 = std::time::Instant::now();
+        eprintln!("banana: loading {}", self.build.map_or("Qwen4", |b| b.name));
+        eprintln!("  file      {}", path.display());
+        eprintln!("  vision    {}", mmproj.as_ref().map_or(if s.vision { "off (no mmproj found)".into() } else { "off (--vision-off)".into() }, |p| p.display().to_string()));
+        let rows = match &s.ablate {
+            None => None,
+            Some(Some(f)) => Some(std::fs::read(f).map_err(|e| anyhow::anyhow!("--ablate {}: {e}", f.display()))?),
+            Some(None) => {
+                let base = base_model(path)?;
+                let (_, rows) = REFUSAL.iter().find(|(b, _)| b.eq_ignore_ascii_case(&base))
+                    .ok_or_else(|| anyhow::anyhow!("--ablate: no built-in refusal subspace for {base} (give a file)"))?;
+                Some(rows.to_vec())
+            }
+        };
+        if let Some(r) = &rows {
+            eprintln!("  ablate    {} directions ({})", r.len() / (4 * 2048), s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
+        }
+        engine::qwen4::set_ablation(rows);
+        let m = chat::Model::load(path, mmproj.as_deref(), s.ctx, s.parallel, &s.kv, s.spec && s.parallel == 1)?;
+        let sp = m.sampling;
+        let slots = if s.parallel == 1 { "1 slot".into() } else { format!("{} slots", s.parallel) };
+        eprintln!("  context   {slots} x {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { "MTP speculative decoding" } else { "plain decode" });
+        eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
+        eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        Ok(m)
     }
 }
 
@@ -116,10 +220,13 @@ fn main() -> Result<()> {
     // llama.cpp's -np
     let args = std::env::args().map(|a| if a == "-np" { "--parallel".into() } else { a });
     match Cli::parse_from(args).cmd {
-        Cmd::Serve { model, ctx_size, parallel, kv, host, port, no_spec } => serve(model, ctx_size, parallel, &kv, host, port, no_spec),
+        Cmd::Serve { model, ctx_size, parallel, kv, host, port, spec_off, vision_off, ablate } => {
+            let s = Settings { ctx: ctx_size, parallel, kv, spec: !spec_off, vision: !vision_off, ablate };
+            serve(model, host, port, s)
+        }
         Cmd::Models => {
             for b in hub::BUILDS {
-                let state = b.cached().map_or("not downloaded".into(), |p| format!("cached  {}", p.display()));
+                let state = b.cached(false).map_or("not downloaded".into(), |p| format!("cached  {}", p.display()));
                 println!("{:<18} {}\n{:<18} {state}", b.name, b.about, "");
             }
             Ok(())
@@ -127,26 +234,21 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve(model: Option<String>, ctx_size: usize, parallel: usize, kv: &str, host: String, port: u16, no_spec: bool) -> Result<()> {
-    anyhow::ensure!([1, 2, 4].contains(&parallel), "--parallel must be 1, 2 or 4");
-    anyhow::ensure!(ctx_size >= 4 && ctx_size % 4 == 0, "--ctx-size must be a positive multiple of 4");
-    let path = resolve_model(model)?;
-    let mmproj = find_mmproj(&path);
-    let t0 = std::time::Instant::now();
-    eprintln!("banana: loading Qwen4");
-    eprintln!("  file      {}", path.display());
-    eprintln!("  vision    {}", mmproj.as_ref().map_or("off (no mmproj found)".into(), |p| p.display().to_string()));
-    let mut m = chat::Model::load(&path, mmproj.as_deref(), ctx_size, parallel, kv, !no_spec && parallel == 1)?;
-    let s = m.sampling;
-    let slots = if parallel == 1 { "1 slot".into() } else { format!("{parallel} slots") };
-    eprintln!("  context   {slots} × {} tokens, {kv} KV, {}", m.ctx, if m.spec { "MTP speculative decoding" } else { "plain decode" });
-    eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", s.temp, s.top_k, s.top_p, s.min_p);
-    eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
-
-    let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{e}"))?;
-    eprintln!("serving model id \"{}\" on http://{host}:{port}", m.name);
+fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<()> {
+    anyhow::ensure!([1, 2, 4].contains(&s.parallel), "--parallel must be 1, 2 or 4");
+    anyhow::ensure!(s.ctx >= 4 && s.ctx % 4 == 0, "--ctx-size must be a positive multiple of 4");
+    // the port first: a bad --host or a port in use fails before the load
+    let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{host}:{port}: {e}"))?;
+    let (path, build) = resolve_model(model, s.vision)?;
+    let (parallel, vision, ctx) = (s.parallel, s.vision, s.ctx);
+    let mut router = Router { s, path, build, m: None };
+    let first = router.model()?.name.clone();
+    // the models requests can name: the loaded one first, then the other downloaded ones of `banana models`
+    let first = build.map_or(first, |b| b.name.to_string());
+    let others = hub::BUILDS.iter().filter(|b| b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
+    let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
+    eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
     let (tx, rx) = mpsc::channel::<Job>();
-    let (name, ctx) = (m.name.clone(), m.ctx);
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let path = req.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
@@ -160,10 +262,10 @@ fn serve(model: Option<String>, ctx_size: usize, parallel: usize, kv: &str, host
                 }
                 (Method::Get, "/health" | "/v1/health") => reply(req, 200, &json!({"status": "ok"})),
                 (Method::Get, "/v1/models" | "/models") => {
-                    let m = json!({"id": name, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": ctx}});
-                    reply(req, 200, &json!({"object": "list", "data": [m]}));
+                    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": ctx}})).collect();
+                    reply(req, 200, &json!({"object": "list", "data": data}));
                 }
-                (Method::Get, "/props") => reply(req, 200, &json!({"model_path": name, "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": true}})),
+                (Method::Get, "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
                 (Method::Post, "/v1/chat/completions" | "/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens") => {
                     let mut s = String::new();
                     let body = req.as_reader().read_to_string(&mut s).ok().and_then(|_| serde_json::from_str::<Value>(&s).ok());
@@ -195,16 +297,52 @@ fn serve(model: Option<String>, ctx_size: usize, parallel: usize, kv: &str, host
         }
     });
 
-    if parallel > 1 {
-        return serve_batched(&mut m, rx, parallel);
-    }
-    for (n, job) in rx.into_iter().enumerate() {
-        if let Some((mut reply, g)) = prepare_job(&m, n + 1, job) {
+    let mut id = 0;
+    let mut next = None;
+    loop {
+        let Some(job) = next.take().or_else(|| rx.recv().ok()) else { return Ok(()) };
+        id += 1;
+        if let Some(b) = wants(router.build, &job.body)
+            && let Err(e) = router.select(b)
+        {
+            reject(id, job, &e);
+            continue;
+        }
+        let loaded = router.build;
+        let m = match router.model() {
+            Ok(m) => m,
+            Err(e) => {
+                reject(id, job, &e);
+                continue;
+            }
+        };
+        if parallel > 1 {
+            // until a request for another model (or the end)
+            next = serve_batched(m, &rx, parallel, job, &mut id, &|body| wants(loaded, body).is_some())?;
+            if next.is_none() {
+                return Ok(());
+            }
+        } else if let Some((mut reply, g)) = prepare_job(m, id, job) {
             let result = m.generate(&g, &mut |ev| reply.out.ev(ev));
             reply.finish(result);
         }
     }
-    Ok(())
+}
+
+/// A request's reply ends: its connection, or the stream's writer.
+fn reply_to(api: Api, name: &str, req: Result<Request, Box<dyn Write + Send>>, body: &Value) -> (Option<Request>, Out) {
+    match req {
+        Ok(req) => (Some(req), Out::new(api, name, None, body)),
+        Err(w) => (None, Out::new(api, name, Some(w), body)),
+    }
+}
+
+/// Fails a request that no model could take.
+fn reject(id: usize, Job { req, path, body }: Job, e: &anyhow::Error) {
+    let api = if path.starts_with("/v1/messages") { Api::Anthropic } else { Api::OpenAi };
+    eprintln!("#{id} {path}: error: {e}");
+    let (req, out) = reply_to(api, body["model"].as_str().unwrap_or(""), req, &body);
+    fail(api, req, out, &e.to_string());
 }
 
 struct JobReply {
@@ -248,10 +386,7 @@ fn prepare_job(m: &chat::Model, id: usize, Job { req, path, body }: Job) -> Opti
     // the model name the client asked for comes back
     let name = body["model"].as_str().map_or_else(|| m.name.clone(), String::from);
     let alias = if name == m.name { String::new() } else { format!(" as \"{name}\"") };
-    let (req, out) = match req {
-        Ok(req) => (Some(req), Out::new(api, &name, None, &body)),
-        Err(w) => (None, Out::new(api, &name, Some(w), &body)),
-    };
+    let (req, out) = reply_to(api, &name, req, &body);
     let g = match api::parse(api, &body, m) {
         Ok(g) => g,
         Err(e) => {
@@ -346,12 +481,14 @@ struct PromptFork {
     at: usize,
 }
 
-fn serve_batched(m: &mut chat::Model, rx: mpsc::Receiver<Job>, parallel: usize) -> Result<()> {
+/// Serves `first` and the requests after it in `parallel` slots, until one for another model (`other`; returned once
+/// the slots are done) or the end (None).
+fn serve_batched(m: &mut chat::Model, rx: &mpsc::Receiver<Job>, parallel: usize, first: Job, id: &mut usize, other: &dyn Fn(&Value) -> bool) -> Result<Option<Job>> {
     use rayon::prelude::*;
 
     let mut active: Vec<Option<(BatchReply, chat::BatchGen)>> = (0..parallel).map(|_| None).collect();
     let mut forks: Vec<Option<PromptFork>> = vec![None; parallel];
-    let mut id = 0;
+    let (mut first, mut switch) = (Some(first), None);
     let mut prefill_cursor = 0;
     let mut next_prefill = std::time::Instant::now();
     let mut closed = false;
@@ -363,8 +500,11 @@ fn serve_batched(m: &mut chat::Model, rx: mpsc::Receiver<Job>, parallel: usize) 
             }
         }
         let mut free: Vec<_> = active.iter().enumerate().filter_map(|(slot, g)| g.is_none().then_some(slot)).collect();
-        while !closed && !free.is_empty() {
-            let job = if free.len() == parallel {
+        while !closed && switch.is_none() && !free.is_empty() {
+            let fresh = first.is_none();
+            let job = if let Some(job) = first.take() {
+                Ok(job)
+            } else if free.len() == parallel {
                 m.release_prefill_scratch()?;
                 rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
             } else {
@@ -378,11 +518,17 @@ fn serve_batched(m: &mut chat::Model, rx: mpsc::Receiver<Job>, parallel: usize) 
                     break;
                 }
             };
-            id += 1;
-            let Some((reply, generation)) = prepare_job(m, id, job) else { continue };
+            if fresh {
+                if other(&job.body) {
+                    switch = Some(job);
+                    break;
+                }
+                *id += 1;
+            }
+            let Some((reply, generation)) = prepare_job(m, *id, job) else { continue };
             match m.admit(generation, &free) {
                 Ok((slot, generation)) => {
-                    eprintln!("#{id} admitted to slot {}", slot + 1);
+                    eprintln!("#{} admitted to slot {}", *id, slot + 1);
                     forks[slot] = active.iter().enumerate().filter_map(|(source, entry)| {
                         let (reply, src) = entry.as_ref()?;
                         if forks[source].is_some() { return None; }
@@ -477,5 +623,5 @@ fn serve_batched(m: &mut chat::Model, rx: mpsc::Receiver<Job>, parallel: usize) 
             }
         }
     }
-    Ok(())
+    Ok(switch)
 }

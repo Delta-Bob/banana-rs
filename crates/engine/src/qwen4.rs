@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use model::ggml::GgmlType;
 use model::gguf::Tensor;
-use model::qwen4::{Config, Hc, Layer, Mixer, Weights, row};
+use model::qwen4::{Config, Hc, Layer, Mixer, Ple, Weights, row};
 use vk::{Buffer, Cmd, Context, HostEvent, Mem, Pipeline, PipelineOptions, Push, Timestamps};
 
 use super::{Arena, Pack, Rec, cache};
@@ -351,6 +351,16 @@ struct DecodeLane {
     kv_offset: u64,
 }
 
+static ABLATION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Directions of the residual stream for engines loaded from now on to remove: 1 to 4 orthonormal rows of 2048
+/// f32 (None: none). They are projected out of the streams after every write to them, the same as removing them
+/// from every weight that writes to the streams and from the embeddings (abliteration), without editing the
+/// quantized weights.
+pub fn set_ablation(rows: Option<Vec<u8>>) {
+    *ABLATION.lock().unwrap() = rows;
+}
+
 pub struct Engine {
     ctx: Arc<Context>,
     ple_ev: Arc<HostEvent>,
@@ -485,6 +495,14 @@ impl Engine {
         };
         let zero = pk.put(&[0u8; 4 * D]); // also the u32 expert id 0
         let one = pk.f32(&[1.0]);
+        let ablate = match ABLATION.lock().unwrap().as_deref() {
+            Some(b) => {
+                let k = b.len() / (4 * D);
+                ensure!(b.len() % (4 * D) == 0 && (1..=4).contains(&k), "ablation: want 1 to 4 rows of {D} f32");
+                Some((pk.put(b), k as u64))
+            }
+            None => None,
+        };
         let mut layers = Vec::new();
         for (li, l) in wl.iter().enumerate() {
             let mix = match &l.mixer {
@@ -620,6 +638,7 @@ impl Engine {
             m
         });
         let (zero, one) = (base + zero, base + one);
+        let ablate = ablate.map(|(q, k)| (base + q, k));
 
         // recurrent state and caches: delta-net conv rings and S, KV, indexer keys, the PLE ring (zeroed by reset)
         let mut st = Arena { base: 0, off: 0 };
@@ -847,6 +866,7 @@ impl Engine {
             zero,
             zeros: zero,
             one,
+            ablate,
             routes: routes.addr,
             logits: logits.addr,
             amax: amax.addr,
@@ -941,10 +961,13 @@ impl Engine {
             tokens: Vec::new(),
             routes_seen: Vec::new(),
             pre: None,
-            ple_cache: w.ple_table.as_ref().and_then(PleCache::new),
+            ple_cache: w.ple_table.as_ref().and_then(|t| PleCache::new(&w.gguf, t)),
             dvocab,
             w,
         };
+        // everything but these is in VRAM or pinned host memory now: free its file pages
+        let keep: Vec<&[u8]> = [Some(e.w.tok_embd.data), Some(e.w.output.data), e.w.ple_table.as_ref().map(|t| t.data)].into_iter().flatten().collect();
+        e.w.gguf.release_except(&keep);
         e.reset()?;
         Ok(e)
     }
@@ -1105,20 +1128,12 @@ impl Engine {
     }
 
     fn ple_rows(w: &Weights, cache: Option<&PleCache>, tok: u32, history: &[u32], before: &[u32]) -> Option<Vec<f32>> {
-        use rayon::prelude::*;
         let (Some(p), Some(table)) = (&w.cfg.ple, &w.ple_table) else { return None };
         let n = history.len() + before.len();
         let at = |q: usize| if q < history.len() { history[q] } else { before[q - history.len()] };
         let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| n.checked_sub(s).map(at)).collect();
-        let rows = p.rows(tok, &prev);
-        let mut e = vec![0f32; rows.len() * p.dim];
-        e.par_chunks_mut(p.dim).zip(rows).for_each(|(out, index)| {
-            if let Some(cache) = cache {
-                cache.row(table, index, out);
-            } else {
-                row(table, index as usize, out);
-            }
-        });
+        let mut e = vec![0f32; p.n_heads() * p.dim];
+        ple_fill(p, table, cache, tok, &prev, &mut e);
         Some(e)
     }
 
@@ -1692,14 +1707,7 @@ impl Engine {
             e.par_chunks_mut(D).enumerate().for_each(|(i, e)| {
                 let pos = pos0 + i;
                 let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| pos.checked_sub(s).map(|q| all[q])).collect();
-                for (h, &r) in p.rows(all[pos], &prev).iter().enumerate() {
-                    let out = &mut e[h * p.dim..(h + 1) * p.dim];
-                    if let Some(cache) = row_cache {
-                        cache.row(table, r, out);
-                    } else {
-                        row(table, r as usize, out);
-                    }
-                }
+                ple_fill(p, table, row_cache, all[pos], &prev, &mut e[..p.n_heads() * p.dim]);
             });
         }
     }
@@ -1773,7 +1781,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool) -> Result<Pipes> {
         }
     }
     let gemm = tys.into_iter().map(|ty| Ok((ty, Pipeline::new(ctx, "q4_gemm", shaders::Q4_GEMM, &opts(ty, 0))?))).collect::<Result<_>>()?;
-    let bat = (0..8).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
+    let bat = (0..9).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
     let grid = Buffer::new(ctx, model::ggml::IQ_GRIDS.len() as u64, Mem::Rebar)?;
     grid.write(0, &model::ggml::IQ_GRIDS[..]);
     Ok(Pipes {
@@ -1836,6 +1844,8 @@ struct Graph {
     /// D zero floats, and a 1.0 (for unused combine inputs)
     zeros: u64,
     one: u64,
+    /// `set_ablation`'s directions and their count
+    ablate: Option<(u64, u64)>,
     routes: u64,
     logits: u64,
     amax: u64,
@@ -1851,6 +1861,16 @@ struct Graph {
     decode_lanes: u64,
 }
 
+/// The PLE table rows of `tok` (predecessors `prev`, see `Ple::rows`) into `out` [heads][dim], in parallel (each
+/// may be an SSD read).
+fn ple_fill(p: &Ple, table: &Tensor, cache: Option<&PleCache>, tok: u32, prev: &[Option<u32>], out: &mut [f32]) {
+    use rayon::prelude::*;
+    out.par_chunks_mut(p.dim).zip(p.rows(tok, prev)).for_each(|(out, r)| match cache {
+        Some(cache) => cache.row(table, r, out),
+        None => row(table, r as usize, out),
+    });
+}
+
 // q4_bat modes
 const EMBED: usize = 0;
 const HC_NORM: usize = 1;
@@ -1860,6 +1880,7 @@ const GNORM: usize = 4;
 const COMBINE_B: usize = 5;
 const TO_F16: usize = 6;
 const MTP_IN: usize = 7;
+const ABLATE: usize = 8;
 
 /// Y[tn][ldy] (from column `col`) = A W^T for A f16 [tn][k], one q4_gemm per part of `lin`.
 fn gemm(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize) {
@@ -1898,6 +1919,14 @@ const GROWS: u32 = 1;
 const MOE_WG: usize = 256;
 
 impl Graph {
+    /// `set_ablation`: removes the directions from the 4 streams of `rows` tokens at `res`.
+    fn ablate(&self, r: &Rec<'_, Pipes>, res: u64, rows: usize) {
+        if let Some((q, k)) = self.ablate {
+            let push = Push::new().u64(res).u64(0).u64(q).u64(k).u64(0).f32(0.0);
+            r.go("ablate", &r.p.bat[ABLATE], [(HC * rows) as u32, 1, 1], push, true);
+        }
+    }
+
     fn primary_lane(&self, params: u64) -> DecodeLane {
         DecodeLane { index: 0, params, rpos: self.rpos, state_offset: 0, kv_offset: 0 }
     }
@@ -1913,6 +1942,7 @@ impl Graph {
         let (s, io) = (&self.s, self.io);
         // the 4 streams start as the embedding
         r.go("embed", &p.bat[EMBED], [nt as u32, 1, 1], Push::new().u64(io + 256).u64(s.res).u64(0).u64(0).u64(0).f32(0.0), true);
+        self.ablate(&r, s.res, nt);
         for (li, l) in self.layers[..self.n_trunk].iter().enumerate() {
             self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64), lanes, false);
         }
@@ -1943,6 +1973,7 @@ impl Graph {
         let push = Push::new().u64(io + (256 + 8 * D * NT) as u64).u64(s.proj).u64(s.h).u64(m.norms).u64(s.h + (HC * D * 4) as u64);
         r.go("mtp_in", &p.bat[MTP_IN], [4 * nt as u32, 1, 1], push.f32(self.cfg.eps), true);
         gemm_rows(&r, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
+        self.ablate(&r, s.res, nt);
         self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, &[], !output);
         if output {
             self.hc_mix(&r, nt, &m.head);
@@ -1980,6 +2011,7 @@ impl Graph {
                     r.go("ple", &p.ple, [HC as u32, group as u32, 1], push.clone().u32(offset as u32), group + offset < count || row + count == nt);
                 }
             }
+            self.ablate(r, s.res, nt);
         }
         self.hc_mix(r, nt, &l.ahc);
         let inject = s.lo + 256 * 4;
@@ -2006,6 +2038,7 @@ impl Graph {
                     return;
                 }
                 self.mv(r, nt, "delta_out", COMBINE | bat, out, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+                self.ablate(r, s.res, nt);
             }
             MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
                 self.mv(r, nt, "attn_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [12352, 0]);
@@ -2088,6 +2121,7 @@ impl Graph {
                 let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0).u32(self.kvf);
                 r.go("attn_merge", &p.attn_merge, [16, n32, 1], push, true);
                 self.mv(r, nt, "attn_out", COMBINE | bat, o, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+                self.ablate(r, s.res, nt);
             }
         }
         self.hc_mix(r, nt, &l.fhc);
@@ -2108,6 +2142,7 @@ impl Graph {
         let push = Push::new().u64(s.act).u64(s.ids).u64(s.wts).u64(l.table).u64(s.res).u32(0).u32(l.down_off).u32(ff as u32).u32(D as u32).u32(8).u32(DROWS);
         let push = push.u64(s.lo + 256 * 4).u64(s.moe).u32((HC * (self.cfg.hc_rank + 4)) as u32).u64(p.grid.addr);
         r.go("moe_down", &p.moe[&(l.d_ty, 1)], [(D / (MOE_WG / WAVE_SIZE as usize) / DROWS as usize) as u32, n32, 1], push, true);
+        self.ablate(r, s.res, nt);
         if let Some(dbg) = dbg {
             let row_bytes = (HC * D * 4) as u64;
             if !lanes.is_empty() {
@@ -2151,6 +2186,7 @@ impl Graph {
         };
         bat("to_f16", TO_F16, [t32, 1, 1], [pio + 256 + (4 * D * tn) as u64, ps.e16, 0, 0, 0]);
         bat("embed", EMBED, [t32, 1, 1], [pio + 256, ps.res, 0, 0, 0]);
+        self.ablate(&r, ps.res, tn);
         for (li, l) in self.layers[..self.n_trunk].iter().enumerate() {
             if li > 0 && li % LAYERS_PER_CMD == 0 {
                 r.cmd().end()?;
@@ -2172,6 +2208,7 @@ impl Graph {
             bat("mtp_in", MTP_IN, [4 * t32, 1, 1], [pio + 256, ps.big, self.s.h, m.norms, ps.res]);
             copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.h, HC * D, true);
             gemm_rows(&r, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
+            self.ablate(&r, ps.res, tn);
             self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, lane);
         }
         r.cmd().host_barrier().end()?;
@@ -2202,6 +2239,7 @@ impl Graph {
                 let slot = (pos0 + t) % PLE_RING;
                 copy(r, nb + (t * HC * D * 4) as u64, ple_ring + (slot * HC * D * 4) as u64, HC * D, t + 1 == tn);
             }
+            self.ablate(r, ps.res, tn);
         }
         self.hc_mix_chunk(r, &l.ahc, ps, tn);
         match &l.mix {
@@ -2244,6 +2282,7 @@ impl Graph {
             }
         }
         bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, 0, 0]);
+        self.ablate(r, ps.res, tn);
         self.hc_mix_chunk(r, &l.fhc, ps, tn);
         // MoE: router, top 8, grouping by expert, gate/up (routed by tile list, shared on all rows), down
         gemm(r, "gemm router", &l.router, ps.x16, ps.rl, 257, 0);
@@ -2266,6 +2305,7 @@ impl Graph {
         r.go(&format!("gemm moe_down {at}"), &p.gemm[&l.d_ty], [(D / 64) as u32, tiles, 1], push, false);
         gemm(r, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
         bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, ps.wts, big]);
+        self.ablate(r, ps.res, tn);
         if let (Some(dbg), Some(li)) = (self.debug, li) {
             copy(r, ps.res + ((tn - 1) * HC * D * 4) as u64, dbg + (li * HC * D * 4) as u64, HC * D, true);
             copy(r, ps.ids + ((tn - 1) * 8 * 4) as u64, self.routes + (li * 32) as u64, 8, true);

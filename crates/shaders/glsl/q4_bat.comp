@@ -14,6 +14,7 @@
 //  7 mtp in:  the MTP block's eh_proj input for row t, stream s (x = 4t + s): b [t][s] = f16 [rms(e_t) enorm |
 //             rms(h_ts) hnorm_s] [t][4][4096] (a = embeddings [t][2048]; d = [enorm 2048 | hnorm 4 x 2048]; the
 //             streams h of row 0 at c [4][2048], of row t > 0 at e [t - 1][4][2048])
+//  8 ablate:  removes d orthonormal directions (c [d][2048]) from stream row x of a [rows][2048] (set_ablation)
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define WG_REDUCE
@@ -84,6 +85,17 @@ void main() {
         for (uint i = t; i < D; i += 256u) {
             H16(p.b).v[o + i] = float16_t(rne16(e.v[i] * re * F32(p.d).v[i]));
             H16(p.b).v[o + D + i] = float16_t(rne16(h.v[i] * rh * F32(p.d).v[D + s * D + i]));
+        }
+    } else if (MODE == 8u) {
+        F32 v = F32(p.a + uint64_t(gl_WorkGroupID.x * D) * 4ul), q = F32(p.c);
+        uint k = uint(p.d);
+        float c[4] = float[](0.0, 0.0, 0.0, 0.0);
+        for (uint i = t; i < D; i += 256u) for (uint j = 0u; j < k; j++) c[j] += v.v[i] * q.v[j * D + i];
+        for (uint j = 0u; j < k; j++) c[j] = wg_sum(c[j]);
+        for (uint i = t; i < D; i += 256u) {
+            float x = v.v[i];
+            for (uint j = 0u; j < k; j++) x -= c[j] * q.v[j * D + i];
+            v.v[i] = x;
         }
     } else {
         uint tok = gl_WorkGroupID.y, n = gl_WorkGroupID.x * 256u + t;

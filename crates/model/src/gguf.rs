@@ -68,6 +68,8 @@ impl Tensor {
 pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
+    /// each part's file and its whole mapping
+    parts: Vec<(std::path::PathBuf, &'static [u8])>,
 }
 
 struct Rd<'a> {
@@ -132,10 +134,35 @@ impl Gguf {
         unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_RANDOM) };
     }
 
+    /// The file holding `data` (a view into one of the parts) and its offset there.
+    pub fn locate(&self, data: &[u8]) -> Option<(&Path, u64)> {
+        let a = data.as_ptr() as usize;
+        self.parts.iter().find_map(|(p, m)| {
+            let b = m.as_ptr() as usize;
+            (b <= a && a + data.len() <= b + m.len()).then(|| (p.as_path(), (a - b) as u64))
+        })
+    }
+
+    /// Evicts the pages of every tensor but `keep` from RAM: once a tensor is uploaded its mapped pages are dead
+    /// weight that would push the PLE table and other files out of the page cache. Read-only file pages, so a
+    /// later read just faults them back in.
+    pub fn release_except(&self, keep: &[&[u8]]) {
+        let page = 4096;
+        for t in self.tensors.values() {
+            if keep.iter().any(|k| std::ptr::eq(k.as_ptr(), t.data.as_ptr())) {
+                continue;
+            }
+            let start = t.data.as_ptr() as usize / page * page;
+            let len = t.data.as_ptr() as usize + t.data.len() - start;
+            // SAFETY: an advice on pages of a live read-only mapping; it changes no contents
+            unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_PAGEOUT) };
+        }
+    }
+
     /// Opens a GGUF file; for a split model (`-00001-of-0000N.gguf`) every part is opened and merged.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut g = Self { meta: HashMap::new(), tensors: HashMap::new() };
+        let mut g = Self { meta: HashMap::new(), tensors: HashMap::new(), parts: Vec::new() };
         for p in split_parts(path)? {
             g.read_part(&p).with_context(|| format!("reading {}", p.display()))?;
         }
@@ -146,6 +173,7 @@ impl Gguf {
         let f = File::open(path)?;
         // SAFETY: read-only map of a file we never write; leaked so views are 'static.
         let map: &'static [u8] = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&f)? }));
+        self.parts.push((path.to_path_buf(), map));
         let mut r = Rd { b: map, p: 0 };
         ensure!(r.take(4)? == b"GGUF", "not a GGUF file");
         ensure!(r.u32()? == 3, "only GGUF v3 is supported");

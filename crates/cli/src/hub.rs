@@ -24,7 +24,7 @@ pub struct Build {
 pub const BUILDS: &[Build] = &[
     Build {
         name: "unsloth:UD-Q4_K_M",
-        about: "Unsloth Dynamic 4-bit (35 GB): closer to the full model, experts partly in host memory",
+        about: "Unsloth Dynamic 4-bit (23.7 GB + 11.5 GB n-gram table): closer to the full model, experts partly in host memory",
         repo: "unsloth/Qwen4-35B-A3B-GGUF",
         files: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "mmproj-BF16.gguf"],
         alias: None,
@@ -50,25 +50,39 @@ impl Build {
         model::hf::repo_dir(self.repo).ok_or_else(|| anyhow!("no Hugging Face cache directory (set HF_HOME)"))
     }
 
-    /// The first model file in a snapshot holding all the build's files (refs/main's first).
-    pub fn cached(&self) -> Option<PathBuf> {
+    /// Whether a request's model name means this build: its name, its maker's ("unsloth"), or its file name
+    /// ("Qwen4-35B-A3B-UD-Q4_K_M").
+    pub fn matches(&self, want: &str) -> bool {
+        let file = self.files[0].rsplit('/').next().unwrap_or("").trim_end_matches(".gguf");
+        let file = file.split("-00001-of-").next().unwrap_or(file);
+        [self.name, self.name.split(':').next().unwrap_or(""), file].iter().any(|n| n.eq_ignore_ascii_case(want))
+    }
+
+    /// The build's files, without the mmproj unless `vision`.
+    fn files(&self, vision: bool) -> &'static [&'static str] {
+        if vision { self.files } else { &self.files[..self.files.len() - 1] }
+    }
+
+    /// The first model file in a snapshot holding all the build's files (the mmproj only if `vision`; refs/main's
+    /// first).
+    pub fn cached(&self, vision: bool) -> Option<PathBuf> {
         let root = self.root().ok()?;
         let main = std::fs::read_to_string(root.join("refs/main")).unwrap_or_default();
         let mut snaps: Vec<PathBuf> = std::fs::read_dir(root.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
         snaps.sort_by_key(|s| s.file_name().is_none_or(|n| n != main.trim()));
-        let all = |s: &Path| self.files.iter().chain(self.alias.iter().map(|a| &a.0)).all(|f| s.join(f).exists());
+        let all = |s: &Path| self.files(vision).iter().chain(self.alias.iter().map(|a| &a.0)).all(|f| s.join(f).exists());
         snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.files[0]))
     }
 
-    /// The first model file, downloaded first if no snapshot has the build.
-    pub fn resolve(&self) -> Result<PathBuf> {
-        match self.cached() {
+    /// The first model file, downloaded first (with the mmproj if `vision`) if no snapshot has the build.
+    pub fn resolve(&self, vision: bool) -> Result<PathBuf> {
+        match self.cached(vision) {
             Some(p) => Ok(p),
-            None => self.download(),
+            None => self.download(vision),
         }
     }
 
-    fn download(&self) -> Result<PathBuf> {
+    fn download(&self, vision: bool) -> Result<PathBuf> {
         let (repo, root) = (self.repo, self.root()?);
         let api = |url: String| -> Result<Value> {
             let out = curl(&["-s", "-S", &url])?;
@@ -80,7 +94,7 @@ impl Build {
         let entry = |f: &str| tree.as_array().into_iter().flatten().find(|e| e["path"] == f).ok_or_else(|| anyhow!("{repo} no longer has {f}"));
         let snap = root.join("snapshots").join(&sha);
         std::fs::create_dir_all(root.join("blobs"))?;
-        for f in self.files {
+        for f in self.files(vision) {
             let e = entry(f)?;
             let (oid, lfs) = match e["lfs"]["oid"].as_str() {
                 Some(o) => (o, true),
