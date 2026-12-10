@@ -1,18 +1,18 @@
-high speed qwen on rdna4
+# Banana-rs
+rust powered high speed qwen on rdna4 (only tested on a 9070)
 
-how to use
-build
+## Build
 ```bash
 cargo build --release
 ```
 
-run
+## How to run
 ```bash
 # creates a server at 127.0.0.1:8080 with a default context of 262,144 tokens at q4_r kv quantisation.
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
 ```
 
-other cli options:
+## Other cli options:
 
 | flag | default | what it does |
 |---|---|---|
@@ -20,7 +20,7 @@ other cli options:
 | `-c, --ctx-size <n>` | `262144` | context per slot in tokens |
 | `--parallel <n>` (also `-np`) | `1` | requests served at once: 1, 2 or 4. with more than 1, decode is no MTP, unoptimised (not recommended) |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q4r16` |
-| `--host <host>` | `127.0.0.1` | address to listen on (`0.0.0.0` for other machines) |
+| `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | decode one token at a time, without MTP speculative decoding |
 | `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
@@ -28,4 +28,4 @@ other cli options:
 
 `banana models` lists the models banana runs and which are downloaded.
 
-switching models: a request whose `"model"` names another downloaded model (`unsloth`, `gsq`, `gsq:IQ3_XXS`, ...) unloads the current one and loads that one with the same flags. any other name (a client's default, like `gpt-4o`) uses the loaded model. `/v1/models` lists the downloaded models.
+the end
