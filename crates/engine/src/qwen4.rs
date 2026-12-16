@@ -1420,8 +1420,24 @@ impl Engine {
     /// Runs 1 ..= NT tokens at the current position in one pass (each computed exactly as `step` would); returns
     /// their logits [n][vocab] (empty with QWEN4_LAYERS). `rewind` then drops the last ones if a draft was wrong.
     pub fn verify(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        Ok(self.verify_view(toks)?.to_vec())
+    }
+
+    /// As in verify(), but borrow the completed GPU readback until the next mutable engine
+    /// operation. Sampling can discard rows of rejected proposals without copying the vocabulary.
+    pub fn verify_view(&mut self, toks: &[u32]) -> Result<&[f32]> {
         let nt = self.run(toks)?;
-        Ok(if self.n_layers == self.w.cfg.n_layer { self.logits.read(0, self.vocab * nt) } else { Vec::new() })
+        if self.n_layers != self.w.cfg.n_layer {
+            return Ok(&[]);
+        }
+        let count = self.vocab * nt;
+        assert!(count <= self.logits.size as usize / size_of::<f32>());
+        let ptr = self.logits.ptr().cast::<f32>();
+        assert!(ptr.is_aligned());
+        // SAFETY: run() waits for the device to finish writing all nt rows to the host-coherent
+        // f32 readback buffer. The exclusive engine borrow keeps the mapping alive and prevents
+        // any further submission that could overwrite it while this view is in use.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
     }
 
     /// `verify`, returning each token's argmax (computed on the GPU: ties go to the last index) instead of the

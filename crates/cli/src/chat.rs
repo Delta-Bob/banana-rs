@@ -244,7 +244,7 @@ impl Model {
             // token (it would read stale memory there, which can hang the GPU)
             self.e.draft_history(&ids[n - 1..])?;
         }
-        let mut logits = self.e.prefill(&ids[n - 1..])?;
+        let logits = self.e.prefill(&ids[n - 1..])?;
         let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if !out(Ev::Start { prompt: n, cached: from }) {
@@ -284,8 +284,8 @@ impl Model {
             next = if let Some(lookup) = &mut lookahead {
                 lookup.step(&mut self.e, &next, max - generated + 1)?
             } else if !self.spec || self.e.room() < 2 {
-                logits = self.e.verify(&[x])?;
-                vec![sample(&logits, &s, &mut rng)]
+                let logits = self.e.verify_view(&[x])?;
+                vec![sample(logits, &s, &mut rng)]
             } else {
                 let start_draft = profile_decode.then(Instant::now);
                 self.e.draft(&next)?;
@@ -293,7 +293,7 @@ impl Model {
                 let d = proposal.draw(&mut rng);
                 if let Some(start) = start_draft { draft_time += start.elapsed(); }
                 let start_verify = profile_decode.then(Instant::now);
-                logits = self.e.verify(&[x, d])?;
+                let logits = self.e.verify_view(&[x, d])?;
                 if let Some(start) = start_verify { verify_time += start.elapsed(); }
                 let target = Distribution::new(&logits[..vocab], &s, true);
                 proposals += 1;
