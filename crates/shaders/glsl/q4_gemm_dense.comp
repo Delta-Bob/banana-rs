@@ -14,7 +14,8 @@ layout(push_constant) uniform P {
     uint m; uint n; uint k; uint mode; uint ldy; uint off; uint kl; uint64_t grid;
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
-shared uvec4 Bs[64 * 4];
+// Four packed vectors plus a pad per row to stagger shared-memory banks.
+shared uvec4 Bs[64 * 5];
 
 void main() {
     uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
@@ -31,7 +32,7 @@ void main() {
     float wv[8];
     decode8(wrow, 8u * q, wv);
     for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
-        Bs[tid] = uvec4(pack16(wv[0], wv[1]), pack16(wv[2], wv[3]), pack16(wv[4], wv[5]), pack16(wv[6], wv[7]));
+        Bs[br * 5u + q] = uvec4(pack16(wv[0], wv[1]), pack16(wv[2], wv[3]), pack16(wv[4], wv[5]), pack16(wv[6], wv[7]));
         barrier();
         if (k0 + 32u < p.k) decode8(wrow, k0 + 32u + 8u * q, wv);
         [[unroll]] for (uint k1 = 0u; k1 < 2u; k1++) {
@@ -39,7 +40,7 @@ void main() {
             coopMatLoad(ma0, H16(p.a).v, addr, p.k, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(ma1, H16(p.a).v, addr + 16u * p.k, p.k, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                coopMatLoad(mb, Bs, (16u * j) * 4u + 2u * k1, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mb, Bs, (16u * j) * 5u + 2u * k1, 5u, gl_CooperativeMatrixLayoutColumnMajor);
                 c[j] = coopMatMulAdd(ma0, mb, c[j]);
                 c[4u + j] = coopMatMulAdd(ma1, mb, c[4u + j]);
             }
