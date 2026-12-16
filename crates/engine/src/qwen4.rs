@@ -196,6 +196,7 @@ pub struct Pipes {
     mv: std::cell::RefCell<HashMap<(u32, u32, u32, u32, u32), Arc<Pipeline>>>,
     moe: HashMap<(u32, u32), Pipeline>,
     gemm: HashMap<u32, Pipeline>,
+    hc_gemm_q8: Option<Pipeline>,
     dense: HashMap<u32, Pipeline>,
     /// the IQ codebooks (q4.glsl's q4_grid)
     grid: Buffer,
@@ -1889,6 +1890,8 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
         mv: Default::default(),
         moe,
         gemm,
+        hc_gemm_q8: (ctx.props.limits.max_compute_shared_memory_size >= 36 * 1024)
+            .then(|| Pipeline::new(ctx, "q4_hc_gemm", shaders::Q4_GEMM, &opts(ty_id(GgmlType::Q8_0)?, 1))).transpose()?,
         dense,
         bat,
         delta_prep: p("q4_delta_prep", shaders::Q4_DELTA_PREP)?,
@@ -2450,7 +2453,8 @@ impl Graph {
             let w = w + (s * gpu_row_bytes(ty_of(ty), kl)) as u64; // kl columns are whole blocks in every format
             let push = Push::new().u64(ps.xn16 + (2 * s * kl) as u64).u64(w).u64(ps.lo + (4 * s * tn * 260) as u64).u64(0).u64(0).u64(0);
             let push = push.u32(tn as u32).u32(n as u32).u32(k as u32).u32(0).u32(260).u32(0).u32(kl as u32).u64(r.p.grid.addr);
-            r.go("gemm hc_down", &r.p.gemm[&ty], [n.div_ceil(64) as u32, tn.div_ceil(256) as u32, 1], push, s + 1 == HC_KS);
+            let kernel = r.p.hc_gemm_q8.as_ref().filter(|_| ty_of(ty) == GgmlType::Q8_0).unwrap_or(&r.p.gemm[&ty]);
+            r.go("gemm hc_down", kernel, [n.div_ceil(64) as u32, tn.div_ceil(256) as u32, 1], push, s + 1 == HC_KS);
         }
         bat("hc_lo", HC_LO, [ps.lo, ps.l16, HC_KS as u64, (tn * 260) as u64, 0]);
         gemm(r, "gemm hc_up", &h.up, ps.l16, ps.big, HC * D, 0);

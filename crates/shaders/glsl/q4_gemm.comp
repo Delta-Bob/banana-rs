@@ -23,7 +23,11 @@ layout(push_constant) uniform P {
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
 // As also serves as f32 epilogue scratch. Stagger the weight rows in Bs
 // by one packed vector, so adjacent rows don't all address the same banks.
-shared uvec4 As[256 * 5], Bs[64 * 5];
+// The narrow split-K HC matrix has few workgroups. On the Q8_0 path
+// give the activation tile a wider pitch without charging the experts.
+layout(constant_id = 1) const uint HC_TILE = 0u;
+const uint A_STRIDE = HC_TILE != 0u ? 7u : 5u;
+shared uvec4 As[256 * A_STRIDE], Bs[64 * 5];
 // Once the final K-step barrier completes, reuse the first 8 KiB of As as the
 // f32 epilogue tile (one 16x16 block, or 64 uvec4, per wave).
 float result_at(uint sg, uint x) {
@@ -72,7 +76,7 @@ void main() {
     decode8(wrow, 8u * q, wv);
     uint kl = p.kl != 0u ? p.kl : p.k;
     for (uint k0 = 0u; k0 < kl; k0 += 32u) {
-        for (uint i = 0u; i < 4u; i++) if (br + 64u * i < rows) As[(br + 64u * i) * 5u + q] = ar[i];
+        for (uint i = 0u; i < 4u; i++) if (br + 64u * i < rows) As[(br + 64u * i) * A_STRIDE + q] = ar[i];
         Bs[br * 5u + q] = uvec4(pack16(wv[0], wv[1]), pack16(wv[2], wv[3]), pack16(wv[4], wv[5]), pack16(wv[6], wv[7]));
         barrier();
         if (k0 + 32u < kl) {
@@ -82,8 +86,8 @@ void main() {
         }
         if (act0) {
             [[unroll]] for (uint k1 = 0u; k1 < 2u; k1++) {
-                coopMatLoad(ma0, As, (32u * sg) * 5u + 2u * k1, 5u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(ma1, As, (32u * sg + 16u) * 5u + 2u * k1, 5u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(ma0, As, (32u * sg) * A_STRIDE + 2u * k1, A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(ma1, As, (32u * sg + 16u) * A_STRIDE + 2u * k1, A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint j = 0u; j < 4u; j++) {
                     coopMatLoad(mb, Bs, (16u * j) * 5u + 2u * k1, 5u, gl_CooperativeMatrixLayoutColumnMajor);
                     c[j] = coopMatMulAdd(ma0, mb, c[j]);
