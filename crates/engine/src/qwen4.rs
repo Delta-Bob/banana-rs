@@ -475,7 +475,14 @@ impl Engine {
         let n_layers = partial.unwrap_or(cfg.n_layer).min(cfg.n_layer);
         let debug = partial.is_some() || std::env::var_os("QWEN4_DEBUG").is_some();
         let ctx = Arc::new(Context::new(false)?);
-        let pipes = pipelines(&ctx, sequences > 1)?;
+        let kvf = match kv {
+            "f16" => KV_F16,
+            "q8" => KV_Q8,
+            "q4r" => KV_Q4R,
+            "q4r16" => KV_Q4R16,
+            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q4r16"),
+        };
+        let pipes = pipelines(&ctx, sequences > 1, kvf)?;
 
         // the trunk's layers, then the MTP block's (not with QWEN4_LAYERS)
         let wl: Vec<&Layer> = w.layers[..n_layers].iter().chain(w.mtp.as_ref().filter(|_| partial.is_none() && mtp).map(|m| &m.layer)).collect();
@@ -719,13 +726,6 @@ impl Engine {
         // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (QWEN4_KV format) and
         // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 otherwise); the pages past the context in use
         // lend their VRAM to the expert cache. Never cleared: every position is written before it is read.
-        let kvf = match kv {
-            "f16" => KV_F16,
-            "q8" => KV_Q8,
-            "q4r" => KV_Q4R,
-            "q4r16" => KV_Q4R16,
-            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q4r16"),
-        };
         let rec = [512, 272, 144, 160][kvf as usize];
         let key_bytes = if kvf >= KV_Q4R { 256 } else { 512 };
         let kv_layer = KV_PAGE * 4 * rec + KV_PAGE / 4 * key_bytes;
@@ -1826,7 +1826,7 @@ fn mv_pipeline(ctx: &Arc<Context>, (ty, mode, nt, lds, bat): (u32, u32, u32, u32
     Pipeline::new(ctx, "q4_mv", shaders::Q4_MV, &opts)
 }
 
-fn pipelines(ctx: &Arc<Context>, batch: bool) -> Result<Pipes> {
+fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
     let opts = |ty: u32, mode: u32| PipelineOptions {
         spec: vec![ty, mode, 0, 0, 0, 0, 0, WAVE_SIZE],
         subgroup_size: Some(WAVE_SIZE),
@@ -1870,7 +1870,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool) -> Result<Pipes> {
         }).transpose()?,
         batch_select: batch.then(|| Pipeline::new(ctx, "q4_pselect_batch", shaders::Q4_PSELECT, &opts(0, 1))).transpose()?,
         iscore: p("q4_iscore", shaders::Q4_ISCORE)?,
-        pattn: p("q4_pattn", shaders::Q4_PATTN)?,
+        pattn: Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))?,
         pselect: p("q4_pselect", shaders::Q4_PSELECT)?,
         vit: p("vit", shaders::VIT)?,
         vit_attn: p("vit_attn", shaders::VIT_ATTN)?,
@@ -2458,7 +2458,7 @@ impl Graph {
 /// rounded to f16 on the way, as in prefill).
 pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>> {
     let ctx = Arc::new(Context::new(false)?);
-    let p = pipelines(&ctx, false)?;
+    let p = pipelines(&ctx, false, KV_F16)?;
     let (k, m) = (t.cols(), x.len() / t.cols());
     let mut b = Vec::new();
     gpu_rows(t, r0, n, &mut b);
