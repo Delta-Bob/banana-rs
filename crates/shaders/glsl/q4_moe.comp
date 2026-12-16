@@ -77,7 +77,15 @@ void main() {
     uint64_t rb = row_bytes(p.k);
     for (uint rr = 0u; rr < p.rows; rr++) {
         if (MODE != 1u) {
-            uint e = gl_WorkGroupID.y * TOKENS, i = ((gl_WorkGroupID.x * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
+            uint e = gl_WorkGroupID.y * TOKENS, block = gl_WorkGroupID.x;
+            // Group eight consecutive x workgroups per expert instead of finishing all 64 before
+            // starting the next. Transposing two three-bit fields preserves each (expert, row) pair
+            // and the token, but overlaps host expert reads with work on resident experts.
+            if (MODE == 3u && gl_NumWorkGroups.x == 64u && p.ne == 8u) {
+                block = (gl_WorkGroupID.y & 7u) * 8u + (gl_WorkGroupID.x & 7u);
+                e = (gl_WorkGroupID.y & ~7u) + (gl_WorkGroupID.x >> 3u);
+            }
+            uint i = ((block * p.rows + rr) * gl_NumSubgroups + gl_SubgroupID) * rpp + sub;
             uint id = RwU32(p.ids).v[MODE == 2u ? 0u : e];
             uint other = ~0u;
             if (MODE == 3u) {
