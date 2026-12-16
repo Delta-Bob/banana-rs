@@ -47,8 +47,11 @@ void main() {
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
     vec4 q0[4], q1[4], a0[4], a1[4];
     float m[4], l[4];
+    // Pre-permute the query heads by lane bits 4 and 3. The first two
+    // reduce-scatter steps can now add the upper half of the peer's array to
+    // the lower half here without per-entry swaps.
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
-        V4 qv = V4(p.qr + uint64_t(tok * 4096u + (8u * kvh + 4u * hq + k) * 256u) * 4ul);
+        V4 qv = V4(p.qr + uint64_t(tok * 4096u + (8u * kvh + 4u * hq + (k ^ (lane >> 3u))) * 256u) * 4ul);
         q0[k] = qv.v[lane]; q1[k] = qv.v[32u + lane]; a0[k] = vec4(0.0); a1[k] = vec4(0.0); m[k] = -1e30; l[k] = 0.0;
     }
     RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
@@ -58,12 +61,13 @@ void main() {
         // partial or inactive final group to a valid position; their scores are masked below.
         uint b = i0 + 4u * cg;
         uint c0 = dense ? b : (b < p.top * 4u ? sel.v[b / 4u] * 4u : 4u * nv + b - p.top * 4u);
+        // Selected blocks are four-cell aligned and never straddle a 1024-cell page.
+        uint first = min(c0, pos);
+        uint64_t page = uint64_t(first >> 10) * (uint64_t(p.pg) << 16);
+        uint64_t start = page + uint64_t(((first & 1023u) * 2u + kvh) * REC);
         uint64_t offsets[4];
-        [[unroll]] for (uint e = 0u; e < 4u; e++) {
-            uint c = min(c0 + e, pos);
-            offsets[e] = uint64_t(c >> 10) * (uint64_t(p.pg) << 16) + uint64_t(((c & 1023u) * 2u + kvh) * REC);
-        }
-        // s[4 k + e]: head k, cell e of this group
+        [[unroll]] for (uint e = 0u; e < 4u; e++) offsets[e] = start + uint64_t(min(e, pos - first) * 2u * REC);
+        // s[4 k + e]: permuted head k, cell e of this group
         float s[16];
         [[unroll]] for (uint e = 0u; e < 4u; e++) {
             vec4 k0 = read4(p.kc + offsets[e], lane), k1 = read4(p.kc + offsets[e], 32u + lane);
@@ -72,7 +76,11 @@ void main() {
         // reduce-scatter over the subgroup: after the steps xor 16, 8, 4, 2 lane L keeps entry (L >> 1) & 15's
         // partial sum (lane bits 4..1 = entry bits 3..0), and xor 1 completes it: entry j ends in lanes 2j, 2j + 1,
         // so head k's 4 cells are in the 8 lanes 8k ..
-        [[unroll]] for (uint st = 0u; st < 4u; st++) {
+        [[unroll]] for (uint st = 0u; st < 2u; st++) {
+            uint hn = 8u >> st, mk = 16u >> st;
+            [[unroll]] for (uint j = 0u; j < hn; j++) s[j] += subgroupShuffleXor(s[j + hn], mk);
+        }
+        [[unroll]] for (uint st = 2u; st < 4u; st++) {
             uint hn = 8u >> st, mk = 16u >> st;
             bool up = (lane & mk) != 0u;
             [[unroll]] for (uint j = 0u; j < hn; j++) {
