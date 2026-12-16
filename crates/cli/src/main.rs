@@ -189,6 +189,59 @@ fn find_mmproj(model: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A local path may name the exact cached build that a client requests by alias. Compare all
+/// GGUF parts and the optional vision encoder, not just filenames or the first shard.
+fn same_model_files(path: &Path, cached: &Path, vision: bool) -> bool {
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if !same(path, cached) {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (model::gguf::split_parts(path), model::gguf::split_parts(cached)) else {
+        return false;
+    };
+    if a.is_empty() || a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| same(x, y)) {
+        return false;
+    }
+    !vision || match (find_mmproj(path), find_mmproj(cached)) {
+        (Some(a), Some(b)) => same(&a, &b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cached_alias_needs_every_file() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("banana-alias-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    fs::create_dir(&root)?;
+    let (a, b) = (root.join("a"), root.join("b"));
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    let first = "model-00001-of-00002.gguf";
+    let second = "model-00002-of-00002.gguf";
+    let vision = "mmproj-test.gguf";
+    for file in [first, second, vision] {
+        fs::write(a.join(file), [])?;
+        symlink(a.join(file), b.join(file))?;
+    }
+    let same = |enabled| same_model_files(&a.join(first), &b.join(first), enabled);
+    assert!(same(true));
+    fs::remove_file(b.join(vision))?;
+    assert!(!same(true));
+    fs::write(b.join(vision), [])?;
+    assert!(!same(true));
+    assert!(same(false));
+    fs::remove_file(b.join(second))?;
+    assert!(!same(false));
+    fs::write(b.join(second), [])?;
+    assert!(!same(false));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
@@ -242,7 +295,12 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{host}:{port}: {e}"))?;
     let (path, build) = resolve_model(model, s.vision)?;
     let (parallel, vision, ctx) = (s.parallel, s.vision, s.ctx);
-    let mut router = Router { s, path, build, m: None };
+    // Keep the API's advertised local model name, but recognize the cached alias for routing.
+    // Otherwise the first request by name unloads and reloads identical weights.
+    let loaded = build.or_else(|| hub::BUILDS.iter().find(|b| {
+        b.cached(vision).is_some_and(|cached| same_model_files(&path, &cached, vision))
+    }));
+    let mut router = Router { s, path, build: loaded, m: None };
     let first = router.model()?.name.clone();
     // the models requests can name: the loaded one first, then the other downloaded ones of `banana models`
     let first = build.map_or(first, |b| b.name.to_string());

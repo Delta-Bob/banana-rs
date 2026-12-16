@@ -247,7 +247,7 @@ impl Gguf {
 }
 
 /// `x-00001-of-00003.gguf` -> all three parts; anything else -> itself.
-fn split_parts(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn split_parts(path: &Path) -> Result<Vec<PathBuf>> {
     let name = path.file_name().and_then(|n| n.to_str()).context("bad model path")?;
     let Some(stem) = name.strip_suffix(".gguf") else { return Ok(vec![path.into()]) };
     let parts: Vec<&str> = stem.rsplitn(4, '-').collect();
