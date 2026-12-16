@@ -269,6 +269,55 @@ fn qwen4_wide_verify_matches_steps() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exercise restoring a non-aligned sparse-attention prompt after a divergent branch has
+/// overwritten the raw indexer ring, then continue both trunk and MTP with two-row updates.
+#[test]
+fn qwen4_compact_snapshot_survives_ring_wrap() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 32768, true, &kv())?;
+    let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 785, 4226, 374, 1430, 11, 1079];
+    let prefix: Vec<_> = (0..8190).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
+    gpu.prefill(&prefix)?;
+    gpu.save()?;
+
+    let continuation = |gpu: &mut engine::qwen4::Engine| -> anyhow::Result<_> {
+        gpu.draft(&base[..1])?;
+        let proposal = gpu.draft_logits();
+        let verify = gpu.verify(&base[..2])?;
+        gpu.draft(&base[1..3])?;
+        let proposal2 = gpu.draft_logits();
+        let verify2 = gpu.verify(&base[2..4])?;
+        gpu.rewind(1);
+        Ok([proposal, verify, proposal2, verify2])
+    };
+    let reference = continuation(&mut gpu)?;
+    let branch: Vec<_> = (0..16400).map(|i| base[(5 + i * 3) % base.len()]).collect();
+    gpu.prefill(&branch)?;
+    gpu.restore()?;
+    assert_eq!(gpu.tokens(), prefix);
+    let restored = continuation(&mut gpu)?;
+    for (i, (a, b)) in reference.iter().zip(&restored).enumerate() {
+        assert_eq!(a.len(), b.len());
+        let diff = a.iter().zip(b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(diff, 0, "restored projection {i} differs after the wrap");
+    }
+    // Save immediately after accepting two tokens. The next MTP call needs both hidden rows,
+    // not just the first, even when a different continuation has since overwritten those rows.
+    gpu.restore()?;
+    gpu.draft(&base[..1])?;
+    gpu.verify(&base[..2])?;
+    gpu.save()?;
+    gpu.draft(&base[1..3])?;
+    let expected = gpu.draft_logits();
+    gpu.verify(&base[5..7])?;
+    gpu.restore()?;
+    gpu.draft(&base[1..3])?;
+    let got = gpu.draft_logits();
+    assert_eq!(expected.len(), got.len());
+    assert!(expected.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
+    Ok(())
+}
+
 /// The GPU MTP block against the CPU one, its rows built by decode (f32, like the reference): the draft after p
 /// steps, then a 2-row draft after a 2-token verify. Rows built by prefill (f16 GEMMs) drift from those as much as
 /// the trunk's own logits do between prefill and decode (KL up to ~1e-2, the MoE routing flipping on near-ties),

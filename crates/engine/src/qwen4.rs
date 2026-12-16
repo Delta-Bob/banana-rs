@@ -367,9 +367,11 @@ pub struct Engine {
     _keep: Vec<Buffer>,
     cache: cache::ExpertCache,
     state: Buffer,
-    /// a copy of the state's recurrent part (delta-net rings and S, indexer key rings, PLE ring: the start of
-    /// `state`) at slot snap_at (`save`, `restore`)
+    /// Prompt snapshot: the committed recurrent state, live indexer tails, and the trunk's last streams.
     snap: Buffer,
+    snap_fixed: Vec<(u64, u64, u64)>, // (live offset, snapshot offset, bytes)
+    snap_keys: Vec<(u64, u64, usize)>, // (live ring offset, snapshot offset, tail rows)
+    recurrent: u64, // full live-state prefix for batch forks, independent of snapshot size
     snap_at: Option<usize>,
     /// bytes of one KV page (KV_PAGE positions of every attention layer; the buffer is the cache's)
     kv_page: u64,
@@ -642,17 +644,30 @@ impl Engine {
 
         // recurrent state and caches: delta-net conv rings and S, KV, indexer keys, the PLE ring (zeroed by reset)
         let mut st = Arena { base: 0, off: 0 };
-        for l in layers.iter_mut() {
+        let mut saved = Arena { base: 0, off: 0 };
+        let mut snap_fixed = Vec::new();
+        let mut snap_keys = Vec::new();
+        for (i, l) in layers.iter_mut().enumerate() {
             match &mut l.mix {
                 MixA::Delta { ring, state, ck, .. } => {
                     *ring = st.f32s(8 * 8192);
                     *state = st.f32s(32 * 128 * 128);
+                    let bytes = st.off - *ring;
+                    snap_fixed.push((*ring, saved.f32s(bytes as usize / 4), bytes));
+                    // save() settles a rollback first. A checkpoint is overwritten before its next use.
                     *ck = st.f32s((NT - 1) * 32 * 128 * 128);
                 }
-                MixA::Attn { ikc, .. } => *ikc = st.f32s(IK_RING * 128),
+                MixA::Attn { ikc, .. } => {
+                    *ikc = st.f32s(IK_RING * 128);
+                    // Pooling reads the three preceding keys. The next MTP update can start up to NT-1
+                    // positions earlier than the trunk, when it catches up after a wide verify.
+                    let tail = if i < n_layers { 3 } else { 3 + NT - 1 };
+                    snap_keys.push((*ikc, saved.f32s(tail * 128), tail));
+                }
             }
         }
         let ple_ring = st.f32s(PLE_RING * HC * D);
+        snap_fixed.push((ple_ring, saved.f32s(PLE_RING * HC * D), st.off - ple_ring));
         let recurrent = st.off;
         let mut a = st;
         let mut s = Scratch {
@@ -677,8 +692,9 @@ impl Engine {
                 apart: a.f32s(rows * 2 * w.output.rows().div_ceil(8)),
         };
         let state = Buffer::new(&ctx, a.off, Mem::Device)?;
-        // the recurrent state, then the trunk's last streams (the MTP block's input for the next row)
-        let snap = Buffer::new(&ctx, recurrent + (HC * D * 4) as u64, Mem::Device)?;
+        // Multi-token verifies may leave several trunk rows for the next MTP update.
+        snap_fixed.push((s.h, saved.f32s(rows * HC * D), (rows * HC * D * 4) as u64));
+        let snap = Buffer::new(&ctx, saved.off, Mem::Device)?;
         let sb = state.addr;
         for x in [
             &mut s.res, &mut s.h, &mut s.lo, &mut s.rinv, &mut s.x, &mut s.proj, &mut s.mixo, &mut s.qr, &mut s.iqr, &mut s.part,
@@ -929,6 +945,9 @@ impl Engine {
             cache,
             state,
             snap,
+            snap_fixed,
+            snap_keys,
+            recurrent,
             snap_at: None,
             kv_page,
             io,
@@ -1011,7 +1030,7 @@ impl Engine {
     /// it; KV and pooled keys need no copy: positions are written before they are read).
     pub fn save(&mut self) -> Result<()> {
         self.settle()?;
-        self.state_copy(true)?;
+        self.state_copy(self.pos, true)?;
         self.snap_at = Some(self.pos);
         Ok(())
     }
@@ -1024,7 +1043,7 @@ impl Engine {
     /// Goes back to the last `save` (dropping the tokens and images after it).
     pub fn restore(&mut self) -> Result<()> {
         let at = self.snap_at.ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
-        self.state_copy(false)?;
+        self.state_copy(at, false)?;
         self.pos = at;
         self.from = 0;
         self.pre = None;
@@ -1033,13 +1052,25 @@ impl Engine {
         Ok(())
     }
 
-    fn state_copy(&self, save: bool) -> Result<()> {
+    fn state_copy(&self, pos: usize, save: bool) -> Result<()> {
         let c = Cmd::new(&self.ctx)?;
         c.begin(false)?;
-        let (n, h) = (self.snap.size - (HC * D * 4) as u64, self.g.s.h - self.state.addr);
-        let (a, b) = if save { (&self.state, &self.snap) } else { (&self.snap, &self.state) };
-        let (ah, bh) = if save { (h, n) } else { (n, h) };
-        c.copy(a, 0, b, 0, n).copy(a, ah, b, bh, (HC * D * 4) as u64);
+        let copy = |live, snap, bytes| {
+            if save {
+                c.copy(&self.state, live, &self.snap, snap, bytes);
+            } else {
+                c.copy(&self.snap, snap, &self.state, live, bytes);
+            }
+        };
+        for &(live, snap, bytes) in &self.snap_fixed {
+            copy(live, snap, bytes);
+        }
+        for &(live, snap, tail) in &self.snap_keys {
+            let start = pos.saturating_sub(tail);
+            for (i, t) in (start..pos).enumerate() {
+                copy(live + ((t % IK_RING) * 128 * 4) as u64, snap + (i * 128 * 4) as u64, 128 * 4);
+            }
+        }
         c.host_barrier().end()?;
         c.submit_wait()
     }
@@ -1294,7 +1325,7 @@ impl Engine {
         };
         let (source_state, source_kv, source_rpos) = buffers(source);
         let (target_state, target_kv, target_rpos) = buffers(target);
-        let recurrent = self.snap.size - (HC * D * 4) as u64;
+        let recurrent = self.recurrent;
         let cmd = Cmd::new(&self.ctx)?;
         // The indexer can still pool keys using earlier RoPE positions after the fork.
         cmd.begin(false)?.transfer_barrier().copy(source_state, 0, target_state, 0, recurrent)
