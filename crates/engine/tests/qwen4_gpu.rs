@@ -86,6 +86,15 @@ fn qwen4_gemm_formats() -> anyhow::Result<()> {
         let x: Vec<f32> = (0..m * k).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 0.5).collect();
         let r0 = t.rows() / 2 - 50;
         let y = engine::qwen4::gemm_test(t, r0, n, &x)?;
+        // A complete row tile and a partial 64-column tile made of whole fragments
+        // take the direct dense kernel. Compare every output bit with the tail kernel.
+        let direct = engine::qwen4::gemm_test(t, r0, 96, &x[..256 * k])?;
+        for row in 0..256 {
+            for col in 0..96 {
+                assert_eq!(direct[row * 96 + col].to_bits(), y[row * n + col].to_bits(),
+                    "{name}: mismatch at row {row}, column {col}");
+            }
+        }
         let yc = cpu_ref::ops::qlinear(&x, m, t, r0, n);
         let e = rel(&y, &yc);
         cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -191,6 +191,7 @@ pub struct Pipes {
     mv: std::cell::RefCell<HashMap<(u32, u32, u32, u32, u32), Arc<Pipeline>>>,
     moe: HashMap<(u32, u32), Pipeline>,
     gemm: HashMap<u32, Pipeline>,
+    dense: HashMap<u32, Pipeline>,
     /// the IQ codebooks (q4.glsl's q4_grid)
     grid: Buffer,
     bat: Vec<Pipeline>,
@@ -1840,6 +1841,9 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
         }
     }
     let gemm = tys.into_iter().map(|ty| Ok((ty, Pipeline::new(ctx, "q4_gemm", shaders::Q4_GEMM, &opts(ty, 0))?))).collect::<Result<_>>()?;
+    let dense = tys.into_iter().map(|ty| {
+        Ok((ty, Pipeline::new(ctx, "q4_gemm_dense", shaders::Q4_GEMM_DENSE, &opts(ty, 0))?))
+    }).collect::<Result<_>>()?;
     let bat = (0..9).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
     let grid = Buffer::new(ctx, model::ggml::IQ_GRIDS.len() as u64, Mem::Rebar)?;
     grid.write(0, &model::ggml::IQ_GRIDS[..]);
@@ -1849,6 +1853,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
         mv: Default::default(),
         moe,
         gemm,
+        dense,
         bat,
         delta_prep: p("q4_delta_prep", shaders::Q4_DELTA_PREP)?,
         delta_scan: p("q4_delta_scan", shaders::Q4_DELTA_SCAN)?,
@@ -1952,7 +1957,14 @@ fn gemm_rows(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: us
     for &(ty, w, n, r0) in &lin.parts {
         let push = Push::new().u64(a).u64(w).u64(y + 4 * (col + r0) as u64).u64(0).u64(0).u64(0);
         let push = push.u32(m as u32).u32(n as u32).u32(lin.k as u32).u32(0).u32(ldy as u32).u32(0).u32(0).u64(r.p.grid.addr);
-        r.go(label, &r.p.gemm[&ty], [n.div_ceil(64) as u32, m.div_ceil(256) as u32, 1], push, true);
+        // Full rows and aligned 16-column fragments can load and store directly. The
+        // general kernel retains all tail, split-K and expert-list handling.
+        let kernel = if m % 256 == 0 && n % 16 == 0 && ldy % 4 == 0 && (col + r0) % 4 == 0 {
+            &r.p.dense[&ty]
+        } else {
+            &r.p.gemm[&ty]
+        };
+        r.go(label, kernel, [n.div_ceil(64) as u32, m.div_ceil(256) as u32, 1], push, true);
     }
 }
 

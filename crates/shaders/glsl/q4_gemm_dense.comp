@@ -1,0 +1,53 @@
+#version 460
+// Qwen4 dense prefill GEMM, full 256-row tiles and 16-column fragments only. Keep
+// q4_gemm's weight decoding, f16 input and exact accumulation order, but load the
+// already contiguous activation rows directly and store the f32 fragments in place.
+// Each 32-lane wave owns two 16-row blocks and all four column blocks of its tile.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t a; uint64_t w; uint64_t y; uint64_t table; uint64_t list; uint64_t tiles;
+    uint m; uint n; uint k; uint mode; uint ldy; uint off; uint kl; uint64_t grid;
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
+shared uvec4 Bs[64 * 4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    uint n0 = gl_WorkGroupID.x * 64u, m0 = gl_WorkGroupID.y * 256u + sg * 32u;
+    uint q = tid & 3u, br = tid >> 2;
+    uint wn = min(n0 + br, p.n - 1u);
+    uint64_t wrow = p.w + uint64_t(wn) * uint64_t(row_bytes(p.k));
+    q4_grid = p.grid;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma0, ma1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    float wv[8];
+    decode8(wrow, 8u * q, wv);
+    for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
+        Bs[tid] = uvec4(pack16(wv[0], wv[1]), pack16(wv[2], wv[3]), pack16(wv[4], wv[5]), pack16(wv[6], wv[7]));
+        barrier();
+        if (k0 + 32u < p.k) decode8(wrow, k0 + 32u + 8u * q, wv);
+        [[unroll]] for (uint k1 = 0u; k1 < 2u; k1++) {
+            uint addr = m0 * p.k + k0 + 16u * k1;
+            coopMatLoad(ma0, H16(p.a).v, addr, p.k, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma1, H16(p.a).v, addr + 16u * p.k, p.k, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatLoad(mb, Bs, (16u * j) * 4u + 2u * k1, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                c[j] = coopMatMulAdd(ma0, mb, c[j]);
+                c[4u + j] = coopMatMulAdd(ma1, mb, c[4u + j]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint row = m0 + 16u * (i >> 2), col = n0 + 16u * (i & 3u);
+        if (col < p.n) coopMatStore(c[i], F32(p.y).v, row * p.ldy + col, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
