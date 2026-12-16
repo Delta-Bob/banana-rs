@@ -289,7 +289,7 @@ impl Model {
             } else {
                 let start_draft = profile_decode.then(Instant::now);
                 self.e.draft(&next)?;
-                let proposal = Distribution::new(&self.e.draft_logits(), &s, true);
+                let proposal = Distribution::for_draft(&self.e, &s);
                 let d = proposal.draw(&mut rng);
                 if let Some(start) = start_draft { draft_time += start.elapsed(); }
                 let start_verify = profile_decode.then(Instant::now);
@@ -513,37 +513,85 @@ fn select_candidates(logits: &[f32], k: usize) -> Vec<u32> {
     indices
 }
 
-/// The usual small top-k can reject most of the vocabulary against one retained threshold.
-/// Defer to the original selection whenever ties could affect a seeded sample.
-fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
-    use std::{cmp::Reverse, collections::BinaryHeap};
+// f32::total_cmp expressed as an unsigned integer key (including signed zeros and NaNs).
+fn logit_rank(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & 0x8000_0000 != 0 { !bits } else { bits ^ 0x8000_0000 }
+}
 
-    fn rank(value: f32) -> u32 {
-        let bits = value.to_bits();
-        if bits & 0x8000_0000 != 0 { !bits } else { bits ^ 0x8000_0000 }
+type LogitHeap = std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>;
+
+#[inline]
+fn add_candidate(top: &mut LogitHeap, threshold: &mut u32, tied: &mut bool, value: u32, i: u32) {
+    if value > *threshold {
+        *top.peek_mut().unwrap() = std::cmp::Reverse((value, i));
+        let next = top.peek().unwrap().0.0;
+        *tied = next == *threshold;
+        *threshold = next;
+    } else if value == *threshold {
+        *tied = true;
     }
+}
 
-    let mut top = BinaryHeap::from(logits[..k].iter().enumerate()
-        .map(|(i, &value)| Reverse((rank(value), i as u32))).collect::<Vec<_>>());
+/// SIMD only rejects lanes strictly below a snapshot of the threshold. The heap threshold can only
+/// increase, so processing the selected lanes in vocabulary order gives the same ties and ordering.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn scan_candidates_avx2(logits: &[f32], k: usize, top: &mut LogitHeap, threshold: &mut u32, tied: &mut bool) {
+    use std::arch::x86_64::*;
+    let mut chunks = logits[k..].chunks_exact(8);
+    for (j, chunk) in chunks.by_ref().enumerate() {
+        // SAFETY: each chunk contains exactly 8 f32 values, and the load does not require alignment.
+        let x = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
+        let b = _mm256_castps_si256(x);
+        let sign = _mm256_srli_epi32::<1>(_mm256_srai_epi32::<31>(b));
+        let rank = _mm256_xor_si256(b, sign); // signed form of logit_rank
+        let th = _mm256_set1_epi32((*threshold ^ 0x8000_0000) as i32);
+        let lt = _mm256_cmpgt_epi32(th, rank);
+        let mut in_range = !_mm256_movemask_ps(_mm256_castsi256_ps(lt)) as u32 & 0xff;
+        while in_range != 0 {
+            let bit = in_range.trailing_zeros() as usize;
+            in_range &= in_range - 1;
+            add_candidate(top, threshold, tied, logit_rank(chunk[bit]), (k + 8 * j + bit) as u32);
+        }
+    }
+    let remainder = chunks.remainder();
+    for (i, &value) in remainder.iter().enumerate() {
+        add_candidate(top, threshold, tied, logit_rank(value), (logits.len() - remainder.len() + i) as u32);
+    }
+}
+
+/// The usual small top-k can reject most of the vocabulary against one retained threshold.
+/// Return None whenever ties could affect a seeded sample.
+fn distinct_heap_candidates(logits: &[f32], k: usize) -> Option<Vec<u32>> {
+    use std::cmp::Reverse;
+    let mut top = LogitHeap::from(logits[..k].iter().enumerate()
+        .map(|(i, &value)| Reverse((logit_rank(value), i as u32))).collect::<Vec<_>>());
     let mut threshold = top.peek().unwrap().0.0;
     let mut tied = false;
-    for (i, &value) in logits.iter().enumerate().skip(k) {
-        let value = rank(value);
-        if value > threshold {
-            *top.peek_mut().unwrap() = Reverse((value, i as u32));
-            let next = top.peek().unwrap().0.0;
-            tied = next == threshold;
-            threshold = next;
-        } else if value == threshold {
-            tied = true;
+    #[cfg(target_arch = "x86_64")]
+    let vectorized = if logits.len() >= 4096 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature check above guards the AVX2 implementation.
+        unsafe { scan_candidates_avx2(logits, k, &mut top, &mut threshold, &mut tied) };
+        true
+    } else { false };
+    #[cfg(not(target_arch = "x86_64"))]
+    let vectorized = false;
+    if !vectorized {
+        for (i, &value) in logits.iter().enumerate().skip(k) {
+            add_candidate(&mut top, &mut threshold, &mut tied, logit_rank(value), i as u32);
         }
     }
     let ranked = top.into_sorted_vec();
     if tied || ranked.windows(2).any(|p| p[0].0.0 == p[1].0.0) {
-        select_candidates(logits, k)
+        None
     } else {
-        ranked.into_iter().map(|Reverse((_, i))| i).collect()
+        Some(ranked.into_iter().map(|Reverse((_, i))| i).collect())
     }
+}
+
+fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
+    distinct_heap_candidates(logits, k).unwrap_or_else(|| select_candidates(logits, k))
 }
 
 fn sample_with_candidates(l: &[f32], s: &Sampling, rng: &mut u64, batched: bool) -> u32 {
@@ -563,6 +611,33 @@ impl Distribution {
     fn new(l: &[f32], s: &Sampling, batched: bool) -> Self {
         let k = if s.top_k == 0 { MAX_CANDIDATES } else { s.top_k.min(MAX_CANDIDATES) }.min(l.len());
         let ix = if batched && k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) };
+        Self::from_ranked(l, s, &ix, |i| i)
+    }
+
+    fn for_draft(e: &engine::qwen4::Engine, s: &Sampling) -> Self {
+        let (scores, tokens) = e.draft_scores();
+        let Some(tokens) = tokens else { return Self::new(&scores, s, true) };
+        Self::with_draft_ids(&scores, tokens, e.vocab, s)
+    }
+
+    fn with_draft_ids(scores: &[f32], tokens: &[u32], vocab: usize, s: &Sampling) -> Self {
+        let k = s.top_k;
+        // If there are ties or any omitted (-inf) entry could win, let the original selector see the
+        // full vocabulary in its original order. This also handles other top-k settings unchanged.
+        if (1..=64).contains(&k) && k <= scores.len()
+            && let Some(ix) = distinct_heap_candidates(scores, k)
+            && logit_rank(scores[ix[k - 1] as usize]) > logit_rank(f32::NEG_INFINITY)
+        {
+            return Self::from_ranked(scores, s, &ix, |i| tokens[i as usize]);
+        }
+        let mut dense = vec![f32::NEG_INFINITY; vocab];
+        for (&token, &score) in tokens.iter().zip(scores) {
+            dense[token as usize] = score;
+        }
+        Self::new(&dense, s, true)
+    }
+
+    fn from_ranked(l: &[f32], s: &Sampling, ix: &[u32], token: impl Fn(u32) -> u32) -> Self {
         let m = l[ix[0] as usize];
         let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();
         let z: f32 = p.iter().sum();
@@ -578,7 +653,7 @@ impl Distribution {
         keep = keep.min(p.iter().take_while(|&&q| q >= s.min_p * p[0]).count().max(1));
         let weights: Vec<f32> = ix[..keep].iter().map(|&i| ((l[i as usize] - m) / s.temp).exp()).collect();
         let total = weights.iter().sum();
-        Self { tokens: ix[..keep].to_vec(), weights, total }
+        Self { tokens: ix[..keep].iter().copied().map(token).collect(), weights, total }
     }
 
     fn probability(&self, token: u32) -> f32 {
@@ -765,6 +840,67 @@ mod tests {
         for token in [5, 9, 12, 21] {
             let accepted = target.probability(token).min(proposal.probability(token));
             assert_eq!(accepted + residual.total * residual.probability(token), target.probability(token));
+        }
+    }
+
+    #[test]
+    fn vectorized_scan_keeps_original_total_order() {
+        let mut rng = 1234567;
+        for tail in 0..16 {
+            let mut vals = (0..4096 + tail).map(|_| super::uniform(&mut rng) * 20.0 - 11.0).collect::<Vec<_>>();
+            vals[3..9].copy_from_slice(&[f32::NAN, -f32::NAN, -0.0, 0.0, f32::NEG_INFINITY, f32::INFINITY]);
+            for k in [1, 2, 7, 20, 63, 64] {
+                assert_eq!(heap_candidates(&vals, k), select_candidates(&vals, k));
+            }
+            vals[4090..].fill(4.5);
+            assert_eq!(heap_candidates(&vals, 20), select_candidates(&vals, 20));
+        }
+    }
+
+    #[test]
+    fn packed_draft_ids_preserve_choices_and_weights() {
+        let tokens = [19, 42, 6, 15, 100, 63, 31, 10];
+        for scores in [[1.0, 2.5, 9.0, 10., 3.5, 2.6, 2.2, 0.3],
+                       [1.0, 1.0, 9.0, 10., 3.5, 2.6, 2.2, f32::NEG_INFINITY]] {
+            let mut dense = vec![f32::NEG_INFINITY; 128];
+            for (&token, &score) in tokens.iter().zip(&scores) { dense[token as usize] = score; }
+            for top_k in 0..=9 {
+                let s = super::Sampling { temp: 1.0, top_k, top_p: 0.95, min_p: 0.0, seed: None };
+                let actual = Distribution::with_draft_ids(&scores, &tokens, dense.len(), &s);
+                let expected = Distribution::new(&dense, &s, true);
+                assert_eq!(actual.tokens, expected.tokens);
+                assert_eq!(actual.weights, expected.weights);
+                assert_eq!(actual.total, expected.total);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_draft_matches_dense_on_large_shuffled_vocabulary() {
+        let vocab = 248320;
+        let tokens: Vec<_> = (0..32768u32).map(|i| (i * 7919) % vocab as u32).collect();
+        let mut rng = 0xbadc0ffee;
+        let mut scores: Vec<_> = tokens.iter().map(|_| super::uniform(&mut rng) * 5.0 - 2.5).collect();
+        for tied in [false, true] {
+            if tied {
+                scores[4095..4120].fill(7.0);
+            }
+            let mut dense = vec![f32::NEG_INFINITY; vocab];
+            for (&token, &score) in tokens.iter().zip(&scores) {
+                dense[token as usize] = score;
+            }
+            for top_k in [1, 20, 64, 65, 0] {
+                let s = super::Sampling { temp: 0.8, top_k, top_p: 0.95, min_p: 0.01, seed: Some(19) };
+                let actual = Distribution::with_draft_ids(&scores, &tokens, vocab, &s);
+                let expected = Distribution::new(&dense, &s, true);
+                assert_eq!(actual.tokens, expected.tokens);
+                assert_eq!(actual.weights, expected.weights);
+                assert_eq!(actual.total, expected.total);
+                let (mut a, mut b) = (19, 19);
+                for _ in 0..40 {
+                    assert_eq!(actual.draw(&mut a), expected.draw(&mut b));
+                }
+            }
         }
     }
 

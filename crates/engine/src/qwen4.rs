@@ -1491,11 +1491,21 @@ impl Engine {
         observed
     }
 
-    /// The logits behind the last `draft`.
+    /// Scores behind the last draft, with original vocabulary IDs when the draft head was packed.
+    /// When the IDs are absent, the scores are already in target vocabulary order.
+    pub fn draft_scores(&self) -> (Vec<f32>, Option<&[u32]>) {
+        match &self.dvocab {
+            Some(d) => (self.dlogits.read(0, d.token.len()), Some(&d.token)),
+            None => (self.dlogits.read(0, self.vocab), None),
+        }
+    }
+
+    /// The logits behind the last draft, scattered to full vocabulary order.
     pub fn draft_logits(&self) -> Vec<f32> {
-        let Some(d) = &self.dvocab else { return self.dlogits.read(0, self.vocab) };
+        let (scores, tokens) = self.draft_scores();
+        let Some(tokens) = tokens else { return scores };
         let mut out = vec![f32::NEG_INFINITY; self.vocab];
-        for (&t, v) in d.token.iter().zip(self.dlogits.read::<f32>(0, d.token.len())) {
+        for (&t, v) in tokens.iter().zip(scores) {
             out[t as usize] = v;
         }
         out
