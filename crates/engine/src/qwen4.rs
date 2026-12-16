@@ -1674,6 +1674,10 @@ impl Engine {
         let mut logits = Vec::new();
         let mut done = 0;
         let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
+        // Fill the next chunk once during GPU execution. Reusing the decoded rows also
+        // avoids a second SSD read if two PLE rows collide in the cache. Do not retain
+        // inputs across calls: sequences and image placements may change in between.
+        let mut prepared = Vec::new();
         for (ci, &chunk) in chunks.iter().enumerate() {
             done += chunk.len();
             if chunk.len() == 1 {
@@ -1682,14 +1686,19 @@ impl Engine {
                 continue;
             }
             let pos0 = self.sequence_history(sequence).len();
-            self.upload_chunk(sequence, chunk);
+            self.upload_chunk(sequence, chunk, &prepared);
             let (labels, parts) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), pos0, self.pio.addr, group, lane, output)?;
             self.labels[NT] = labels;
             for c in &self.pcmd[..parts] {
                 c.submit(&[], &[])?;
             }
             let next = chunks.get(ci + 1).copied().unwrap_or(lookahead);
-            if !next.is_empty() {
+            let len = next.len() * 2 * D;
+            if ci + 1 < chunks.len() && next.len() > 1 && prepared.try_reserve(len.saturating_sub(prepared.len())).is_ok() {
+                prepared.resize(len, 0.0);
+                self.fill_chunk(sequence, next, &mut prepared);
+            } else if !next.is_empty() {
+                prepared.clear();
                 self.ple_prefetch(self.sequence_history(sequence), next);
             }
             for c in &self.pcmd[..parts] {
@@ -1740,36 +1749,47 @@ impl Engine {
         }
     }
 
-    /// Writes pos0, the chunk's embeddings and PLE table rows to `pio` (rows in parallel: mostly page faults of
-    /// the mmapped file on a cold start).
-    fn upload_chunk(&mut self, sequence: usize, tokens: &[u32]) {
-        use rayon::prelude::*;
-        let w = &self.w;
+    /// Write the chunk's start and embeddings followed by its PLE rows. The
+    /// preceding GPU command has finished using the upload buffer by this point.
+    fn upload_chunk(&mut self, sequence: usize, tokens: &[u32], prepared: &[f32]) {
         let pos0 = self.sequence_history(sequence).len();
+        let n = tokens.len();
+        self.pio.write(0, &[pos0 as u32]);
+        if prepared.is_empty() {
+            // SAFETY: pio has 2 * D floats per token beyond the header and no
+            // submitted command is reading this region until upload completes.
+            let buf = unsafe { std::slice::from_raw_parts_mut(self.pio.ptr().add(256) as *mut f32, 2 * n * D) };
+            self.fill_chunk(sequence, tokens, buf);
+        } else {
+            debug_assert_eq!(prepared.len(), 2 * n * D);
+            self.pio.write(256, prepared);
+        }
         if sequence == 0 {
             self.tokens.extend_from_slice(tokens);
-        } else {
-            self.batch.as_mut().unwrap().lanes[sequence - 1].tokens.extend_from_slice(tokens);
-        }
-        self.pio.write(0, &[pos0 as u32]);
-        let n = tokens.len();
-        let emb = unsafe { std::slice::from_raw_parts_mut(self.pio.ptr().add(256) as *mut f32, n * D) };
-        let imgs = if sequence == 0 { &self.imgs[..] } else { &self.batch.as_ref().unwrap().lanes[sequence - 1].images };
-        emb.par_chunks_mut(D).zip(tokens).enumerate().for_each(|(i, (x, &t))| embed(imgs, &w.tok_embd, pos0 + i, t, x));
-        if sequence == 0 {
             self.put_rpos(pos0, n);
         } else {
-            let lane = &self.batch.as_ref().unwrap().lanes[sequence - 1];
+            let lane = &mut self.batch.as_mut().unwrap().lanes[sequence - 1];
+            lane.tokens.extend_from_slice(tokens);
             Self::write_rpos(&lane.images, &lane.rpos, pos0, n);
         }
+    }
+
+    /// Prepare inputs against the history immediately before this chunk, without
+    /// advancing the sequence or modifying anything the GPU may still be using.
+    fn fill_chunk(&self, sequence: usize, tokens: &[u32], buf: &mut [f32]) {
+        use rayon::prelude::*;
+        let w = &self.w;
+        let old = self.sequence_history(sequence);
+        let pos0 = old.len();
+        let (emb, rows) = buf.split_at_mut(tokens.len() * D);
+        let imgs = if sequence == 0 { &self.imgs[..] } else { &self.batch.as_ref().unwrap().lanes[sequence - 1].images };
+        emb.par_chunks_mut(D).zip(tokens).enumerate().for_each(|(i, (x, &t))| embed(imgs, &w.tok_embd, pos0 + i, t, x));
         if let (Some(p), Some(table)) = (&w.cfg.ple, &w.ple_table) {
-            let all = self.sequence_history(sequence);
-            let e = unsafe { std::slice::from_raw_parts_mut(self.pio.ptr().add(256 + 4 * D * n) as *mut f32, n * D) };
+            let at = |q: usize| if q < pos0 { old[q] } else { tokens[q - pos0] };
             let row_cache = self.ple_cache.as_ref();
-            e.par_chunks_mut(D).enumerate().for_each(|(i, e)| {
-                let pos = pos0 + i;
-                let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| pos.checked_sub(s).map(|q| all[q])).collect();
-                ple_fill(p, table, row_cache, all[pos], &prev, &mut e[..p.n_heads() * p.dim]);
+            rows.par_chunks_mut(D).enumerate().for_each(|(i, e)| {
+                let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| (pos0 + i).checked_sub(s).map(at)).collect();
+                ple_fill(p, table, row_cache, tokens[i], &prev, &mut e[..p.n_heads() * p.dim]);
             });
         }
     }
