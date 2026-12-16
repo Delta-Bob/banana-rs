@@ -1,46 +1,57 @@
 #version 460
-// Qwen4 gated delta net, prefill part 2: the recurrence over the chunk's T tokens, one workgroup per value head h
-// (q/k head h % 16). Thread j keeps column j of S (f32 [k 128][v 128]) in registers, so a token needs no
-// cross-thread step: S *= decay; delta = (v - S^T k) beta; S += k delta^T; o = S^T q / sqrt(128) (as q4_delta).
-// q, k of NB tokens at a time are staged in shared memory. dq as q4_delta_prep writes it; o [t][4096].
+// Gated delta-net prefill recurrence. Each wave32 handles 8 columns; 4 adjacent
+// lanes own a column's x/y/z/w components across the same 32 rows as the scalar
+// kernel. Preserve the original per-component accumulation and final x+y+z+w
+// order. Each lane keeps 32 state values instead of 128.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform P { uint64_t dq; uint64_t state; uint64_t o; uint tn; } p;
-const uint NB = 32u;
-shared vec4 qk[NB][64];   // [q 32 | k 32] vec4
+const uint NB = 8u;
+shared float qk[NB][256];   // q[128], k[128] per token
+
+float sum4(float x, uint base) {
+    float a = subgroupShuffle(x, base), b = subgroupShuffle(x, base + 1u);
+    float c = subgroupShuffle(x, base + 2u), d = subgroupShuffle(x, base + 3u);
+    return a + b + c + d;
+}
 
 void main() {
-    uint j = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, kh = h & 15u;
+    uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+    uint h = gl_WorkGroupID.x / 4u, kh = h & 15u, c = lane & 3u;
+    uint j = (gl_WorkGroupID.x & 3u) * 32u + gl_SubgroupID * 8u + (lane >> 2);
     F32 st = F32(p.state + uint64_t(h) * 65536ul), dq = F32(p.dq);
-    float s[128];
-    [[unroll]] for (uint i = 0u; i < 128u; i++) s[i] = st.v[i * 128u + j];
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = st.v[(4u * i + c) * 128u + j];
     for (uint t0 = 0u; t0 < p.tn; t0 += NB) {
         uint nb = min(NB, p.tn - t0);
         barrier();
-        for (uint x = j; x < nb * 64u; x += 128u) {
-            uint tt = x >> 6, c = x & 63u;
-            qk[tt][c] = V4(p.dq + uint64_t((t0 + tt) * 8256u + (c < 32u ? kh * 128u : 2048u + kh * 128u - 128u)) * 4ul).v[c];
+        for (uint x = tid; x < nb * 64u; x += gl_WorkGroupSize.x) {
+            uint tt = x >> 6, idx = x & 63u;
+            vec4 v = V4(p.dq + uint64_t((t0 + tt) * 8256u + (idx < 32u ? kh * 128u : 2048u + kh * 128u - 128u)) * 4ul).v[idx];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) qk[tt][4u * idx + i] = v[i];
         }
         barrier();
         for (uint tt = 0u; tt < nb; tt++) {
             uint t = t0 + tt, row = t * 8256u;
             float v = dq.v[row + 4096u + h * 128u + j], beta = dq.v[row + 8192u + h], decay = dq.v[row + 8224u + h];
-            vec4 sk = vec4(0.0);
+            float sk = 0.0;
             [[unroll]] for (uint i = 0u; i < 32u; i++) {
-                vec4 k = qk[tt][32u + i];
-                s[4u * i] *= decay; s[4u * i + 1u] *= decay; s[4u * i + 2u] *= decay; s[4u * i + 3u] *= decay;
-                sk += vec4(s[4u * i], s[4u * i + 1u], s[4u * i + 2u], s[4u * i + 3u]) * k;
+                float k = qk[tt][128u + 4u * i + c];
+                s[i] *= decay;
+                sk += s[i] * k;
             }
-            float delta = (v - (sk.x + sk.y + sk.z + sk.w)) * beta;
-            vec4 o = vec4(0.0);
+            float delta = (v - sum4(sk, lane & ~3u)) * beta;
+            float o = 0.0;
             [[unroll]] for (uint i = 0u; i < 32u; i++) {
-                vec4 k = qk[tt][32u + i], q = qk[tt][i];
-                s[4u * i] += k.x * delta; s[4u * i + 1u] += k.y * delta; s[4u * i + 2u] += k.z * delta; s[4u * i + 3u] += k.w * delta;
-                o += vec4(s[4u * i], s[4u * i + 1u], s[4u * i + 2u], s[4u * i + 3u]) * q;
+                float k = qk[tt][128u + 4u * i + c], q = qk[tt][4u * i + c];
+                s[i] += k * delta;
+                o += s[i] * q;
             }
-            F32(p.o).v[t * 4096u + h * 128u + j] = (o.x + o.y + o.z + o.w) * inversesqrt(128.0);
+            float result = sum4(o, lane & ~3u) * inversesqrt(128.0);
+            if (c == 0u) F32(p.o).v[t * 4096u + h * 128u + j] = result;
         }
     }
-    [[unroll]] for (uint i = 0u; i < 128u; i++) st.v[i * 128u + j] = s[i];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) st.v[(4u * i + c) * 128u + j] = s[i];
 }

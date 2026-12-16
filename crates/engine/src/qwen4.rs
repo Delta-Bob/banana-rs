@@ -2326,7 +2326,8 @@ impl Graph {
                 for t in tn.saturating_sub(4)..tn {
                     copy(r, big + (t * 12352 * 4) as u64, ring.wrapping_add(lane.state_offset) + (((pos0 + t) % 8) * 8192 * 4) as u64, 8192, false);
                 }
-                r.go("delta_scan", &p.delta_scan, [32, 1, 1], Push::new().u64(dq).u64(state.wrapping_add(lane.state_offset)).u64(o).u32(t32), true);
+                // Four groups per value head, 32 columns per group.
+                r.go("delta_scan", &p.delta_scan, [32 * 4, 1, 1], Push::new().u64(dq).u64(state.wrapping_add(lane.state_offset)).u64(o).u32(t32), true);
                 bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
                 gemm(r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
             }
