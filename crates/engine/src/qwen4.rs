@@ -37,6 +37,9 @@ const PLE_RING: usize = 16;
 /// Prefill chunk (tokens per recording; QWEN4_CHUNK overrides it). Its scratch is borrowed from the expert cache
 /// while a prompt runs.
 const CHUNK: usize = 4096;
+/// A larger single-sequence tile amortizes expert padding and per-chunk uploads.
+/// Keep the serving scheduler's existing quantum and all explicit overrides.
+const SINGLE_CHUNK: usize = CHUNK * 2;
 /// The expert usage profile (cache.rs), in ~/.cache/banana
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
@@ -422,6 +425,7 @@ pub struct Engine {
     pre: Option<(usize, u32)>,
     pub n_layers: usize,
     pub chunk: usize,
+    keep_step_tail: bool,
     pub vocab: usize,
     pub max_ctx: usize,
     pub pos: usize,
@@ -750,7 +754,9 @@ impl Engine {
         // embeddings f32 [NT][D] | at 256 + 4 NT D: PLE rows f32 [NT][16 x 128] | at 256 + 8 NT D: the MTP rows'
         // embeddings f32 [NT][D]]
         let io = Buffer::new(&ctx, (256 + 12 * D * rows) as u64, Mem::Upload)?;
-        let chunk = std::env::var("QWEN4_CHUNK").ok().map(|v| v.parse::<usize>()).transpose()?.unwrap_or(CHUNK);
+        let default_chunk = if sequences == 1 && kvf == KV_Q4R { SINGLE_CHUNK } else { CHUNK };
+        let requested_chunk = std::env::var("QWEN4_CHUNK").ok().map(|v| v.parse::<usize>()).transpose()?;
+        let chunk = requested_chunk.unwrap_or(default_chunk);
         ensure!(chunk + 3 <= IK_RING, "prefill chunk over {} tokens", IK_RING - 3);
         let pio = Buffer::new(&ctx, (256 + 8 * D * chunk) as u64, Mem::Upload)?;
         let rpos = Buffer::new(&ctx, 16 * (max_ctx + 1) as u64, Mem::Upload)?;
@@ -980,6 +986,7 @@ impl Engine {
             vocab,
             n_layers,
             chunk,
+            keep_step_tail: requested_chunk.is_none() && default_chunk == SINGLE_CHUNK,
             max_ctx,
             pos: 0,
             tokens: Vec::new(),
@@ -1673,7 +1680,14 @@ impl Engine {
         let (ps, _, group) = PScratch::new(base, tn, self.max_ctx, top);
         let mut logits = Vec::new();
         let mut done = 0;
-        let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
+        // A one-token tail uses the decode path, not f16 prefill GEMMs.
+        // Keep the same final step when coalescing two default 4096-token tiles.
+        let tail = self.keep_step_tail && self.chunk == SINGLE_CHUNK && tokens.len() % CHUNK == 1;
+        let bulk = tokens.len() - usize::from(tail);
+        let mut chunks: Vec<&[u32]> = tokens[..bulk].chunks(self.chunk).collect();
+        if tail {
+            chunks.push(&tokens[bulk..]);
+        }
         // Fill the next chunk once during GPU execution. Reusing the decoded rows also
         // avoids a second SSD read if two PLE rows collide in the cache. Do not retain
         // inputs across calls: sequences and image placements may change in between.
