@@ -28,6 +28,8 @@ use ple_cache::PleCache;
 const SPLITS: usize = 8;
 /// Query heads sharing each KV read during decode. Must divide the eight queries per KV head.
 const ATTN_GROUP: u32 = 4;
+/// Pooled keys scored per serial decode workgroup (multiples of 256 / 8 lanes).
+const SCORE_KEYS: u32 = 64;
 const WAVE_SIZE: u32 = 32;
 /// Most consecutive tokens per decode step.
 pub const NT: usize = 4;
@@ -1866,6 +1868,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
         decode_score: (1..=NT).map(|count| {
             let mut options = opts(8, 0);
             options.spec[2] = count as u32;
+            options.spec[3] = SCORE_KEYS;
             Pipeline::new(ctx, "q4_score_decode", shaders::Q4_SCORE, &options)
         }).collect::<Result<_>>()?,
         batch_score: batch.then(|| {
@@ -2153,7 +2156,7 @@ impl Graph {
                     }
                     if !batch_indexer {
                         let push = Push::new().u64(iqr).u64(pooled).u64(scores).u64(params).u32(top).u32(0).u32(stride).u32(self.pg).u32(0).u32(self.kvf);
-                        stages[2].push(([stride.div_ceil(256), 1, 1], push));
+                        stages[2].push(([stride.div_ceil(SCORE_KEYS), 1, 1], push));
                         let push = Push::new().u64(scores).u64(sel).u64(params).u32(top).u32(0).u32(stride).u32(0);
                         stages[3].push(([n, 1, 1], push));
                     }

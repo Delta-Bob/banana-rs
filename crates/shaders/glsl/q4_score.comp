@@ -10,6 +10,10 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint KEY_LANES = 1u;
 layout(constant_id = 1) const uint BATCH = 0u;
 layout(constant_id = 2) const uint QUERIES = 1u;
+// Batch scoring keeps a 256-key tile. Serial decode uses a smaller tile to put
+// more workgroups in flight while keeping each key's dot and reduction order.
+layout(constant_id = 3) const uint SERIAL_KEYS = 256u;
+const uint TILE = BATCH != 0u ? 256u : SERIAL_KEYS;
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; uint pg; uint mask; uint kvf; } p;
 shared vec4 q[128 * QUERIES];
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer KeyWords { uvec2 v[]; };
@@ -59,14 +63,14 @@ void main() {
     }
     uint pos = RwU32(params).v[0] + (BATCH != 0u ? 0u : tok);
     uint nv = (pos + QUERIES) / 4u;
-    uint base = gl_WorkGroupID.x * 256u;
+    uint base = gl_WorkGroupID.x * TILE;
     if (nv <= p.top || base >= nv) return;
     for (uint i = tid; i < 128u * QUERIES; i += 256u) q[i] = V4(p.iqr).v[tok * 128u + i];
     barrier();
 
     uint b = base + tid / KEY_LANES;
     uint lane = tid % KEY_LANES;
-    [[unroll]] for (uint i = 0u; i < KEY_LANES; i++, b += 256u / KEY_LANES) {
+    [[unroll]] for (uint i = 0u; i < TILE / (256u / KEY_LANES); i++, b += 256u / KEY_LANES) {
         if (b < nv) score_block(b, lane, row, pooled, pos);
     }
 }
