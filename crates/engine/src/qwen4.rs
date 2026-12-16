@@ -2398,8 +2398,12 @@ impl Graph {
     #[allow(clippy::too_many_arguments)]
     fn mv_b(&self, r: &Rec<'_, Pipes>, nt: usize, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4], st: [u32; 2], bar: bool) {
         let sg = WAVE_SIZE as usize;
-        let bat = mode & BATCHED != 0 && nt > 1 && lin.k % 2048 == 0 && sg == 32;
+        // Two-row HC down products reuse their already normalized LDS tile. Keep the
+        // 4096-column output reductions at 16 lanes per row to avoid register spills.
+        let bat = sg == 32 && ((mode & BATCHED != 0 && nt > 1 && lin.k % 2048 == 0)
+            || (mode == HC_DOWN && nt == 2 && D == 2048));
         let mode = mode & !BATCHED;
+        let wide = bat && mode == COMBINE && lin.k == 4096 && nt == 2;
         assert!(mode == PLAIN || lin.parts.len() == 1, "{label}: only plain products take mixed formats");
         let ks = match mode {
             HC_DOWN => D,
@@ -2407,6 +2411,7 @@ impl Graph {
             _ => lin.k,
         };
         let tpr = match mode {
+            _ if wide => 16,
             _ if bat => 8,
             HC_UP => sg / 4,
             _ => sg,
@@ -2424,7 +2429,7 @@ impl Graph {
             let push = push.u32(n as u32).u32(lin.k as u32).u32(D as u32).u32(256).f32(self.cfg.eps);
             let push = push.u32(st[0]).u32(st[1]).u32(ys);
             let gy = if mode == HC_DOWN { HC as u32 } else { 1 };
-            let key = (ty, mode, nt as u32, lds, bat as u32);
+            let key = (ty, mode, nt as u32, lds, if wide { 2 } else { bat as u32 });
             let pl = r.p.mv.borrow_mut().entry(key).or_insert_with(|| Arc::new(mv_pipeline(&r.p.ctx, key).expect("q4_mv pipeline"))).clone();
             r.go(label, &pl, [n.div_ceil(per) as u32, gy, 1], push, bar && pi + 1 == lin.parts.len());
         }

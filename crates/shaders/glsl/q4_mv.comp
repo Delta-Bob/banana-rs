@@ -23,9 +23,8 @@
 // channel share a subgroup), a subgroup does sg / tpr rows. A lane takes the row's 64-column blocks in passes of
 // tpr blocks, and x is staged in LDS a pass at a time. nt is a specialization constant (NTS), as is the LDS size
 // (XSN >= nt x (64 tpr + pads) floats: as small as the matrix allows, for occupancy).
-// BAT (plain, combine, output; multiple decode rows, k a multiple of 2048, wave32): 8 lanes a row, a lane doing 4
-// of the 32 tasks a pass the one-token kernel gives its lanes, x staged in LDS a pass at a time (in registers,
-// nt x 64 floats a lane spill at nt = 4). Same arithmetic, same rounding as without.
+// BAT 1 (8 lanes) and BAT 2 (16 lanes) share weights across multiple token rows. Keep the
+// original wave32 accumulation order by forming the independent upper-lane partials first.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define WG_REDUCE
@@ -57,9 +56,9 @@ void main() {
     F32 x = F32(p.x);
     uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // input floats per token
     uint ntask = ks / 64u, sg = gl_SubgroupSize;
-    uint tpr = BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
+    uint tpr = BAT == 2u ? 16u : BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
     uint rpp = sg / tpr, passes = ntask / tpr;
-    uint cs = 64u * tpr;   // hc down, hc up: LDS floats per token
+    uint cs = MODE == 1u ? p.d : 64u * tpr;   // hc down, hc up: LDS floats per token
     q4_init(tid);
     float acc[NT], ss[NT], r[NT];
     [[unroll]] for (uint t = 0u; t < NT; t++) { acc[t] = 0.0; ss[t] = 0.0; r[t] = 1.0; }
@@ -96,24 +95,30 @@ void main() {
     bool valid = L < p.n;
     uint row = MODE == 2u ? (L % 4u) * p.d + L / 4u : L;
     if (BAT != 0u) {
-        // lane tl's partial j is the one-token kernel's lane tl + 8 j: its tasks in the same order, in one
+        // lane tl's partial j is the one-token kernel's lane tl + tpr * j: its tasks in the same order, in one
         // accumulator from a zero unknown to the compiler (as that loop's is: a literal 0 lets it reshape the
         // K-quant sums), then added as that kernel's xor-16 and xor-8 steps add them (fp add commutes exactly)
         float zero = uintBitsToFloat(p.n >> 31), part[4][NTD];
         [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint t = 0u; t < NT; t++) part[j][t] = zero;
         for (uint q = 0u; q < ks / 2048u; q++) {
-            barrier();
-            for (uint i = tid; i < NTS * 512u; i += 256u) {
-                uint t = i / 512u, c = 4u * (i % 512u);
-                vec4 v = V4(p.x).v[(t * p.k + 2048u * q + c) / 4u];
-                uint f = t * 2048u + c;
-                XS(f) = v.x; XS(f + 1u) = v.y; XS(f + 2u) = v.z; XS(f + 3u) = v.w;
+            if (MODE != 1u) {
+                barrier();
+                for (uint i = tid; i < NTS * 512u; i += gl_WorkGroupSize.x) {
+                    uint t = i / 512u, c = 4u * (i % 512u);
+                    vec4 v = V4(p.x).v[(t * p.k + 2048u * q + c) / 4u];
+                    uint f = t * 2048u + c;
+                    XS(f) = v.x; XS(f + 1u) = v.y; XS(f + 2u) = v.z; XS(f + 3u) = v.w;
+                }
+                barrier();
             }
-            barrier();
-            [[unroll]] for (uint j = 0u; j < 4u; j++)
-                if (valid) dotn(w + uint64_t(row) * rb, tl + 8u * j + 32u * q, 0u - 2048u * q, 2048u, NTS, part[j]);
+            uint x0 = MODE == 1u ? 0u : 0u - 2048u * q;
+            [[unroll]] for (uint j = 0u; j < (32u / tpr); j++)
+                if (valid) dotn(w + uint64_t(row) * rb, tl + tpr * j + 32u * q, x0, 2048u, NTS, part[j]);
         }
-        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = (part[0][t] + part[2][t]) + (part[1][t] + part[3][t]);
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (tpr == 8u) acc[t] = (part[0][t] + part[2][t]) + (part[1][t] + part[3][t]);
+            else acc[t] = part[0][t] + part[1][t];
+        }
     } else {
         for (uint q = 0u; q < passes; q++) {
             uint c0 = 64u * (tl + q * tpr);   // this lane's columns
