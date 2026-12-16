@@ -2432,12 +2432,12 @@ impl Graph {
     #[allow(clippy::too_many_arguments)]
     fn mv_b(&self, r: &Rec<'_, Pipes>, nt: usize, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4], st: [u32; 2], bar: bool) {
         let sg = WAVE_SIZE as usize;
-        // Two-row HC down products reuse their already normalized LDS tile. Keep the
-        // 4096-column output reductions at 16 lanes per row to avoid register spills.
+        // Two-row HC down products reuse their normalized tile. Use a whole wave
+        // for two-row projections, but keep eight lanes for the large output head.
         let bat = sg == 32 && ((mode & BATCHED != 0 && nt > 1 && lin.k % 2048 == 0)
             || (mode == HC_DOWN && nt == 2 && D == 2048));
         let mode = mode & !BATCHED;
-        let wide = bat && mode == COMBINE && lin.k == 4096 && nt == 2;
+        let wide = bat && nt == 2 && mode != OUTPUT;
         assert!(mode == PLAIN || lin.parts.len() == 1, "{label}: only plain products take mixed formats");
         let ks = match mode {
             HC_DOWN => D,
@@ -2445,7 +2445,7 @@ impl Graph {
             _ => lin.k,
         };
         let tpr = match mode {
-            _ if wide => 16,
+            _ if wide => 32,
             _ if bat => 8,
             HC_UP => sg / 4,
             _ => sg,

@@ -23,7 +23,7 @@
 // channel share a subgroup), a subgroup does sg / tpr rows. A lane takes the row's 64-column blocks in passes of
 // tpr blocks, and x is staged in LDS a pass at a time. nt is a specialization constant (NTS), as is the LDS size
 // (XSN >= nt x (64 tpr + pads) floats: as small as the matrix allows, for occupancy).
-// BAT 1 (8 lanes) and BAT 2 (16 lanes) share weights across multiple token rows. Keep the
+// BAT 1 (8 lanes) and BAT 2 (32 lanes) share weights across multiple token rows. Keep the
 // original wave32 accumulation order by forming the independent upper-lane partials first.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -103,7 +103,7 @@ void main() {
     F32 x = F32(p.x);
     uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // input floats per token
     uint ntask = ks / 64u, sg = gl_SubgroupSize;
-    uint tpr = BAT == 2u ? 16u : BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
+    uint tpr = BAT == 2u ? 32u : BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
     uint rpp = sg / tpr, passes = ntask / tpr;
     uint cs = MODE == 1u ? p.d : 64u * tpr;   // hc down, hc up: LDS floats per token
     q4_init(tid);
@@ -164,7 +164,7 @@ void main() {
         }
         [[unroll]] for (uint t = 0u; t < NT; t++) {
             if (tpr == 8u) acc[t] = (part[0][t] + part[2][t]) + (part[1][t] + part[3][t]);
-            else acc[t] = part[0][t] + part[1][t];
+            else acc[t] = part[0][t];
         }
     } else {
         for (uint q = 0u; q < passes; q++) {
