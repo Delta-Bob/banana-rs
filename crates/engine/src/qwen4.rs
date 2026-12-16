@@ -2309,7 +2309,8 @@ impl Graph {
         Ok((r.labels.take(), r.cur.get() + 1))
     }
 
-    /// Prefill: one layer over the chunk's residual streams ps.res (`li`: its trunk index, for QWEN4_DEBUG).
+    /// Prefill: a trunk layer over the chunk's residual streams, or the MTP layer
+    /// (`li == None`) only through its state updates. No later layer consumes its output.
     #[allow(clippy::too_many_arguments)]
     fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize, lane: DecodeLane) {
         let (p, eps, t32) = (r.p, self.cfg.eps, tn as u32);
@@ -2348,6 +2349,9 @@ impl Graph {
                 }
                 // Four groups per value head, 32 columns per group.
                 r.go("delta_scan", &p.delta_scan, [32 * 4, 1, 1], Push::new().u64(dq).u64(state.wrapping_add(lane.state_offset)).u64(o).u32(t32), true);
+                if li.is_none() {
+                    return; // As in draft_history, the recurrent state is all we need.
+                }
                 bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
                 gemm(r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
             }
@@ -2359,6 +2363,12 @@ impl Graph {
                 let push = push.u64(ikc.wrapping_add(lane.state_offset)).u64(pooled.wrapping_add(lane.kv_offset)).u64(params).u64(lane.rpos).f32(eps).f32(ts);
                 r.go("attn_prep", &p.attn_prep, [23, t32, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf), true);
                 r.go("attn_prep", &p.attn_prep, [1, t32, 1], push.u32(2).u32(self.pg).u32(self.kvf), true);
+                if li.is_none() {
+                    // The next draft consumes this layer's K, V, raw and pooled index
+                    // keys, all of which are now complete. The logits and the streams
+                    // in s.h were produced by the trunk before entering this layer.
+                    return;
+                }
                 // QSA: only tokens that see more than `top` complete blocks select
                 let first = (4 * top + 3).saturating_sub(pos0).min(tn);
                 let stride = self.max_ctx / 4;
