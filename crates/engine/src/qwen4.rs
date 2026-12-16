@@ -26,6 +26,8 @@ use ple_cache::PleCache;
 
 /// Decode attention workgroups per head (split-K).
 const SPLITS: usize = 8;
+/// Query heads sharing each KV read during decode. Must divide the eight queries per KV head.
+const ATTN_GROUP: u32 = 4;
 const WAVE_SIZE: u32 = 32;
 /// Most consecutive tokens per decode step.
 pub const NT: usize = 4;
@@ -1857,7 +1859,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool) -> Result<Pipes> {
         vit: p("vit", shaders::VIT)?,
         vit_attn: p("vit_attn", shaders::VIT_ATTN)?,
         select: p("q4_select", shaders::Q4_SELECT)?,
-        attn: p("q4_attn", shaders::Q4_ATTN)?,
+        attn: Pipeline::new(ctx, "q4_attn", shaders::Q4_ATTN, &opts(ATTN_GROUP, 0))?,
         attn_merge: p("q4_attn_merge", shaders::Q4_ATTN_MERGE)?,
         ple: p("q4_ple", shaders::Q4_PLE)?,
     })
@@ -2128,7 +2130,7 @@ impl Graph {
                         stages[3].push(([n, 1, 1], push));
                     }
                     let push = Push::new().u64(qr).u64(kc).u64(vc).u64(sel).u64(part).u64(params).u32(top).u32(SPLITS as u32).u32(self.pg).u32(self.kvf);
-                    stages[4].push(([16, SPLITS as u32, n], push));
+                    stages[4].push(([16 / ATTN_GROUP, SPLITS as u32, n], push));
                 }
                 let batched = lanes.len() > 1;
                 let score = if batch_indexer {

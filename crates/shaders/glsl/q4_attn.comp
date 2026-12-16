@@ -1,5 +1,5 @@
 #version 460
-// Qwen4 attention, split-K: workgroup (head h, split, token t at pos = params[0] + t; per token qr [t][4096],
+// Qwen4 attention, split-K: workgroup (group of query heads, split, token t at pos = params[0] + t; per token qr [t][4096],
 // sel [t][top], part [t][16][splits][258]) runs an online softmax over its share of the token's
 // cells and writes (max, sum, unnormalized output [256]) to part. The cells: all positions 0..pos while there are
 // at most `top` complete blocks of 4, else the selected blocks' cells (sel, see q4_select) and the incomplete
@@ -9,6 +9,9 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 7) const uint SG = 32u;
+// Adjacent query heads use the same KV head. Dequantize each selected cell once per group;
+// keep each head's original online-softmax and split reduction order.
+layout(constant_id = 0) const uint GROUP = 1u;
 const uint NW = 256u / SG, DPL = 256u / SG, V4L = DPL / 4u;
 layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint kvf; } p;
 shared float wm[NW], wl[NW], wacc[NW][256], lut[16];
@@ -17,19 +20,23 @@ vec4 h4(uint a, uint b) { return vec4(unpackHalf2x16(a), unpackHalf2x16(b)); }
 vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, int(w)) >> 24); }
 
 void main() {
-    uint h = gl_WorkGroupID.x, sp = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x * GROUP, sp = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, t = gl_LocalInvocationID.x;
     if (t < 16u) lut[t] = KV_LEVELS[t];
     barrier();
     uint tok = gl_WorkGroupID.z, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
     bool dense = nv <= p.top;
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
     uint chunk = (ncell + p.splits - 1u) / p.splits, start = sp * chunk, end = min(start + chunk, ncell);
-    V4 qv = V4(p.qr + uint64_t(tok * 4096u + h * 256u + lane * DPL) * 4ul);
     RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
-    vec4 q[V4L], acc[V4L];
-    [[unroll]] for (uint j = 0u; j < V4L; j++) { q[j] = qv.v[j]; acc[j] = vec4(0.0); }
+    vec4 q[GROUP][V4L], acc[GROUP][V4L];
+    float m[GROUP], l[GROUP];
+    [[unroll]] for (uint a = 0u; a < GROUP; a++) {
+        V4 qv = V4(p.qr + uint64_t(tok * 4096u + (h + a) * 256u + lane * DPL) * 4ul);
+        [[unroll]] for (uint j = 0u; j < V4L; j++) { q[a][j] = qv.v[j]; acc[a][j] = vec4(0.0); }
+        m[a] = -1e30;
+        l[a] = 0.0;
+    }
     uint kvh = h / 8u;
-    float m = -1e30, l = 0.0;
     for (uint i = start + w; i < end; i += NW) {
         uint c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
         uint64_t page = uint64_t(c >> 10) * (uint64_t(p.pg) << 16);
@@ -61,26 +68,33 @@ void main() {
                 vv[j] = i8x4(vr.v[4u + d0 / 4u]) * unpackHalf2x16(vr.v[sw] >> sh).x;
             }
         }
-        float d = 0.0;
-        [[unroll]] for (uint j = 0u; j < V4L / 2u; j++) d += dot(q[2u * j], kv[2u * j]) + dot(q[2u * j + 1u], kv[2u * j + 1u]);   // the f16 path's order
-        float s = subgroupAdd(d);
-        float mn = max(m, s), corr = exp(m - mn), e = exp(s - mn);
-        [[unroll]] for (uint j = 0u; j < V4L; j++) acc[j] = acc[j] * corr + e * vv[j];
-        l = l * corr + e;
-        m = mn;
+        [[unroll]] for (uint a = 0u; a < GROUP; a++) {
+            float d = 0.0;
+            [[unroll]] for (uint j = 0u; j < V4L / 2u; j++)
+                d += dot(q[a][2u * j], kv[2u * j]) + dot(q[a][2u * j + 1u], kv[2u * j + 1u]);
+            float s = subgroupAdd(d);
+            float mn = max(m[a], s), corr = exp(m[a] - mn), e = exp(s - mn);
+            [[unroll]] for (uint j = 0u; j < V4L; j++) acc[a][j] = acc[a][j] * corr + e * vv[j];
+            l[a] = l[a] * corr + e;
+            m[a] = mn;
+        }
     }
-    if (lane == 0u) { wm[w] = m; wl[w] = l; }
-    [[unroll]] for (uint j = 0u; j < DPL; j++) wacc[w][lane * DPL + j] = acc[j / 4u][j % 4u];
-    barrier();
-    float M = wm[0];
-    for (uint s = 1u; s < NW; s++) M = max(M, wm[s]);
-    float L = 0.0, o = 0.0;
-    for (uint s = 0u; s < NW; s++) {
-        float f = exp(wm[s] - M);
-        L += f * wl[s];
-        o += f * wacc[s][t];
+    // Reuse the same reduction scratch for every query head.
+    [[unroll]] for (uint a = 0u; a < GROUP; a++) {
+        if (a != 0u) barrier();
+        if (lane == 0u) { wm[w] = m[a]; wl[w] = l[a]; }
+        [[unroll]] for (uint j = 0u; j < DPL; j++) wacc[w][lane * DPL + j] = acc[a][j / 4u][j % 4u];
+        barrier();
+        float M = wm[0];
+        for (uint s = 1u; s < NW; s++) M = max(M, wm[s]);
+        float L = 0.0, o = 0.0;
+        for (uint s = 0u; s < NW; s++) {
+            float f = exp(wm[s] - M);
+            L += f * wl[s];
+            o += f * wacc[s][t];
+        }
+        F32 pt = F32(p.part + uint64_t(((tok * 16u + h + a) * p.splits + sp) * 258u) * 4ul);
+        if (t == 0u) { pt.v[0] = M; pt.v[1] = L; }
+        pt.v[2u + t] = o;
     }
-    F32 pt = F32(p.part + uint64_t(((tok * 16u + h) * p.splits + sp) * 258u) * 4ul);
-    if (t == 0u) { pt.v[0] = M; pt.v[1] = L; }
-    pt.v[2u + t] = o;
 }
