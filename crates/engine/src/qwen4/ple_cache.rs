@@ -6,12 +6,50 @@ use model::{ggml, gguf::{Gguf, Tensor}};
 
 const ROW_BYTES: usize = 256;
 const SHARDS: usize = 64;
-const ROWS_PER_SHARD: usize = 8192;
+const SETS_PER_SHARD: usize = 256;
+const SET_BYTES: usize = 32 * ROW_BYTES;
+const MAX_WAYS: usize = 128;
 
+// Keep the same 128 MiB of row data, but pack a set using the actual row
+// width. A 72-byte row fits 113 ways, avoiding conflict misses when a large
+// prompt is read again. Even a 256-byte row fits 32 ways.
+// Only the MRU list moves on a hit, never the row bytes.
 #[derive(Clone)]
 struct Entry {
-    index: u32,
-    data: [u8; ROW_BYTES],
+    keys: [u32; MAX_WAYS],
+    order: [u8; MAX_WAYS],
+    data: [u8; SET_BYTES],
+}
+
+impl Entry {
+    fn empty() -> Self {
+        Self { keys: [u32::MAX; MAX_WAYS], order: std::array::from_fn(|i| i as u8), data: [0; SET_BYTES] }
+    }
+
+    fn lookup(&mut self, index: u32, ways: usize) -> Option<usize> {
+        let pos = self.order[..ways].iter().position(|&slot| self.keys[slot as usize] == index)?;
+        self.order[..=pos].rotate_right(1);
+        Some(self.order[0] as usize)
+    }
+
+    fn read(&mut self, index: u32, width: usize, ways: usize) -> Option<[u8; ROW_BYTES]> {
+        let start = self.lookup(index, ways)? * width;
+        let mut row = [0; ROW_BYTES];
+        row[..width].copy_from_slice(&self.data[start..start + width]);
+        Some(row)
+    }
+
+    fn insert(&mut self, index: u32, row: &[u8], ways: usize) {
+        // Another thread may have filled this row during the unlocked read.
+        if self.lookup(index, ways).is_some() {
+            return;
+        }
+        self.order[..ways].rotate_right(1);
+        let slot = self.order[0] as usize;
+        self.keys[slot] = index;
+        let start = slot * row.len();
+        self.data[start..start + row.len()].copy_from_slice(row);
+    }
 }
 
 /// 4 KiB-aligned buffer for O_DIRECT reads (a row of at most ROW_BYTES spans at most two pages).
@@ -24,6 +62,7 @@ struct Pages([u8; 8192]);
 pub(super) struct PleCache {
     shards: Vec<Mutex<Vec<Entry>>>,
     row_bytes: usize,
+    ways: usize,
     /// the table's file, opened O_DIRECT, and the table's offset in it
     direct: Option<(File, u64)>,
 }
@@ -34,20 +73,11 @@ impl PleCache {
         let direct = gguf.locate(table.data).and_then(|(path, off)| {
             Some((std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?, off))
         });
-        (row_bytes <= ROW_BYTES).then(|| Self {
+        (1..=ROW_BYTES).contains(&row_bytes).then(|| Self {
             row_bytes,
+            ways: (SET_BYTES / row_bytes).min(MAX_WAYS),
             direct,
-            shards: (0..SHARDS)
-                .map(|_| {
-                    Mutex::new(vec![
-                        Entry {
-                            index: u32::MAX,
-                            data: [0; ROW_BYTES]
-                        };
-                        ROWS_PER_SHARD
-                    ])
-                })
-                .collect(),
+            shards: (0..SHARDS).map(|_| Mutex::new(vec![Entry::empty(); SETS_PER_SHARD])).collect(),
         })
     }
 
@@ -61,13 +91,14 @@ impl PleCache {
 
     fn bytes(&self, table: &Tensor, index: u32) -> [u8; ROW_BYTES] {
         // Use high bits of a multiplicative hash to scatter nearby row ids.
-        let hash = (index.wrapping_mul(0x9e37_79b9) >> 13) as usize;
-        let shard = &self.shards[hash / ROWS_PER_SHARD];
-        let slot = hash % ROWS_PER_SHARD;
+        let bits = (SHARDS * SETS_PER_SHARD).trailing_zeros();
+        let hash = (index.wrapping_mul(0x9e37_79b9) >> (32 - bits)) as usize;
+        let shard = &self.shards[hash / SETS_PER_SHARD];
+        let slot = hash % SETS_PER_SHARD;
         {
-            let entries = shard.lock().unwrap();
-            if entries[slot].index == index {
-                return entries[slot].data;
+            let mut entries = shard.lock().unwrap();
+            if let Some(data) = entries[slot].read(index, self.row_bytes, self.ways) {
+                return data;
             }
         }
 
@@ -90,7 +121,32 @@ impl PleCache {
         if !read {
             row.copy_from_slice(&table.data[start..start + self.row_bytes]);
         }
-        shard.lock().unwrap()[slot] = Entry { index, data };
+        shard.lock().unwrap()[slot].insert(index, row, self.ways);
         data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_rows_keep_the_most_recent_collision() {
+        for width in [1, 64, 72, 96, 128, 160, 255, 256] {
+            let ways = (SET_BYTES / width).min(MAX_WAYS);
+            let mut set = Entry::empty();
+            for id in 0..ways as u32 {
+                set.insert(id, &vec![id as u8; width], ways);
+            }
+            assert!(set.read(0, width, ways).is_some());
+            set.insert(0, &vec![0; width], ways);
+            set.insert(201, &vec![201; width], ways);
+            assert!(set.read(1, width, ways).is_none());
+            for id in (0..ways as u32).filter(|&id| id != 1).chain([201]) {
+                let row = set.read(id, width, ways).unwrap();
+                assert_eq!(&row[..width], vec![id as u8; width]);
+                assert!(row[width..].iter().all(|&v| v == 0));
+            }
+        }
     }
 }
