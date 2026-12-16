@@ -8,9 +8,10 @@
 //     appends the blocks in the bin to a candidate list; a bitonic sort by (score desc, index asc) picks the `want`
 //     still needed. (More than CAP equal scores: the lowest indices, from a third read.)
 //  3. The ids come out of the bitmask in order: a scan of the bit counts, no further reads.
-// Bitmask words are dealt to threads round-robin (word w: thread w % 1024), 8192 words: nv <= 262144 (1M tokens).
+// A wave builds one 32-bit mask word at a time. 8192 words cover nv <= 262144 (1M tokens).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #include "common.glsl"
 #include "q4_slots.glsl"
 layout(local_size_x = 1024) in;
@@ -77,16 +78,14 @@ void main() {
     if (t == 0u) ncand = 0u;
     barrier();
     bool eqmode = cnt > CAP;   // M covers every bit: all cnt candidates are equal
-    for (uint w = t; w < nw; w += 1024u) {
-        uint bits = 0u;
-        for (uint k = 0u; k < 32u; k++) {
-            uint b = 32u * w + k;
-            if (b >= nv) break;
-            uint u = sc.v[b], hi = u & M;
-            if (hi > P) bits |= 1u << k;
-            else if (hi == P && !eqmode) cand[atomicAdd(ncand, 1u)] = (uint64_t(u) << 32) | uint64_t(~b);
-        }
-        U[w] = bits;
+    // One coalesced score read per lane. A wave32 ballot puts winners in increasing
+    // block order, including a short final word. Candidates retain the same total order.
+    for (uint w = gl_SubgroupID; w < nw; w += gl_NumSubgroups) {
+        uint b = 32u * w + gl_SubgroupInvocationID;
+        uint u = b < nv ? sc.v[b] : 0u, hi = u & M;
+        uint bits = subgroupBallot(b < nv && hi > P).x;
+        if (b < nv && hi == P && !eqmode) cand[atomicAdd(ncand, 1u)] = (uint64_t(u) << 32) | uint64_t(~b);
+        if (gl_SubgroupInvocationID == 0u) U[w] = bits;
     }
     barrier();
     if (!eqmode) {
@@ -96,12 +95,12 @@ void main() {
         barrier();
         for (uint k = 2u; k <= n; k <<= 1) {
             for (uint j = k >> 1; j > 0u; j >>= 1) {
-                for (uint i = t; i < n; i += 1024u) {
-                    uint ij = i ^ j;
-                    if (ij > i) {
-                        uint64_t a = cand[i], b = cand[ij];
-                        if ((a < b) == ((i & k) == 0u)) { cand[i] = b; cand[ij] = a; }   // descending
-                    }
+                // Insert a zero at the j bit to map each thread to a unique pair.
+                // n <= CAP = 2048, so the workgroup covers all n / 2 pairs at once.
+                uint i = t + (t & ~(j - 1u)), ij = i + j;
+                if (i < n) {
+                    uint64_t a = cand[i], b = cand[ij];
+                    if ((a < b) == ((i & k) == 0u)) { cand[i] = b; cand[ij] = a; }
                 }
                 barrier();
             }

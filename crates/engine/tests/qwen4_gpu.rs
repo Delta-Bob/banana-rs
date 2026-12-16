@@ -500,3 +500,45 @@ fn qwen4_batch_matches_serial() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// QSA selects the largest scores, ties go to the lowest block index, and selected
+/// indices are emitted in ascending order. Cover tail words, candidate sorting and
+/// the >2048-equal-scores fallback independently of model logits.
+#[test]
+fn qwen4_block_selection_order() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push};
+    if std::env::var_os("QWEN4_GGUF").is_none() { return Ok(()) }
+    let ctx = Arc::new(Context::new(false)?);
+    let options = PipelineOptions { spec: vec![0, 0], subgroup_size: Some(32) };
+    let select = Pipeline::new(&ctx, "q4_pselect", shaders::Q4_PSELECT, &options)?;
+    let params = Buffer::new(&ctx, 4, Mem::Upload)?;
+    for (n, top) in [(33u32, 7u32), (257, 256), (2048, 71), (4099, 256), (65536, 512), (262144, 512)] {
+        let scores = Buffer::new(&ctx, 4 * n as u64, Mem::Upload)?;
+        let chosen = Buffer::new(&ctx, 4 * top as u64, Mem::Readback)?;
+        params.write(0, &[4 * n - 1]);
+        let push = Push::new().u64(scores.addr).u64(chosen.addr).u64(params.addr)
+            .u32(top).u32(0).u32(n).u32(0);
+        for pattern in 0..4 {
+            let data: Vec<_> = (0..n).map(|i| {
+                let h = i.wrapping_mul(0x9e37_79b9);
+                match pattern {
+                    0 => 0.0,
+                    1 => (h % 23) as f32,
+                    2 => f32::from_bits(1.0f32.to_bits() + (h & 0x3fff)),
+                    _ => (h >> 8) as f32,
+                }
+            }).collect();
+            scores.write(0, &data);
+            let cmd = Cmd::new(&ctx)?;
+            cmd.begin(false)?.dispatch(&select, [1, 1, 1], &push.0).host_barrier().end()?;
+            cmd.submit_wait()?;
+            let mut ids: Vec<_> = (0..n).collect();
+            ids.sort_unstable_by(|&a, &b| data[b as usize].total_cmp(&data[a as usize]).then(a.cmp(&b)));
+            ids.truncate(top as usize);
+            ids.sort_unstable();
+            assert_eq!(chosen.read::<u32>(0, top as usize), ids, "n={n}, pattern={pattern}");
+        }
+    }
+    Ok(())
+}
