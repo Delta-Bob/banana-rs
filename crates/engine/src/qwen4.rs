@@ -1877,7 +1877,7 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
             Pipeline::new(ctx, "q4_score_batch", shaders::Q4_SCORE, &options)
         }).transpose()?,
         batch_select: batch.then(|| Pipeline::new(ctx, "q4_pselect_batch", shaders::Q4_PSELECT, &opts(0, 1))).transpose()?,
-        iscore: p("q4_iscore", shaders::Q4_ISCORE)?,
+        iscore: Pipeline::new(ctx, "q4_iscore", shaders::Q4_ISCORE, &opts(kvf, 0))?,
         pattn: Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))?,
         pselect: p("q4_pselect", shaders::Q4_PSELECT)?,
         vit: p("vit", shaders::VIT)?,
