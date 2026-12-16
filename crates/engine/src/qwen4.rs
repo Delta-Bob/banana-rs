@@ -2176,7 +2176,7 @@ impl Graph {
             let rows = if mode == 2 { n32 / 2 } else { ne * n32 };
             r.go("moe_gate_up", &p.moe[&(ty, mode)], [ff.div_ceil(rows_wg(D) * GROWS as usize) as u32, rows, 1], push, barrier);
         };
-        self.mv_b(r, nt, "router", ROUTER, &l.router, s.x, s.rl, [s.ids, s.wts, routes, s.ctr], [0, (8 * self.n_trunk) as u32], false);
+        self.mv_b(r, nt, "router", ROUTER | bat, &l.router, s.x, s.rl, [s.ids, s.wts, routes, s.ctr], [0, (8 * self.n_trunk) as u32], false);
         gu(l.sh_ty, if nt % 2 == 0 { 2 } else { 0 }, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
         self.mv_b(r, nt, "shared_down", PLAIN, &l.sh_down, sh_act, s.moe, [0; 4], [D as u32, 0], false);
         gu(l.gu_ty, if nt % 2 == 0 { 3 } else { 0 }, s.ids, l.table, s.act, l.up_off, 8, true);

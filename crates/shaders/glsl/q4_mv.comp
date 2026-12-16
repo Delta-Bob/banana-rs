@@ -51,6 +51,53 @@ const uint NT = NTD;
 
 float silu(float v) { return v / (1.0 + exp(-v)); }
 
+// One wave per decode token, keeping the 8 x 32 softmax summation order of topk().
+// Each lane owns one candidate from each group, and lanes 0..7 each retain one winner.
+void route_wave(uint tok) {
+    uint lane = gl_SubgroupInvocationID;
+    CF32 logits = CF32(p.y + uint64_t(tok * 257u) * 4ul);
+    float score[8];
+    float peak = -1e30;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        float x = logits.v[i * 32u + lane];
+        score[i] = isnan(x) ? -1e30 : clamp(x, -1e30, 1e30);
+        peak = max(peak, score[i]);
+    }
+    peak = subgroupMax(peak);
+    float z = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        score[i] = exp(score[i] - peak);
+        z += subgroupAdd(score[i]);
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) score[i] /= z;
+
+    float total = 0.0, weight = 0.0;
+    uint expert = 0u;
+    [[unroll]] for (uint pick = 0u; pick < 8u; pick++) {
+        float best = -1.0;
+        uint id = lane;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            if (score[i] > best) {
+                best = score[i];
+                id = i * 32u + lane;
+            }
+        }
+        float value = subgroupMax(best);
+        uint winner = subgroupMin(best == value ? id : 256u);
+        total += value;
+        if (lane == pick) { expert = winner; weight = value; }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            if (winner == 32u * i + lane) score[i] = -1.0;
+        }
+    }
+    if (lane < 8u) {
+        RwU32(p.a0).v[tok * 8u + lane] = expert;
+        F32(p.a1).v[tok * 9u + lane] = weight / max(total, 6.103515625e-5);
+        if (p.a2 != 0ul) RwU32(p.a2).v[tok * p.s3 + lane] = expert;
+    }
+    if (lane == 0u) F32(p.a1).v[tok * 9u + 8u] = sigmoid(logits.v[256]);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x, s = gl_WorkGroupID.y, nl = p.rank + 4u;
     F32 x = F32(p.x);
@@ -170,7 +217,11 @@ void main() {
         barrier();
         if (tk_sel[0] == gl_NumWorkGroups.x - 1u) {
             if (tid == 0u) RwU32(p.a3).v[0] = 0u;
-            [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) topk(p.y, t, p.a0, p.a1, p.a2, p.s3);
+            if (gl_SubgroupSize == 32u) {
+                if (gl_SubgroupID < NTS) route_wave(gl_SubgroupID);
+            } else {
+                [[unroll]] for (uint t = 0u; t < NT; t++) if (t < NTS) topk(p.y, t, p.a0, p.a1, p.a2, p.s3);
+            }
         }
     }
     if (MODE == 5u) {
