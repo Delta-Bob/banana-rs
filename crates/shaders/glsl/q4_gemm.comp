@@ -22,7 +22,11 @@ layout(push_constant) uniform P {
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
 shared uvec4 As[256 * 4], Bs[64 * 4];
-shared float Cs[8 * 256];
+// Once the final K-step barrier completes, reuse the first 8 KiB of As as the
+// f32 epilogue tile (one 16x16 block, or 64 uvec4, per wave).
+float result_at(uint sg, uint x) {
+    return uintBitsToFloat(As[sg * 64u + (x >> 2)][x & 3u]);
+}
 shared uint rowa[256];
 uint rows;
 
@@ -87,23 +91,23 @@ void main() {
         }
         barrier();
     }
-    // epilogue, one 16 x 16 block (two for gate/up: the gate block and its up block) at a time through Cs
+    // epilogue, one 16 x 16 block (two for gate/up: the gate block and its up block) at a time through As
     if (p.mode == 1u) {
         [[unroll]] for (uint i = 0u; i < 4u; i++) {
             uint r0 = 32u * sg + 16u * (i >> 1), c0 = 16u * (i & 1u);
             if (r0 >= rows) continue;
-            coopMatStore(c[4u * (i >> 1) + (i & 1u)], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(c[4u * (i >> 1) + (i & 1u)], As, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             float g[8];
-            for (uint x = lane, e = 0u; x < 256u; x += 32u, e++) g[e] = Cs[sg * 256u + x];
+            for (uint x = lane, e = 0u; x < 256u; x += 32u, e++) g[e] = result_at(sg, x);
             subgroupBarrier();
-            coopMatStore(c[4u * (i >> 1) + (i & 1u) + 2u], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(c[4u * (i >> 1) + (i & 1u) + 2u], As, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             for (uint x = lane, e = 0u; x < 256u; x += 32u, e++) {
                 uint rr = x >> 4, cc = x & 15u;
-                if (r0 + rr < rows) H16(p.y).v[rowa[r0 + rr] * (p.n >> 1) + (n0 >> 1) + c0 + cc] = float16_t(rne16(silu(g[e]) * Cs[sg * 256u + x]));
+                if (r0 + rr < rows) H16(p.y).v[rowa[r0 + rr] * (p.n >> 1) + (n0 >> 1) + c0 + cc] = float16_t(rne16(silu(g[e]) * result_at(sg, x)));
             }
             subgroupBarrier();
         }
@@ -111,12 +115,12 @@ void main() {
         [[unroll]] for (uint i = 0u; i < 8u; i++) {
             uint r0 = 32u * sg + 16u * (i >> 2), c0 = 16u * (i & 3u);
             if (r0 >= rows) continue;
-            coopMatStore(c[i], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(c[i], As, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             for (uint x = lane; x < 256u; x += 32u) {
                 uint rr = x >> 4, cc = x & 15u;
-                if (r0 + rr < rows && n0 + c0 + cc < p.n) F32(p.y).v[rowa[r0 + rr] * p.ldy + n0 + c0 + cc] = Cs[sg * 256u + x];
+                if (r0 + rr < rows && n0 + c0 + cc < p.n) F32(p.y).v[rowa[r0 + rr] * p.ldy + n0 + c0 + cc] = result_at(sg, x);
             }
             subgroupBarrier();
         }
