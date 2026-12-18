@@ -28,7 +28,7 @@ cargo build --release
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q4r16` |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
-| `--spec-off` | off | decode one token at a time, without MTP speculative decoding |
+| `--spec-off` | off | turns of MTP |
 | `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
 | `--ablate` | off | removes refusals |
 
