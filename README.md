@@ -1,5 +1,16 @@
-# Banana-rs
-rust powered high speed qwen4 on rdna4 (only tested on a 9070)
+# banana-rs
+fast qwen4-35b-a3b on rdna4. rust + vulkan, no rocm, no bloat.
+
+**~160 tok/s** on a 9070 (16GB) + 32GB ram, at the full 262k context.
+
+- built for rdna4 only, so the kernels don't compromise
+- mtp speculative decoding, vision, q4r kv cache
+- `--ablate` removes refusals without touching the weights
+
+```bash
+cargo build --release
+./target/release/banana serve -m unsloth:UD-Q4_K_M
+```
 
 ## Requirements
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
