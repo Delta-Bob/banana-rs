@@ -30,9 +30,9 @@ enum Cmd {
     Serve {
         /// The model loaded at start: one of `banana models` (downloaded to the Hugging Face cache if not there), or a
         /// .gguf (first part of a split file) or a folder holding one. Default: the first of `banana models` in the
-        /// cache, else the first of them (downloaded). A request naming another of `banana models` (as in
-        /// "model": "gsq") swaps it for that one, loaded with the same flags. Vision loads from an mmproj*.gguf next
-        /// to the model or one folder up.
+        /// cache, else the first of them (downloaded). Given, it is the only model served; without it, a request
+        /// naming another downloaded one of `banana models` (as in "model": "gsq") swaps it for that one, loaded with
+        /// the same flags. Vision loads from an mmproj*.gguf next to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
         /// Context per slot, in tokens.
@@ -293,6 +293,8 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     anyhow::ensure!(s.ctx >= 4 && s.ctx % 4 == 0, "--ctx-size must be a positive multiple of 4");
     // the port first: a bad --host or a port in use fails before the load
     let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{host}:{port}: {e}"))?;
+    // -m: serve that model alone, no swapping
+    let pinned = model.is_some();
     let (path, build) = resolve_model(model, s.vision)?;
     let (parallel, vision, ctx) = (s.parallel, s.vision, s.ctx);
     // Keep the API's advertised local model name, but recognize the cached alias for routing.
@@ -304,7 +306,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     let first = router.model()?.name.clone();
     // the models requests can name: the loaded one first, then the other downloaded ones of `banana models`
     let first = build.map_or(first, |b| b.name.to_string());
-    let others = hub::BUILDS.iter().filter(|b| b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
+    let others = hub::BUILDS.iter().filter(|b| !pinned && b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
     let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
     eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
     let (tx, rx) = mpsc::channel::<Job>();
@@ -361,7 +363,8 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     loop {
         let Some(job) = next.take().or_else(|| rx.recv().ok()) else { return Ok(()) };
         id += 1;
-        if let Some(b) = wants(router.build, &job.body)
+        if !pinned
+            && let Some(b) = wants(router.build, &job.body)
             && let Err(e) = router.select(b)
         {
             reject(id, job, &e);
@@ -377,7 +380,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
         };
         if parallel > 1 {
             // until a request for another model (or the end)
-            next = serve_batched(m, &rx, parallel, job, &mut id, &|body| wants(loaded, body).is_some())?;
+            next = serve_batched(m, &rx, parallel, job, &mut id, &|body| !pinned && wants(loaded, body).is_some())?;
             if next.is_none() {
                 return Ok(());
             }

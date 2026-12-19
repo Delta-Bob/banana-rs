@@ -313,7 +313,7 @@ impl Model {
             let kernels = self.e.profile(false)?;
             eprintln!("  decode profile: {accepted}/{proposals} sampled drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
                 100.0 * self.e.cache_hit_rate(), draft_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64,
-                verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels[..kernels.len().min(12)]);
+                verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels);
         }
         Ok(Done { finish, prompt: n, cached: from, generated, prompt_ms, gen_ms: t1.elapsed().as_secs_f64() * 1e3 })
     }
