@@ -1,7 +1,7 @@
 # banana-rs
 fast qwen4-35b-a3b on rdna4. rust + vulkan, no rocm, no bloat.
 
-**~160 tok/s** on a 9070 (16GB) + 32GB ram, at the full 262k context.
+**~160 tok/s** decode, **~3,770 tok/s** prefill on a 9070 (16GB) + 32GB ram, at the full 262k context.
 
 - built for rdna4 only, so the kernels don't compromise
 - mtp speculative decoding, vision, q4r kv cache

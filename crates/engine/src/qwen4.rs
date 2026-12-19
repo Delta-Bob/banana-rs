@@ -2506,6 +2506,11 @@ impl Graph {
         };
         let ys = if st[0] > 0 { st[0] } else { lin.parts.iter().map(|p| p.2).sum::<usize>() as u32 }; // plain
         for (pi, &(ty, w, n, r0)) in lin.parts.iter().enumerate() {
+            let exp = std::env::var("MV_EXP").unwrap_or_default();
+            let off = mode != OUTPUT && mode != HC_DOWN && bat && ty != 3 && match exp.as_str() { "plain" => true, "nobf" => ty != 2, _ => false };
+            let (bat, wide, tpr, lds) = if off { (false, false, sg.min(ks / 64), 64) } else { (bat, wide, tpr, lds) };
+            let eight = exp == "eight" && wide && ty != 3;
+            let (wide, tpr) = if eight { (false, 8.min(ks / 64)) } else { (wide, tpr) };
             let per = (256 / sg) * (sg / tpr); // rows per workgroup
             let push = Push::new().u64(w).u64(x).u64(y + 4 * r0 as u64).u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]);
             let push = push.u32(n as u32).u32(lin.k as u32).u32(D as u32).u32(256).f32(self.cfg.eps);
