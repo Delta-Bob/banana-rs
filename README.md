@@ -1,7 +1,7 @@
 # banana-rs
-fast qwen4-35b-a3b on rdna4. rust + vulkan, no rocm, no bloat.
+fast qwen4-35b-a3b on rdna4. rust + vulkan.
 
-**~160 tok/s** decode, **~3,770 tok/s** prefill on a 9070 (16GB) + 32GB ram, at the full 262k context.
+**~165 tok/s**, **~3,600 tok/s** prefill on with unsloth UD-Q4_K_M on a 9070 (16GB) + 32GB ram, at the full 262k context.
 
 - built for rdna4 only, so the kernels don't compromise
 - mtp speculative decoding, vision, q4r kv cache
@@ -12,10 +12,18 @@ cargo build --release
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
 ```
 
+## vs llama.cpp
+same `unsloth:UD-Q4_K_M` weights
+| context | banana prefill | llama.cpp prefill | banana decode (mtp) | llama.cpp decode (mtp) |
+|---:|---:|---:|---:|---:|
+| 8k | 3,145 tok/s | 1,104 tok/s | 200 tok/s | 45 tok/s |
+| 131k | 3,756 tok/s | 806 tok/s | 178 tok/s | 41 tok/s |
+| 262k | 3,573 tok/s | 711 tok/s | 179 tok/s | 36 tok/s |
+
 ## Requirements
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
 - `glslangValidator` for the shaders (`glslang` package)
-- minimum of 32GB of combined ram/vram for the unsloth quant at default settings, recommended 16GB vram + 32GB ram for best experience (~160 tok/s on my setup of said specs)
+- minimum of 32GB of combined ram/vram for the unsloth quant at default settings, recommended 16GB vram + 32GB ram for best experience (~180 tok/s on my setup of said specs)
 - disk: 35 GB for `unsloth:UD-Q4_K_M`, 37 GB for `gsq:IQ3_XXS` (+0.9 GB vision)
 
 ## Build
