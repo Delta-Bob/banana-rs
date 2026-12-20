@@ -1,5 +1,6 @@
 // Qwen4: GGUF weight formats on the GPU. Rows are GGUF blocks as llama.cpp stores them, except that Q6_K blocks
-// get 6 pad bytes at the end (216) to be 8-byte aligned. Q8_0 blocks stay 34 bytes: a pair of them (a task) is
+// get 6 pad bytes at the end (216) to be 8-byte aligned, and IQ3_S blocks are qs [64] | qh [8] | signs [32] | scales [4] |
+// d | 2 pad bytes (112: the f16 scale moved from the front, so every field is aligned). Q8_0 blocks stay 34 bytes: a pair of them (a task) is
 // u32-aligned, the second block's quants too. A lane "task" is 64 consecutive weights of a row (a quarter of a
 // 256-block, two Q8_0 blocks),
 // dotted with activations in shared memory: XS(i) is activation i, laid out with 4 pad floats per 64 (tasks start 16-byte aligned) so the
@@ -10,7 +11,7 @@ layout(constant_id = 0) const uint TY = 0u;
 const uint T_F32 = 0u, T_F16 = 1u, T_BF16 = 2u, T_Q8_0 = 3u, T_Q4K = 4u, T_Q5K = 5u, T_Q6K = 6u, T_IQ4XS = 7u;
 // codebook types (experts only): blocks of 256 as stored, only 2-byte aligned
 const uint T_IQ2XXS = 8u, T_IQ2XS = 9u, T_IQ2S = 10u, T_IQ3XXS = 11u, T_IQ3S = 12u, T_IQ1M = 13u;
-const uint BLK_BYTES[14] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 110u, 56u);
+const uint BLK_BYTES[14] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 112u, 56u);
 const uint BLK_LEN[14] = uint[](1u, 1u, 1u, 32u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u);
 // the IQ4_NL values -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113, as signed bytes 4 to a word (an
 // array indexed at run time would live in slow scratch memory)
@@ -77,10 +78,10 @@ void iq_group(uint64_t ba, uint ib, uint l, out uint gl, out uint gh, out uint s
         gl = gw(G_IQ3XXS + (q & 255u)); gh = gw(G_IQ3XXS + ((q >> 8) & 255u)); s = ksg(a >> (7u * l));
         ds = lo16(w2(ba)) * (0.5 + float(a >> 28)) * 0.5;
     } else if (TY == T_IQ3S) {
-        uint q = w2(ba + 2u + 8u * ib + 2u * l), qh = byte_of(w2(ba + 66u + (ib & 6u)), ib & 1u) >> (2u * l);
+        uint q = w2(ba + 8u * ib + 2u * l), qh = byte_of(w2(ba + 64u + (ib & 6u)), ib & 1u) >> (2u * l);
         gl = gw(G_IQ3S + ((q & 255u) | ((qh & 1u) << 8))); gh = gw(G_IQ3S + (((q >> 8) & 255u) | ((qh & 2u) << 7)));
-        s = byte_of(w2(ba + 74u + 4u * ib), l);
-        ds = lo16(w2(ba)) * float(1u + 2u * ((byte_of(w2(ba + 106u), ib >> 1) >> (4u * (ib & 1u))) & 15u));
+        s = byte_of(w2(ba + 72u + 4u * ib), l);
+        ds = lo16(w2(ba + 108u)) * float(1u + 2u * ((byte_of(w2(ba + 104u), ib >> 1) >> (4u * (ib & 1u))) & 15u));
     } else {    // IQ1_M: qs [32] | qh [16] | 4 u16 scales holding the f16 d in their top nibbles
         uint s0 = w2(ba + 48u), s1 = w2(ba + 52u);
         uint dh = ((s0 & 0xFFFFu) >> 12) | (((s0 >> 16) >> 8) & 0xF0u) | (((s1 & 0xFFFFu) >> 4) & 0xF00u) | ((s1 >> 16) & 0xF000u);
@@ -104,14 +105,22 @@ void ldn(uint64_t a, uint n, out uint w[4]) {
 void iq_load(uint64_t ba, uint j, out uint q[4], out uint e[4], out float d) {
     uint t[4];
     e = uint[4](0u, 0u, 0u, 0u);
+    if (TY == T_IQ3S) {     // the aligned layout: one 16-byte, one 8-byte and three word loads
+        RoU32 r = RoU32(ba);
+        uvec4 a = RoV4(ba + 16u * j).v[0];
+        uvec2 sg = RoV2(ba + 72u + 8u * j).v[0];
+        q = uint[4](a.x, a.y, a.z, a.w);
+        e = uint[4](r.v[16u + (j >> 1)] >> (16u * (j & 1u)), sg.x, sg.y, r.v[26u]);
+        d = lo16(r.v[27u]);
+        return;
+    }
     if (TY == T_IQ2S || TY == T_IQ1M) {
         ldn(ba + (TY == T_IQ1M ? 8u * j : 2u + 8u * j), 2u, q);
         if (TY == T_IQ2S) { ldn(ba + 34u + 8u * j, 2u, t); q[2] = t[0]; q[3] = t[1]; }
     } else ldn(ba + 2u + 16u * j, 4u, q);
-    if (TY == T_IQ2XS || TY == T_IQ2S || TY == T_IQ3S) e[0] = w2(ba + 66u + 2u * j);
+    if (TY == T_IQ2XS || TY == T_IQ2S) e[0] = w2(ba + 66u + 2u * j);
     if (TY == T_IQ2S) e[1] = w2(ba + 74u + 2u * j);
     if (TY == T_IQ3XXS) { ldn(ba + 66u + 8u * j, 2u, t); e[0] = t[0]; e[1] = t[1]; }
-    if (TY == T_IQ3S) { ldn(ba + 74u + 8u * j, 2u, t); e[1] = t[0]; e[2] = t[1]; e[3] = w2(ba + 106u); }
     if (TY == T_IQ1M) {
         e[0] = w2(ba + 32u + 4u * j);
         ldn(ba + 48u, 2u, t); e[1] = t[0]; e[2] = t[1];

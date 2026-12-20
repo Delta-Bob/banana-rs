@@ -115,7 +115,8 @@ fn img_grid(b: &[u8]) -> Result<(usize, usize)> {
 }
 
 impl Model {
-    pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, ctx: usize, parallel: usize, kv: &str, spec: bool) -> Result<Self> {
+    /// `draft`: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`)
+    pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, draft: Option<&std::path::Path>, ctx: usize, parallel: usize, kv: &str, spec: bool) -> Result<Self> {
         let g = model::gguf::Gguf::open(path)?;
         let tok = text::Tokenizer::from_gguf(&g)?;
         let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
@@ -127,7 +128,11 @@ impl Model {
         let name = name.split("-00001-of-").next().unwrap_or(name).to_string();
         let vision = mmproj.map(vision::Vision::load).transpose()?;
         let e = if parallel == 1 {
-            match Engine::load_with(path, ctx, spec, kv) {
+            let load = || match draft {
+                Some(d) if spec => Engine::load_drafting(path, d, ctx, kv),
+                _ => Engine::load_with(path, ctx, spec, kv),
+            };
+            match load() {
                 Err(e) if spec && e.is::<engine::qwen4::NoFit>() => {
                     let fit = e.downcast_ref::<engine::qwen4::NoFit>().map_or(0, |n| n.fit);
                     eprintln!("  note      MTP speculative decoding off: VRAM is short at {ctx} tokens (with it, -c {fit} fits)");

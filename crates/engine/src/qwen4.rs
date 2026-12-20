@@ -93,18 +93,28 @@ fn ty_of(id: u32) -> GgmlType {
     [F32, F16, BF16, Q8_0, Q4K, Q5K, Q6K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1M][id as usize]
 }
 
-/// Rows r0 .. r0 + n of a matrix in the GPU layout: Q6_K blocks get 6 pad bytes at the end, the rest are as stored.
+/// Rows r0 .. r0 + n of a matrix in the GPU layout: Q6_K blocks get 6 pad bytes at the end, IQ3_S blocks move their
+/// f16 scale from the front to the back and get 2 pad bytes (112: every field aligned), the rest are as stored.
 fn gpu_rows(t: &Tensor, r0: usize, n: usize, out: &mut Vec<u8>) {
     let rb = t.ty.row_bytes(t.cols());
     let src = &t.data[r0 * rb..(r0 + n) * rb];
     match t.ty {
         GgmlType::Q6K => src.chunks_exact(210).for_each(|b| out.extend_from_slice(&[b, &[0; 6]].concat())),
+        GgmlType::IQ3S => src.chunks_exact(110).for_each(|b| {
+            out.extend_from_slice(&b[2..]);
+            out.extend_from_slice(&[b[0], b[1], 0, 0]);
+        }),
         _ => out.extend_from_slice(src),
     }
 }
 
 fn gpu_row_bytes(t: GgmlType, k: usize) -> usize {
-    t.row_bytes(k) / t.block_bytes() * (t.block_bytes() + matches!(t, GgmlType::Q6K) as usize * 6)
+    let pad = match t {
+        GgmlType::Q6K => 6,
+        GgmlType::IQ3S => 2,
+        _ => 0,
+    };
+    t.row_bytes(k) / t.block_bytes() * (t.block_bytes() + pad)
 }
 
 /// A matrix whose rows may come in parts of different formats: (type id, address, rows, first row).
@@ -461,18 +471,29 @@ impl Engine {
     /// layer outputs against the CPU reference on small machines); QWEN4_DEBUG=1 (or QWEN4_LAYERS) keeps every
     /// layer's residual of the last token (`layer_res`).
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        Self::load_inner(path, max_ctx, mtp, 1, kv)
+        Self::load_inner(path, None, max_ctx, mtp, 1, kv)
+    }
+
+    /// `load_with` with MTP, its block taken from the GGUF at `draft`: another quant of the same model, whose
+    /// better-kept block drafts more tokens that verify (drafts change the speed of speculative decoding, never
+    /// what it samples).
+    pub fn load_drafting(path: impl AsRef<Path>, draft: &Path, max_ctx: usize, kv: &str) -> Result<Self> {
+        Self::load_inner(path, Some(draft), max_ctx, true, 1, kv)
     }
 
     /// Allocate a fixed batch of two or four text sequences, with a context limit per sequence.
     pub fn load_batch_with(path: impl AsRef<Path>, max_ctx: usize, sequences: usize, kv: &str) -> Result<Self> {
         ensure!([2, 4].contains(&sequences), "batch size must be 2 or 4");
-        Self::load_inner(path, max_ctx, false, sequences, kv)
+        Self::load_inner(path, None, max_ctx, false, sequences, kv)
     }
 
-    fn load_inner(path: impl AsRef<Path>, max_ctx: usize, mtp: bool, sequences: usize, kv: &str) -> Result<Self> {
+    fn load_inner(path: impl AsRef<Path>, draft: Option<&Path>, max_ctx: usize, mtp: bool, sequences: usize, kv: &str) -> Result<Self> {
         let rows = sequences.max(NT);
-        let w = Weights::load(path)?;
+        let mut w = Weights::load(path)?;
+        if let Some(d) = draft {
+            w.mtp = Weights::load(d)?.mtp;
+            ensure!(w.mtp.is_some(), "{}: no MTP block", d.display());
+        }
         let cfg = &w.cfg;
         ensure!(cfg.n_embd == D && cfg.hc == HC && cfg.kpool == 4 && cfg.idx_heads == 4 && cfg.idx_dim == 128, "unexpected model shape");
         ensure!(cfg.n_head == 16 && cfg.n_head_kv == 2 && cfg.head_dim == 256 && cfg.n_rot == 64, "unexpected attention shape");
@@ -2480,24 +2501,18 @@ impl Graph {
     #[allow(clippy::too_many_arguments)]
     fn mv_b(&self, r: &Rec<'_, Pipes>, nt: usize, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4], st: [u32; 2], bar: bool) {
         let sg = WAVE_SIZE as usize;
-        // Two-row HC down products reuse their normalized tile. Use a whole wave
-        // for two-row projections, but keep eight lanes for the large output head.
+        // Two-row HC down products reuse their normalized tile. Two-row Q8_0 projections use a whole wave (32
+        // lanes a row); the other formats, and the large output head, keep eight (their decode is dearer per
+        // byte, and more rows in flight hide it: GSQ's mixed K/IQ quants verify 0.6 ms a step faster).
         let bat = sg == 32 && ((mode & BATCHED != 0 && nt > 1 && lin.k % 2048 == 0)
             || (mode == HC_DOWN && nt == 2 && D == 2048));
         let mode = mode & !BATCHED;
-        let wide = bat && nt == 2 && mode != OUTPUT;
         assert!(mode == PLAIN || lin.parts.len() == 1, "{label}: only plain products take mixed formats");
         let ks = match mode {
             HC_DOWN => D,
             HC_UP => 256,
             _ => lin.k,
         };
-        let tpr = match mode {
-            _ if wide => 32,
-            _ if bat => 8,
-            HC_UP => sg / 4,
-            _ => sg,
-        }.min(ks / 64);
         let lds = match mode {
             _ if bat => 2176 * nt as u32,
             HC_DOWN => 2176 * nt as u32,
@@ -2506,11 +2521,13 @@ impl Graph {
         };
         let ys = if st[0] > 0 { st[0] } else { lin.parts.iter().map(|p| p.2).sum::<usize>() as u32 }; // plain
         for (pi, &(ty, w, n, r0)) in lin.parts.iter().enumerate() {
-            let exp = std::env::var("MV_EXP").unwrap_or_default();
-            let off = mode != OUTPUT && mode != HC_DOWN && bat && ty != 3 && match exp.as_str() { "plain" => true, "nobf" => ty != 2, _ => false };
-            let (bat, wide, tpr, lds) = if off { (false, false, sg.min(ks / 64), 64) } else { (bat, wide, tpr, lds) };
-            let eight = exp == "eight" && wide && ty != 3;
-            let (wide, tpr) = if eight { (false, 8.min(ks / 64)) } else { (wide, tpr) };
+            let wide = bat && nt == 2 && mode != OUTPUT && ty_of(ty) == GgmlType::Q8_0;
+            let tpr = match mode {
+                _ if wide => 32,
+                _ if bat => 8,
+                HC_UP => sg / 4,
+                _ => sg,
+            }.min(ks / 64);
             let per = (256 / sg) * (sg / tpr); // rows per workgroup
             let push = Push::new().u64(w).u64(x).u64(y + 4 * r0 as u64).u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]);
             let push = push.u32(n as u32).u32(lin.k as u32).u32(D as u32).u32(256).f32(self.cfg.eps);

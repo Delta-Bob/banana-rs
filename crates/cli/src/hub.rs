@@ -18,6 +18,8 @@ pub struct Build {
     files: &'static [&'static str],
     /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
     alias: Option<(&'static str, &'static str)>,
+    /// a build whose MTP block drafts for this one when it is cached (never downloaded for it)
+    draft: Option<&'static str>,
 }
 
 /// Every build banana has been run with (the first cached is the default). Another goes here once tested.
@@ -28,6 +30,7 @@ pub const BUILDS: &[Build] = &[
         repo: "unsloth/Qwen4-35B-A3B-GGUF",
         files: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "mmproj-BF16.gguf"],
         alias: None,
+        draft: None,
     },
     Build {
         name: "gsq:IQ3_XXS",
@@ -37,6 +40,9 @@ pub const BUILDS: &[Build] = &[
         // perplexity
         files: &["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf"],
         alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")),
+        // GSQ keeps the MTP block at Q4_K, unsloth at Q5_K: with unsloth's, 75-81% of the drafts verify instead
+        // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
+        draft: Some("unsloth:UD-Q4_K_M"),
     },
 ];
 
@@ -74,6 +80,11 @@ impl Build {
         snaps.sort_by_key(|s| s.file_name().is_none_or(|n| n != main.trim()));
         let all = |s: &Path| self.files(vision).iter().chain(self.alias.iter().map(|a| &a.0)).all(|f| s.join(f).exists());
         snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.files[0]))
+    }
+
+    /// The model file whose MTP block drafts for this build, if it has a `draft` build and that is cached.
+    pub fn draft_from(&self) -> Option<PathBuf> {
+        find(self.draft?).ok()?.cached(false)
     }
 
     /// The first model file, downloaded first (with the mmproj if `vision`) if no snapshot has the build.

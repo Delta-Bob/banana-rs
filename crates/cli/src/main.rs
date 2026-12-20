@@ -170,7 +170,12 @@ impl Router {
             eprintln!("  ablate    {} directions ({})", r.len() / (4 * 2048), s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
         }
         engine::qwen4::set_ablation(rows);
-        let m = chat::Model::load(path, mmproj.as_deref(), s.ctx, s.parallel, &s.kv, s.spec && s.parallel == 1)?;
+        let spec = s.spec && s.parallel == 1;
+        let draft = self.build.and_then(|b| b.draft_from()).filter(|_| spec);
+        if let Some(d) = &draft {
+            eprintln!("  draft     MTP block of {}", d.display());
+        }
+        let m = chat::Model::load(path, mmproj.as_deref(), draft.as_deref(), s.ctx, s.parallel, &s.kv, spec)?;
         let sp = m.sampling;
         let slots = if s.parallel == 1 { "1 slot".into() } else { format!("{} slots", s.parallel) };
         eprintln!("  context   {slots} x {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { "MTP speculative decoding" } else { "plain decode" });
