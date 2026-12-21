@@ -63,6 +63,7 @@ const DEVICE_EXTENSIONS: &[&CStr] = &[
     c"VK_KHR_shader_integer_dot_product",
     c"VK_EXT_shader_atomic_float",
     c"VK_KHR_pipeline_executable_properties",
+    c"VK_EXT_conditional_rendering",
 ];
 
 pub struct Context {
@@ -77,6 +78,8 @@ pub struct Context {
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub ext_host: ash::ext::external_memory_host::Device,
+    /// conditional rendering: on a compute queue, a predicate checked before each dispatch (`Cmd::skip_if_zero`)
+    pub ext_cond: ash::ext::conditional_rendering::Device,
     /// Nanoseconds per timestamp tick.
     pub timestamp_period: f64,
     pub pipeline_cache: vk::PipelineCache,
@@ -210,6 +213,7 @@ impl Context {
             .shader_buffer_float32_atomic_add(atomf.shader_buffer_float32_atomic_add != 0);
         let mut pexece = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
             .pipeline_executable_info(pexec.pipeline_executable_info != 0);
+        let mut conde = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
         let base_e = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(true)
             .sparse_residency_buffer(true)
@@ -234,11 +238,13 @@ impl Context {
             .push_next(&mut v13e)
             .push_next(&mut prioe)
             .push_next(&mut atomfe)
-            .push_next(&mut pexece);
+            .push_next(&mut pexece)
+            .push_next(&mut conde);
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let queue2 = unsafe { device.get_device_queue(queue_family, n_queues as u32 - 1) };
         let ext_host = ash::ext::external_memory_host::Device::new(&instance, &device);
+        let ext_cond = ash::ext::conditional_rendering::Device::new(&instance, &device);
 
         let cache_path = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".cache/banana").join(format!("pipelines-{:08x}.bin", props.driver_version)));
@@ -260,6 +266,7 @@ impl Context {
             props,
             mem_props,
             ext_host,
+            ext_cond,
             pipeline_cache,
             cache_path,
         })
