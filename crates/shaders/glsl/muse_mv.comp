@@ -1,0 +1,173 @@
+#version 460
+// Muse Glimmer decode matvec: y[row] = W[row] . x for Q4_K rows. Workgroups own 32 rows. x is staged once per
+// workgroup chunk in shared memory (65 floats per 64-value task: no bank conflicts). For k=4096 (the attention
+// output projection) each wave handles 4 rows in turn with all 32 lanes, like q4_mv's tpr=32 path; for the other
+// Muse k values each wave handles 4 rows at once with 8 lanes per row, matching q4_mv's tpr=8 accumulation order.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t w; uint64_t x; uint64_t y; uint n; uint k;
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RoV4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RoF4 { vec4 v[]; };
+const uint TASKS = 104u;   // 104 * 64 = 6656 values per chunk
+shared vec4 xs[TASKS * 17u];
+
+uint byte_of(uint w, uint i) { return (w >> (8u * i)) & 255u; }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint total_tasks = p.k / 64u, nchunks = (total_tasks + TASKS - 1u) / TASKS;
+    uint rb = (p.k / 256u) * 144u;
+    bool wide = p.k == 4096u;
+    uint base_row = gl_WorkGroupID.x * 32u;
+    float acc[4];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) acc[r] = 0.0;
+    uint narrow_row = base_row + sg * 4u + (lane >> 3u);
+    for (uint ck = 0u; ck < nchunks; ck++) {
+        uint t0 = ck * TASKS, nt = min(TASKS, total_tasks - t0);
+        RoF4 xv = RoF4(p.x + uint64_t(t0) * 64ul * 4ul);
+        for (uint v = tid; v < nt * 16u; v += 256u) {
+            uint task = v >> 4u, j4 = v & 15u;
+            xs[task * 17u + j4] = xv.v[v];
+        }
+        barrier();
+        if (wide) {
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                uint row = base_row + sg * 4u + r;
+                if (row < p.n) {
+                    RoV4 wr = RoV4(p.w + uint64_t(row) * uint64_t(rb));
+                    for (uint t = lane; t < nt; t += 32u) {
+                        uint tg = t0 + t;
+                        uint blk = tg >> 2u, j = tg & 3u;
+                        uint a = blk * 9u;
+                        uvec4 hd = wr.v[a];
+                        uvec4 qa = wr.v[a + 1u + 2u * j];
+                        uvec4 qb = wr.v[a + 2u + 2u * j];
+                        uint sc0 = hd.y, sc1 = hd.z, sc2 = hd.w, js = 2u * j;
+                        uint s1, m1, s2, m2;
+                        if (j < 2u) {
+                            s1 = byte_of(sc0, js) & 63u;
+                            m1 = byte_of(sc1, js) & 63u;
+                            s2 = byte_of(sc0, js + 1u) & 63u;
+                            m2 = byte_of(sc1, js + 1u) & 63u;
+                        } else {
+                            uint x0 = byte_of(sc2, js - 4u), x1 = byte_of(sc2, js - 3u);
+                            s1 = (x0 & 15u) | ((byte_of(sc0, js - 4u) >> 6) << 4);
+                            m1 = (x0 >> 4) | ((byte_of(sc1, js - 4u) >> 6) << 4);
+                            s2 = (x1 & 15u) | ((byte_of(sc0, js - 3u) >> 6) << 4);
+                            m2 = (x1 >> 4) | ((byte_of(sc1, js - 3u) >> 6) << 4);
+                        }
+                        float lo = 0.0, hi = 0.0, xl = 0.0, xh = 0.0;
+                        uint qw[8] = uint[8](qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w);
+                        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+
+                        uint q = qw[i];
+
+                        uint ql = q & 0x0F0F0F0Fu, qh = (q >> 4u) & 0x0F0F0F0Fu;
+
+                        vec4 xa4 = xs[t * 17u + i], xb4 = xs[t * 17u + 8u + i];
+
+                        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+
+                        float wl = float((ql >> (8u * c)) & 255u), wh = float((qh >> (8u * c)) & 255u);
+
+                        float xa = xa4[int(c)], xb = xb4[int(c)];
+
+                        lo += wl * xa;
+
+                        hi += wh * xb;
+
+                        xl += xa;
+
+                        xh += xb;
+
+                        }
+
+                        }
+                        vec2 dd = unpackHalf2x16(hd.x);
+                        float d = dd.x, dm = dd.y;
+                        acc[r] += d * float(s1) * lo - dm * float(m1) * xl + d * float(s2) * hi - dm * float(m2) * xh;
+                    }
+                }
+            }
+        } else if (narrow_row < p.n) {
+            uint tl = lane & 7u;
+            RoV4 wrow = RoV4(p.w + uint64_t(narrow_row) * uint64_t(rb));
+            for (uint t = tl; t < nt; t += 8u) {
+                uint tg = t0 + t;
+                uint blk = tg >> 2u, j = tg & 3u;
+                uint a = blk * 9u;
+                uvec4 hd = wrow.v[a];
+                uvec4 qa = wrow.v[a + 1u + 2u * j];
+                uvec4 qb = wrow.v[a + 2u + 2u * j];
+                uint sc0 = hd.y, sc1 = hd.z, sc2 = hd.w, js = 2u * j;
+                uint s1, m1, s2, m2;
+                if (j < 2u) {
+                    s1 = byte_of(sc0, js) & 63u;
+                    m1 = byte_of(sc1, js) & 63u;
+                    s2 = byte_of(sc0, js + 1u) & 63u;
+                    m2 = byte_of(sc1, js + 1u) & 63u;
+                } else {
+                    uint x0 = byte_of(sc2, js - 4u), x1 = byte_of(sc2, js - 3u);
+                    s1 = (x0 & 15u) | ((byte_of(sc0, js - 4u) >> 6) << 4);
+                    m1 = (x0 >> 4) | ((byte_of(sc1, js - 4u) >> 6) << 4);
+                    s2 = (x1 & 15u) | ((byte_of(sc0, js - 3u) >> 6) << 4);
+                    m2 = (x1 >> 4) | ((byte_of(sc1, js - 3u) >> 6) << 4);
+                }
+                float lo = 0.0, hi = 0.0, xl = 0.0, xh = 0.0;
+                uint qw[8] = uint[8](qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w);
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+
+                uint q = qw[i];
+
+                uint ql = q & 0x0F0F0F0Fu, qh = (q >> 4u) & 0x0F0F0F0Fu;
+
+                vec4 xa4 = xs[t * 17u + i], xb4 = xs[t * 17u + 8u + i];
+
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+
+                float wl = float((ql >> (8u * c)) & 255u), wh = float((qh >> (8u * c)) & 255u);
+
+                float xa = xa4[int(c)], xb = xb4[int(c)];
+
+                lo += wl * xa;
+
+                hi += wh * xb;
+
+                xl += xa;
+
+                xh += xb;
+
+                }
+
+                }
+                vec2 dd = unpackHalf2x16(hd.x);
+                float d = dd.x, dm = dd.y;
+                acc[0] += d * float(s1) * lo - dm * float(m1) * xl + d * float(s2) * hi - dm * float(m2) * xh;
+            }
+        }
+        barrier();
+    }
+    if (wide) {
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            uint row = base_row + sg * 4u + r;
+            float s = acc[r];
+            s += subgroupShuffleXor(s, 16u);
+            s += subgroupShuffleXor(s, 8u);
+            s += subgroupShuffleXor(s, 4u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 1u);
+            if (lane == 0u && row < p.n) F32(p.y).v[row] = s;
+        }
+    } else {
+        uint tl = lane & 7u;
+        float s = acc[0];
+        s += subgroupShuffleXor(s, 4u);
+        s += subgroupShuffleXor(s, 2u);
+        s += subgroupShuffleXor(s, 1u);
+        if (tl == 0u && narrow_row < p.n) F32(p.y).v[narrow_row] = s;
+    }
+}

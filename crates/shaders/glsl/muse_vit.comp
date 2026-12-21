@@ -1,0 +1,211 @@
+#version 460
+// Muse Glimmer 1.5 vision encoder helper kernels (E=1536, FF=8960, 16 heads x 96, projector 6656).
+// mode 0: LayerNorm f32[n_pad][E] -> f16[n_pad][E] (rows >= p.rows zeroed); a=x, b=out16, c=gamma, d=beta,
+//         rows=valid, p0=n_pad, eps
+// mode 1: patch tile epilogue: x[r0+r] = y_tile[r] + pos[r0+r], zero padded rows; a=y f32[256][ldy], b=x f32,
+//         c=pos f32, cols=ldy, rows=valid, p0=r0
+// mode 2: qkv epilogue: add bias, 2D RoPE on q/k (NORM pairs), write f16 head-major [3][16][n_pad][96];
+//         a=y f32[rows][4608], b=q, c=k, d=v, e=qb, f=kb, g=vb; cols=4608, rows=valid, p0=r0, p1=grid_w, p2=n_pad
+// mode 3: residual add f32: x[r0+r] += y_tile[r] + bias; a=y f32, b=x, c=bias (or 0); cols=ldy, rows=valid, p0=r0
+// mode 4: GELU+bias f32 tile -> f16 destination (global/tile); a=y f32[rows][cols], b=dst f16, c=bias or 0,
+//         rows=tile rows (256), cols=ldy, p0=dst row offset, p1=valid rows, p2=dst row stride
+// mode 5: final weightless RMSNorm f32 tile row -> f32 out; a=y f32[rows][p.cols], b=out f32; cols=ldy=6656,
+//         p0=dst row offset, eps; grid.x = valid rows
+// mode 6: pixel shuffle f16 [n_pad][E] -> f16 [n_out_pad][6144]; a=src, b=dst, rows=valid n_out,
+//         p0=n_out_pad, p1=grid_w, p2=nx
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t a; uint64_t b; uint64_t c; uint64_t d; uint64_t e; uint64_t f; uint64_t g;
+    uint rows; uint cols; uint mode; uint p0; uint p1; uint p2; uint p3; float eps;
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+
+const uint VE = 1536u;
+const uint VFF = 8960u;
+const uint VOUT = 6656u;
+
+// Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7): exact-erf GELU.
+float erf_as(float x) {
+    float s = x < 0.0 ? -1.0 : 1.0;
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+        - 0.284496736) * t + 0.254829592) * t) * exp(-ax * ax);
+    return s * y;
+}
+float gelu_erf(float x) { return 0.5 * x * (1.0 + erf_as(x * 0.7071067811865476)); }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (p.mode == 0u || p.mode == 7u) {
+        // one workgroup per row, 6 values = 3 aligned half2 pairs per lane
+        uint r = gl_WorkGroupID.x, n = p.rows, np = p.p0;
+        if (r >= np) return;
+        if (r >= n) {
+            if (p.mode == 0u) {
+                [[unroll]] for (uint j = 0u; j < 3u; j++) {
+                    uint pi = tid + 256u * j;
+                    RwU32(p.b + uint64_t(r * (VE / 2u) + pi) * 4ul).v[0] = 0u;
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 3u; j++) {
+                    uint col = 2u * tid + 512u * j;
+                    F32(p.b).v[r * VE + col] = 0.0;
+                    F32(p.b).v[r * VE + col + 1u] = 0.0;
+                }
+            }
+            return;
+        }
+        float v[6];
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < 3u; j++) {
+            uint col = 2u * tid + 512u * j;
+            v[2u * j] = F32(p.a).v[r * VE + col];
+            v[2u * j + 1u] = F32(p.a).v[r * VE + col + 1u];
+            sum += v[2u * j] + v[2u * j + 1u];
+        }
+        float mean = wg_sum(sum) / float(VE);
+        float ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 6u; j++) {
+            float d = v[j] - mean;
+            ss += d * d;
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(VE) + p.eps);
+        [[unroll]] for (uint j = 0u; j < 3u; j++) {
+            uint col = 2u * tid + 512u * j;
+            uint pi = tid + 256u * j;
+            float x0 = (v[2u * j] - mean) * rs * F32(p.c).v[col] + F32(p.d).v[col];
+            float x1 = (v[2u * j + 1u] - mean) * rs * F32(p.c).v[col + 1u] + F32(p.d).v[col + 1u];
+            if (p.mode == 0u) RwU32(p.b + uint64_t(r * (VE / 2u) + pi) * 4ul).v[0] = pack16(x0, x1);
+            else { F32(p.b).v[r * VE + col] = x0; F32(p.b).v[r * VE + col + 1u] = x1; }
+        }
+        return;
+    }
+    if (p.mode == 1u) {
+        uint total = 256u * VE;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint r = j / VE, col = j % VE, drow = p.p0 + r;
+            float val = 0.0;
+            if (r < p.rows) val = F32(p.a).v[r * p.cols + col] + F32(p.c).v[drow * VE + col];
+            F32(p.b).v[drow * VE + col] = val;
+        }
+        return;
+    }
+    if (p.mode == 2u) {
+        uint halfcols = p.cols >> 1u;
+        uint total = p.rows * halfcols;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint r = j / halfcols, hc = j % halfcols;
+            uint col = 2u * hc, tok = p.p0 + r;
+            float x0 = F32(p.a).v[r * p.cols + col];
+            float x1 = F32(p.a).v[r * p.cols + col + 1u];
+            if (col < 1536u) {
+                x0 += F32(p.e).v[col];
+                x1 += F32(p.e).v[col + 1u];
+                uint d = col % 96u;
+                uint pp = d >> 1u;
+                float pos = float(pp < 24u ? (tok % p.p1 + 1u) : (tok / p.p1 + 1u));
+                float fi = float(pp < 24u ? pp : pp - 24u);
+                float theta = pos * exp(-9.210340371976184 * fi / 24.0);
+                float cs = cos(theta), sn = sin(theta);
+                float y0 = x0 * cs - x1 * sn, y1 = x1 * cs + x0 * sn;
+                uint head = col / 96u;
+                uint64_t off = p.b + uint64_t((head * p.p2 + tok) * 96u + d) * 2ul;
+                RwU32(off).v[0] = pack16(y0, y1);
+            } else if (col < 3072u) {
+                uint ci = col - 1536u;
+                x0 += F32(p.f).v[ci];
+                x1 += F32(p.f).v[ci + 1u];
+                uint d = ci % 96u;
+                uint pp = d >> 1u;
+                float pos = float(pp < 24u ? (tok % p.p1 + 1u) : (tok / p.p1 + 1u));
+                float fi = float(pp < 24u ? pp : pp - 24u);
+                float theta = pos * exp(-9.210340371976184 * fi / 24.0);
+                float cs = cos(theta), sn = sin(theta);
+                float y0 = x0 * cs - x1 * sn, y1 = x1 * cs + x0 * sn;
+                uint head = ci / 96u;
+                uint64_t off = p.c + uint64_t((head * p.p2 + tok) * 96u + d) * 2ul;
+                RwU32(off).v[0] = pack16(y0, y1);
+            } else {
+                uint ci = col - 3072u;
+                x0 += F32(p.g).v[ci];
+                x1 += F32(p.g).v[ci + 1u];
+                uint d = ci % 96u, head = ci / 96u;
+                uint64_t off = p.d + uint64_t((head * p.p2 + tok) * 96u + d) * 2ul;
+                RwU32(off).v[0] = pack16(x0, x1);
+            }
+        }
+        return;
+    }
+    if (p.mode == 3u) {
+        uint total = p.rows * VE;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint r = j / VE, col = j % VE;
+            float v = F32(p.a).v[r * p.cols + col];
+            if (p.c != 0ul) v += F32(p.c).v[col];
+            F32(p.b).v[(p.p0 + r) * VE + col] += v;
+        }
+        return;
+    }
+    if (p.mode == 4u) {
+        uint halfc = p.cols >> 1u;
+        uint total = p.rows * halfc;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint r = j / halfc, hc = j % halfc, col = 2u * hc;
+            float x0 = 0.0, x1 = 0.0;
+            if (r < p.p1) {
+                x0 = F32(p.a).v[r * p.cols + col];
+                x1 = F32(p.a).v[r * p.cols + col + 1u];
+                if (p.c != 0ul) {
+                    x0 += F32(p.c).v[col];
+                    x1 += F32(p.c).v[col + 1u];
+                }
+                x0 = gelu_erf(x0);
+                x1 = gelu_erf(x1);
+            }
+            uint drow = p.p0 + r;
+            uint wi = (drow * p.p2 + col) >> 1u;
+            RwU32(p.b + uint64_t(wi) * 4ul).v[0] = pack16(x0, x1);
+        }
+        return;
+    }
+    if (p.mode == 5u) {
+        // one workgroup per output row (grid.x = valid rows); 26 values per lane (6656 = 26 * 256)
+        uint r = gl_WorkGroupID.x;
+        float v[26], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 26u; j++) {
+            uint col = tid + 256u * j;
+            v[j] = F32(p.a).v[r * p.cols + col];
+            ss += v[j] * v[j];
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(VOUT) + p.eps);
+        uint drow = p.p0 + r;
+        [[unroll]] for (uint j = 0u; j < 26u; j++) {
+            uint col = tid + 256u * j;
+            F32(p.b).v[drow * VOUT + col] = v[j] * rs;
+        }
+        return;
+    }
+    if (p.mode == 6u) {
+        uint total = p.p0 * 3072u;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint o = j / 3072u, q = j % 3072u;
+            uint ch = q >> 1u, ry = q & 1u;
+            uint w = 0u;
+            if (o < p.rows) {
+                uint oy = o / p.p2, ox = o % p.p2;
+                uint t0 = (oy * 2u + ry) * p.p1 + ox * 2u;
+                float f0 = float(H16(p.a + uint64_t(t0 * VE + ch) * 2ul).v[0]);
+                float f1 = float(H16(p.a + uint64_t((t0 + 1u) * VE + ch) * 2ul).v[0]);
+                w = pack16(f0, f1);
+            }
+            RwU32(p.b + uint64_t(o * 3072u + 2u * ch + ry) * 4ul).v[0] = w;
+        }
+        return;
+    }
+}

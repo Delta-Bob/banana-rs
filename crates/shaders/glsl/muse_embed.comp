@@ -1,0 +1,60 @@
+#version 460
+// Muse Glimmer text token embedding on the GPU: raw Q4_K token embedding rows (one row per workgroup)
+// -> RMS-normalized f32 x rows (D = 6656 = 26 blocks of 256 values). Each of the first 208 threads owns
+// one 32-value Q4_K sub-block, keeps its decoded values in registers, then all 256 threads reduce the sum
+// of squares and write the normalized row.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; float eps; } p;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RoV4 { uvec4 v[]; };
+
+const uint D = 6656u;
+const uint RB = 3744u; // 26 * 144-byte Q4_K blocks
+
+uint byte_of(uint w, uint i) { return (w >> (8u * i)) & 255u; }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x;
+    uint blk = tid >> 3u, sb = tid & 7u;
+    bool on = tid < 208u;
+    uint g = sb >> 1u, hi = sb & 1u;
+    vec4 v[8];
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) v[i] = vec4(0.0);
+    if (on) {
+        uint64_t row = p.src + uint64_t(tok) * RB;
+        uint64_t ba = row + uint64_t(blk) * 144ul;
+        uvec4 hdr = RoV4(ba).v[0];
+        vec2 dd = unpackHalf2x16(hdr.x);
+        uint sc0 = hdr.y, sc1 = hdr.z, sc2 = hdr.w, s, m;
+        if (sb < 4u) {
+            s = byte_of(sc0, sb) & 63u;
+            m = byte_of(sc1, sb) & 63u;
+        } else {
+            uint a = byte_of(sc2, sb - 4u);
+            s = (a & 15u) | ((byte_of(sc0, sb - 4u) >> 6) << 4);
+            m = (a >> 4u) | ((byte_of(sc1, sb - 4u) >> 6) << 4);
+        }
+        float ds = dd.x * float(s), dm = dd.y * float(m);
+        vec4 mn = vec4(-dm);
+        float d255 = ds * 255.0;
+        uint64_t qa = ba + 16ul + uint64_t(g * 32u);
+        uvec4 q0 = RoV4(qa).v[0], q1 = RoV4(qa + 16u).v[0];
+        uint w[8];
+        w[0] = q0.x; w[1] = q0.y; w[2] = q0.z; w[3] = q0.w;
+        w[4] = q1.x; w[5] = q1.y; w[6] = q1.z; w[7] = q1.w;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint x = hi == 0u ? w[i] : (w[i] >> 4u);
+            v[i] = fma(vec4(d255), unpackUnorm4x8(x & 0x0F0F0F0Fu), mn);
+            ss += dot(v[i], v[i]);
+        }
+    }
+    float r = inversesqrt(wg_sum(ss) / float(D) + p.eps);
+    if (on) {
+        uint64_t drow = p.dst + uint64_t(tok * D) * 4ul;
+        V4 ow = V4(drow);
+        [[unroll]] for (uint i = 0u; i < 8u; i++) ow.v[blk * 64u + sb * 8u + i] = v[i] * r;
+    }
+}

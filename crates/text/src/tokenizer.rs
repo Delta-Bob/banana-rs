@@ -8,6 +8,8 @@ use fancy_regex::Regex;
 
 /// Qwen3.5 / Qwen4 pre-tokenizer.
 const QWEN35_PRETOK: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Generic o200k-style (GPT-4o / Muse Glimmer) pre-tokenizer.
+const O200K_PRETOK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     /// Merge priority of a multi-byte token (lower merges first).
@@ -26,6 +28,7 @@ impl Tokenizer {
         ensure!(g.str("tokenizer.ggml.model")? == "gpt2", "only byte-level BPE vocabularies are supported");
         let pattern = match g.str("tokenizer.ggml.pre")? {
             "qwen35" | "qwen4" => QWEN35_PRETOK,
+            "inkling2" | "o200k" => O200K_PRETOK,
             other => anyhow::bail!("unknown pre-tokenizer {other}"),
         };
         // GPT-2's printable stand-ins for bytes

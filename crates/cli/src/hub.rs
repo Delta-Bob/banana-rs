@@ -44,6 +44,14 @@ pub const BUILDS: &[Build] = &[
         // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
         draft: Some("unsloth:UD-Q4_K_M"),
     },
+    Build {
+        name: "muse:Q4_K",
+        about: "Muse Glimmer 1.5 30B dense multimodal, INT4 Q4_K (14.6 GB + 1.5 GB vision)",
+        repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        files: &["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"],
+        alias: None,
+        draft: None,
+    },
 ];
 
 pub fn find(name: &str) -> Result<&'static Build> {

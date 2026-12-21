@@ -1,15 +1,17 @@
 # banana-rs
-fast qwen4-35b-a3b on rdna4. rust + vulkan.
+fast Qwen4-35B-A3B and Muse Glimmer 1.5-30B on rdna4. rust + vulkan.
 
 **~165 tok/s**, **~3,600 tok/s** prefill on with unsloth UD-Q4_K_M on a 9070 (16GB) + 32GB ram, at the full 262k context.
 
 - built for rdna4 only, so the kernels don't compromise
-- mtp speculative decoding, vision, q4r kv cache
-- `--ablate` removes refusals without touching the weights
+- mtp speculative decoding (Qwen4), vision (both models), q4r kv cache
+- `--ablate` removes refusals without touching the weights (Qwen4)
 
 ```bash
 cargo build --release
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
+# or Muse Glimmer 1.5 30B (INT4 Q4_K + vision projector)
+./target/release/banana serve -m muse:Q4_K
 ```
 
 ## vs llama.cpp
@@ -24,7 +26,9 @@ same `unsloth:UD-Q4_K_M` weights
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
 - `glslangValidator` for the shaders (`glslang` package)
 - minimum of 32GB of combined ram/vram for the unsloth quant at default settings, recommended 16GB vram + 32GB ram for best experience (~180 tok/s on my setup of said specs)
-- disk: 35 GB for `unsloth:UD-Q4_K_M`, 37 GB for `gsq:IQ3_XXS` (+0.9 GB vision)
+- disk: 35 GB for `unsloth:UD-Q4_K_M`, 37 GB for `gsq:IQ3_XXS` (+0.9 GB vision), 16.2 GB for `muse:Q4_K`
+- Muse Glimmer on a 9070 at the full 262k context: prefill ~2,190 tok/s over the first 8k, ~1,550 from 8k to 131k, ~970 from 131k to 262k; decode 33-35 tok/s throughout.
+- Muse Glimmer currently has no MTP drafting (plain decode) and supports one slot (`--parallel 1`). Its vision encoder takes the main model's scratch memory (fits on 16 GB with q4r KV at the default context); image inputs only (no video) and images are capped at 1024 merged tokens by default, matching llama.cpp.
 
 ## Build
 ```bash
@@ -52,6 +56,13 @@ cargo build --release
 | `--ablate` | off | removes refusals |
 
 `banana models` lists the models banana runs and which are downloaded.
+
+## Models
+- `unsloth:UD-Q4_K_M` - Qwen4-35B-A3B (Unsloth dynamic 4-bit + n-gram table)
+- `gsq:IQ3_XXS` - Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO 3-bit)
+- `muse:Q4_K` - Muse Glimmer 1.5 30B dense multimodal (INT4 Q4_K + `muse-glimmer-1.5` vision projector)
+
+Both architectures speak the same OpenAI/Anthropic APIs. Muse Glimmer supports chat, streaming, reasoning (`to=self`), commentary, tool calling (ATEM markup) and image inputs; its output parser stops on `<|eot|>`/`<|end_of_text|>` and extracts tool calls from `to=<tool>` messages.
 
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.

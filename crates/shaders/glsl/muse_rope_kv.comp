@@ -1,0 +1,62 @@
+#version 460
+// Muse Glimmer attention preparation: Q/K head RMS norm, local-layer RoPE, and K/V cache write.
+// One workgroup (8 warps) per token. Q is written back to qkv_gate in place; K/V go to kv_dst as
+// [4][head_bytes] per token (K h0, K h1, V h0, V h1).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "muse.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t kv_dst;
+    uint pos0; uint rope; uint fmt; float eps; float rope_base; uint pad;
+} p;
+
+vec4 apply_rope_pair(vec4 v, uint pos, uint lane, float base) {
+    // This lane owns dims 4*lane .. 4*lane+3: pairs 2*lane and 2*lane+1.
+    float l2b = log(base);
+    float i0 = float(2u * lane), i1 = float(2u * lane + 1u);
+    float a0 = float(pos) * exp(-l2b * i0 / 64.0);
+    float a1 = float(pos) * exp(-l2b * i1 / 64.0);
+    float c0 = cos(a0), s0 = sin(a0), c1 = cos(a1), s1 = sin(a1);
+    return vec4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0,
+                v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint pos = p.pos0 + t;
+    uint d0 = 4u * lane;
+
+    // Q: 32 heads, each warp handles 4 of them.
+    [[unroll]] for (uint it = 0u; it < 4u; it++) {
+        uint h = it * 8u + warp;
+        uint64_t a = p.qkv + uint64_t(t * MUSE_QKV_STRIDE + h * MUSE_HD + d0) * 4ul;
+        vec4 v = V4(a).v[0];
+        float ss = subgroupAdd(dot(v, v));
+        float r = inversesqrt(ss / float(MUSE_HD) + p.eps);
+        vec4 w = V4(p.qn + uint64_t(d0) * 4ul).v[0];
+        v = v * r * w;
+        if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
+        V4(a).v[0] = v;
+    }
+
+    // K (warps 0,1) and V (warps 2,3).
+    if (warp < 4u) {
+        uint h = warp & 1u;
+        bool is_v = warp >= 2u;
+        uint64_t a = p.qkv + uint64_t(t * MUSE_QKV_STRIDE + (is_v ? 4096u + 256u : 4096u) + h * MUSE_HD + d0) * 4ul;
+        vec4 v = V4(a).v[0];
+        if (!is_v) {
+            float ss = subgroupAdd(dot(v, v));
+            float r = inversesqrt(ss / float(MUSE_HD) + p.eps);
+            vec4 w = V4(p.kn + uint64_t(d0) * 4ul).v[0];
+            v = v * r * w;
+            if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
+        }
+        uint hb = kv_head_bytes(p.fmt);
+        uint slot = is_v ? (2u + h) : h;
+        uint64_t dst = p.kv_dst + uint64_t(t) * uint64_t(4u * hb) + uint64_t(slot * hb);
+        kv_store4(dst, p.fmt, lane, v);
+    }
+}

@@ -86,6 +86,7 @@ fn ty_id(t: GgmlType) -> Result<u32> {
         GgmlType::IQ3S => 12,
         GgmlType::IQ1M => 13,
         GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
+        GgmlType::Q4_1 => anyhow::bail!("Q4_1 matrices are not supported on the GPU"),
     })
 }
 

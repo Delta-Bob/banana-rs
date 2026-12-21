@@ -1,6 +1,8 @@
-//! The GPU engine: Qwen4 (`qwen4`), with the VRAM expert cache (`cache`) and the recording helpers it uses.
+//! The GPU engine: Qwen4 (`qwen4`) and Muse Glimmer (`muse`), with the VRAM expert cache (`cache`) and the
+//! recording helpers Qwen4 uses.
 
 mod cache;
+pub mod muse;
 pub mod qwen4;
 
 use vk::{Cmd, Pipeline, Push, Timestamps};

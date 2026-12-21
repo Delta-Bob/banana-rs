@@ -1,5 +1,5 @@
-//! `banana serve`: Qwen4 on one RX 9070 behind an HTTP server speaking the OpenAI chat completions and Anthropic
-//! messages APIs (streaming, tools, reasoning, images).
+//! `banana serve`: Qwen4 and Muse Glimmer 1.5 on one RX 9070 behind an HTTP server speaking the OpenAI chat
+//! completions and Anthropic messages APIs (streaming, tools, reasoning, images).
 
 mod api;
 mod chat;
@@ -18,7 +18,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use api::{Api, Out};
 
 #[derive(Parser)]
-#[command(name = "banana", about = "Qwen4 inference server")]
+#[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -39,6 +39,7 @@ enum Cmd {
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// Slots: requests served at once (1, 2 or 4; also -np). With more than one, decode is plain (no MTP).
+        /// Muse Glimmer currently supports one slot only.
         #[arg(long, default_value_t = 1)]
         parallel: usize,
         /// KV cache format.
@@ -56,7 +57,7 @@ enum Cmd {
         vision_off: bool,
         /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32 (e.g. a
         /// refusal subspace, for abliteration without editing the weights). Bare --ablate: the built-in refusal
-        /// subspace of the model's base model (any quant of Qwen4-35B-A3B).
+        /// subspace of the model's base model (any quant of Qwen4-35B-A3B; Qwen4 only).
         #[arg(long, num_args = 0..=1)]
         ablate: Option<Option<PathBuf>>,
     },
@@ -153,9 +154,14 @@ impl Router {
         let (s, path) = (&self.s, &self.path);
         let mmproj = find_mmproj(path).filter(|_| s.vision);
         let t0 = std::time::Instant::now();
-        eprintln!("banana: loading {}", self.build.map_or("Qwen4", |b| b.name));
+        let arch = model::gguf::Gguf::open(path)?.str("general.architecture")?.to_string();
+        let fallback: String = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf").to_string();
+        eprintln!("banana: loading {}", self.build.map_or(fallback.as_str(), |b| b.name));
         eprintln!("  file      {}", path.display());
         eprintln!("  vision    {}", mmproj.as_ref().map_or(if s.vision { "off (no mmproj found)".into() } else { "off (--vision-off)".into() }, |p| p.display().to_string()));
+        if arch != "qwen4exp" && s.ablate.is_some() {
+            anyhow::bail!("--ablate is only supported for Qwen4 models (this is {arch})");
+        }
         let rows = match &s.ablate {
             None => None,
             Some(Some(f)) => Some(std::fs::read(f).map_err(|e| anyhow::anyhow!("--ablate {}: {e}", f.display()))?),

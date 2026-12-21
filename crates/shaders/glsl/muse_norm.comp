@@ -1,0 +1,155 @@
+#version 460
+// Muse Glimmer RMS norms. D = 6656 = 13 * 512, so each of 256 threads owns 13 pairs of values.
+// mode 0: a8 = rms_norm(x[rows][D]) * wpre: int8 at out16 [padrows][D], scale per 256 columns at as8 [26][padrows]
+//         (padding rows get scale 0)
+// mode 1: out32[rows][D] = x + rms_norm(y, wpost, eps_post) * wpost;
+//         a8 = rms_norm(out32, wpre, eps_pre), as in mode 0
+// mode 2: out32[D] = rms_norm(x, wpre, eps_pre) for one row
+// mode 4: out32[rows][D] = x + rms_norm(y, wpost, eps_post) * wpost (f32 post-norm + residual)
+// mode 5: out32 = mode 4's dx, and out f32 at out16 = rms_norm(dx, wpre, eps_pre) (decode post + next pre norm)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define WG_REDUCE
+#include "common.glsl"
+#include "muse.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t x; uint64_t y; uint64_t wpost; uint64_t wpre; uint64_t out16; uint64_t out32;
+    float eps_post; float eps_pre; uint rows; uint padrows; uint mode; uint pad; uint64_t as8;
+} p;
+const uint D = 6656u;
+
+shared float qmax[8][13];
+void write_a8(uint r, uint tid, float v[26]) {
+    float mx[13];
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        mx[j] = subgroupMax(max(abs(v[2u * j]), abs(v[2u * j + 1u])));
+        if (gl_SubgroupInvocationID == 0u) qmax[gl_SubgroupID][j] = mx[j];
+    }
+    barrier();
+    uint hf = tid >> 7, g = hf * 4u;
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        float s = max(max(max(qmax[g][j], qmax[g + 1u][j]), max(qmax[g + 2u][j], qmax[g + 3u][j])) / 127.0, 1e-20);
+        if ((tid & 127u) == 0u) F32(p.as8).v[(2u * j + hf) * p.padrows + r] = s;
+        uint q = pack8(v[2u * j], v[2u * j + 1u], 1.0 / s);
+        q |= subgroupShuffleXor(q, 1u) << 16u;
+        if ((tid & 1u) == 0u) RwU32(p.out16 + uint64_t(r * D + 512u * j + 2u * tid)).v[0] = q;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, r = gl_WorkGroupID.x;
+    if (p.mode == 4u) {
+        if (r >= p.rows) return;
+        uint base = r * D;
+        float v[26], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            v[2u * j] = F32(p.y).v[base + i];
+            v[2u * j + 1u] = F32(p.y).v[base + i + 1u];
+            ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_post);
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            F32(p.out32).v[base + i] = F32(p.x).v[base + i] + v[2u * j] * rs * F32(p.wpost).v[i];
+            F32(p.out32).v[base + i + 1u] = F32(p.x).v[base + i + 1u] + v[2u * j + 1u] * rs * F32(p.wpost).v[i + 1u];
+        }
+        return;
+    }
+    if (p.mode == 5u) {
+        if (r >= p.rows) return;
+        uint base = r * D;
+        float v[26], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            v[2u * j] = F32(p.y).v[base + i];
+            v[2u * j + 1u] = F32(p.y).v[base + i + 1u];
+            ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_post);
+        float ss2 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            float a = F32(p.x).v[base + i] + v[2u * j] * rs * F32(p.wpost).v[i];
+            float b = F32(p.x).v[base + i + 1u] + v[2u * j + 1u] * rs * F32(p.wpost).v[i + 1u];
+            F32(p.out32).v[base + i] = a;
+            F32(p.out32).v[base + i + 1u] = b;
+            v[2u * j] = a;
+            v[2u * j + 1u] = b;
+            ss2 += a * a + b * b;
+        }
+        float rs2 = inversesqrt(wg_sum(ss2) / float(D) + p.eps_pre);
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            F32(p.out16).v[base + i] = v[2u * j] * rs2 * F32(p.wpre).v[i];
+            F32(p.out16).v[base + i + 1u] = v[2u * j + 1u] * rs2 * F32(p.wpre).v[i + 1u];
+        }
+        return;
+    }
+    if (p.mode == 2u) {
+        float v[26], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            v[2u * j] = F32(p.x).v[i];
+            v[2u * j + 1u] = F32(p.x).v[i + 1u];
+            ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_pre);
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            F32(p.out32).v[i] = v[2u * j] * rs * F32(p.wpre).v[i];
+            F32(p.out32).v[i + 1u] = v[2u * j + 1u] * rs * F32(p.wpre).v[i + 1u];
+        }
+        return;
+    }
+    if (r >= p.rows) {
+        if (tid < 26u) F32(p.as8).v[tid * p.padrows + r] = 0.0;
+        return;
+    }
+    uint base = r * D;
+    if (p.mode == 0u) {
+        float v[26], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            v[2u * j] = F32(p.x).v[base + i];
+            v[2u * j + 1u] = F32(p.x).v[base + i + 1u];
+            ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
+        }
+        float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_pre);
+        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+            uint i = 2u * tid + 512u * j;
+            v[2u * j] = v[2u * j] * rs * F32(p.wpre).v[i];
+            v[2u * j + 1u] = v[2u * j + 1u] * rs * F32(p.wpre).v[i + 1u];
+        }
+        write_a8(r, tid, v);
+        return;
+    }
+    // mode 1
+    float v[26], ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        uint i = 2u * tid + 512u * j;
+        v[2u * j] = F32(p.y).v[base + i];
+        v[2u * j + 1u] = F32(p.y).v[base + i + 1u];
+        ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
+    }
+    float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_post);
+    float ss2 = 0.0;
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        uint i = 2u * tid + 512u * j;
+        float a = F32(p.x).v[base + i] + v[2u * j] * rs * F32(p.wpost).v[i];
+        float b = F32(p.x).v[base + i + 1u] + v[2u * j + 1u] * rs * F32(p.wpost).v[i + 1u];
+        F32(p.out32).v[base + i] = a;
+        F32(p.out32).v[base + i + 1u] = b;
+        v[2u * j] = a;
+        v[2u * j + 1u] = b;
+        ss2 += a * a + b * b;
+    }
+    float rs2 = inversesqrt(wg_sum(ss2) / float(D) + p.eps_pre);
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        uint i = 2u * tid + 512u * j;
+        v[2u * j] = v[2u * j] * rs2 * F32(p.wpre).v[i];
+        v[2u * j + 1u] = v[2u * j + 1u] * rs2 * F32(p.wpre).v[i + 1u];
+    }
+    write_a8(r, tid, v);
+}

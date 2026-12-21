@@ -61,17 +61,6 @@ fn text_of(c: &Value) -> String {
     }
 }
 
-/// OpenAI / OpenRouter / llama.cpp effort names -> the template's.
-fn effort_name(e: &str) -> Option<String> {
-    Some(match e {
-        "none" | "off" | "disabled" => "off",
-        "minimal" | "low" => "low",
-        "medium" | "high" => "high",
-        "xhigh" | "max" => "xhigh",
-        _ => return None,
-    }.into())
-}
-
 fn sampling(b: &Value, d: Sampling) -> Sampling {
     let f = |k: &str, d: f32| b[k].as_f64().map_or(d, |v| v as f32);
     Sampling {
@@ -117,8 +106,8 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
             let kw = &b["chat_template_kwargs"];
             effort = kw["reasoning_effort"].as_str().map(String::from)
                 .or_else(|| (kw["enable_thinking"] == false).then(|| "off".into()))
-                .or_else(|| b["reasoning_effort"].as_str().and_then(effort_name))
-                .or_else(|| b["reasoning"]["effort"].as_str().and_then(effort_name));
+                .or_else(|| b["reasoning_effort"].as_str().and_then(|e| m.effort_name(e)))
+                .or_else(|| b["reasoning"]["effort"].as_str().and_then(|e| m.effort_name(e)));
         }
         Api::Anthropic => {
             let sys = text_of(&b["system"]);
@@ -172,7 +161,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
                     4097..=16384 => "high",
                     _ => "xhigh",
                 }.into()),
-                _ => b["output_config"]["effort"].as_str().and_then(effort_name),
+                _ => b["output_config"]["effort"].as_str().and_then(|e| m.effort_name(e)),
             };
         }
     }

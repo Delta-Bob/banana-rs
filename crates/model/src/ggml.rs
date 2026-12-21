@@ -5,6 +5,7 @@
 
 use anyhow::{Result, bail};
 
+use crate::gguf::Tensor;
 use crate::quant::{bf16_to_f32, f16_to_f32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,6 +13,7 @@ pub enum GgmlType {
     F32,
     F16,
     BF16,
+    Q4_1,
     Q8_0,
     Q4K,
     Q5K,
@@ -31,6 +33,7 @@ impl GgmlType {
         Ok(match id {
             0 => Self::F32,
             1 => Self::F16,
+            3 => Self::Q4_1,
             8 => Self::Q8_0,
             12 => Self::Q4K,
             13 => Self::Q5K,
@@ -52,7 +55,7 @@ impl GgmlType {
     pub fn block_len(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q8_0 | Self::IQ4NL => 32,
+            Self::Q4_1 | Self::Q8_0 | Self::IQ4NL => 32,
             _ => 256,
         }
     }
@@ -61,6 +64,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
+            Self::Q4_1 => 20,
             Self::Q8_0 => 34,
             Self::IQ4NL => 18,
             Self::Q4K => 144,
@@ -121,6 +125,13 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], out: &mut [f32]) {
             GgmlType::F32 => o[0] = f32::from_le_bytes(b.try_into().unwrap()),
             GgmlType::F16 => o[0] = h(b, 0),
             GgmlType::BF16 => o[0] = bf16_to_f32(u16::from_le_bytes([b[0], b[1]])),
+            GgmlType::Q4_1 => {
+                let (d, m) = (h(b, 0), h(b, 2));
+                for j in 0..16 {
+                    o[j] = d * (b[4 + j] & 0xF) as f32 + m;
+                    o[j + 16] = d * (b[4 + j] >> 4) as f32 + m;
+                }
+            }
             GgmlType::Q8_0 => {
                 let d = h(b, 0);
                 for (x, &q) in o.iter_mut().zip(&b[2..]) {
@@ -282,6 +293,22 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], out: &mut [f32]) {
             }
         }
     }
+}
+
+/// Row `r` of a matrix as f32.
+pub fn row(t: &Tensor, r: usize, out: &mut [f32]) {
+    let rb = t.ty.row_bytes(t.cols());
+    dequant_row(t.ty, &t.data[r * rb..(r + 1) * rb], out);
+}
+
+/// All values of a (small) tensor as f32.
+pub fn to_f32(t: &Tensor) -> Vec<f32> {
+    let mut out = vec![0f32; t.rows() * t.cols()];
+    let rb = t.ty.row_bytes(t.cols());
+    for (o, r) in out.chunks_exact_mut(t.cols()).zip(t.data.chunks_exact(rb)) {
+        dequant_row(t.ty, r, o);
+    }
+    out
 }
 
 /// The 6-bit scale and min of sub-block `j` of a Q4_K / Q5_K block.

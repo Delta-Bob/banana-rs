@@ -10,9 +10,9 @@
 layout(constant_id = 0) const uint TY = 0u;
 const uint T_F32 = 0u, T_F16 = 1u, T_BF16 = 2u, T_Q8_0 = 3u, T_Q4K = 4u, T_Q5K = 5u, T_Q6K = 6u, T_IQ4XS = 7u;
 // codebook types (experts only): blocks of 256 as stored, only 2-byte aligned
-const uint T_IQ2XXS = 8u, T_IQ2XS = 9u, T_IQ2S = 10u, T_IQ3XXS = 11u, T_IQ3S = 12u, T_IQ1M = 13u;
-const uint BLK_BYTES[14] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 112u, 56u);
-const uint BLK_LEN[14] = uint[](1u, 1u, 1u, 32u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u);
+const uint T_IQ2XXS = 8u, T_IQ2XS = 9u, T_IQ2S = 10u, T_IQ3XXS = 11u, T_IQ3S = 12u, T_IQ1M = 13u, T_Q4_1 = 14u;
+const uint BLK_BYTES[15] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 112u, 56u, 20u);
+const uint BLK_LEN[15] = uint[](1u, 1u, 1u, 32u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 32u);
 // the IQ4_NL values -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113, as signed bytes 4 to a word (an
 // array indexed at run time would live in slow scratch memory)
 float iq4nl(uint q) {
@@ -230,6 +230,28 @@ void dotn(uint64_t row, uint t, uint x0, uint xst, uint nt, inout float acc[NTD]
             float d = b == 0u ? lo16(wd[0]) : hi16(wd[8]);
             [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += d * s[u];
         }
+    } else if (TY == T_Q4_1) {
+        // A task is 64 values = two 20-byte blocks (32 values each), 4 words of packed nibbles after (d, m).
+        [[unroll]] for (uint b = 0u; b < 2u; b++) {
+            RoU32 r0 = RoU32(row + uint64_t(20u * (2u * t + b)));
+            uint hd = r0.v[0];
+            float d = lo16(hd), m = hi16(hd);
+            float s[NTD], sx[NTD];
+            [[unroll]] for (uint u = 0u; u < NTD; u++) { s[u] = 0.0; sx[u] = 0.0; }
+            [[unroll]] for (uint w = 0u; w < 4u; w++) {
+                uint q = r0.v[1u + w];
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    uint by = byte_of(q, c), l = 4u * w + c;
+                    float ql = float(by & 15u), qh = float(by >> 4u);
+                    [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) {
+                        float xa = XL(u, 32u * b + l), xb = XL(u, 32u * b + l + 16u);
+                        s[u] += ql * xa + qh * xb;
+                        sx[u] += xa + xb;
+                    }
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += d * s[u] + m * sx[u];
+        }
     } else if (TY == T_Q4K || TY == T_Q5K) {
         uint j = t & 3u;
         RoV4 b4 = RoV4(row + uint64_t((t >> 2u) * (TY == T_Q4K ? 144u : 176u)));
@@ -388,6 +410,20 @@ void decode8(uint64_t row, uint k, out float v[8]) {
         }
         vec4 a = i8x4(w0) * d, b = i8x4(w1) * d;
         v = float[](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    } else if (TY == T_Q4_1) {
+        // 20-byte blocks: (d, m), then 16 bytes qs: value i<16 = low nibble of qs[i], i>=16 = high nibble.
+        uint blk = k >> 5, w = k & 31u;
+        RoU32 r0 = RoU32(row + uint64_t(20u * blk));
+        uint hd = r0.v[0];
+        float d = lo16(hd), m = hi16(hd);
+        // k is a multiple of 8, so w is 0, 8, 16 or 24: bytes (w & 15) .. +7, low nibble if w < 16
+        uint o = (w & 15u) >> 2;
+        uint q0 = r0.v[1u + o], q1 = r0.v[2u + o];
+        bool lo = w < 16u;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint by = i < 4u ? byte_of(q0, i) : byte_of(q1, i - 4u);
+            v[i] = d * float(lo ? (by & 15u) : (by >> 4u)) + m;
+        }
     } else if (TY == T_Q4K || TY == T_Q5K) {
         uint o = (k >> 8) * (TY == T_Q4K ? 36u : 44u), w = k & 255u, j = w >> 6, hi = (w >> 5) & 1u, l0 = w & 31u;
         uint sb = 2u * j + hi, s, m;

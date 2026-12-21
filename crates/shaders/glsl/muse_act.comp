@@ -1,0 +1,48 @@
+#version 460
+// Muse Glimmer elementwise epilogues.
+// mode 1: int8 [padrows][19968] = silu(gate) * up from gate_up f16 [rows][39936], scale per 256 columns at in1
+//         [78][padrows] (rows past `rows` get scale 0)
+// mode 3: out f32 [rows][19968] = silu(gate) * up (decode)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "muse.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t in0; uint64_t in1; uint64_t dst;
+    uint rows; uint padrows; uint mode; uint pad;
+} p;
+
+shared float qmax[8];
+float silu(float v) { return v / (1.0 + exp(-v)); }
+
+void main() {
+    if (p.mode == 1u) {
+        // a workgroup makes 512 values of a row: 2 scales
+        uint tid = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x, r = wg / 39u, cb = (wg % 39u) * 512u, hf = tid >> 7;
+        uint sat = (cb / 256u + hf) * p.padrows + r;
+        if (r >= p.rows) {
+            if ((tid & 127u) == 0u) F32(p.in1).v[sat] = 0.0;
+            return;
+        }
+        uint c = cb + 2u * tid, bi = r * 39936u + c;
+        vec2 x = unpackHalf2x16(RwU32(p.in0 + uint64_t(bi * 2u)).v[0]), u = unpackHalf2x16(RwU32(p.in0 + uint64_t(bi * 2u + 39936u)).v[0]);
+        float a = silu(x.x) * u.x, b = silu(x.y) * u.y;
+        float m = subgroupMax(max(abs(a), abs(b)));
+        if (gl_SubgroupInvocationID == 0u) qmax[gl_SubgroupID] = m;
+        barrier();
+        uint g = hf * 4u;
+        float s = max(max(max(qmax[g], qmax[g + 1u]), max(qmax[g + 2u], qmax[g + 3u])) / 127.0, 1e-20);
+        if ((tid & 127u) == 0u) F32(p.in1).v[sat] = s;
+        uint q = pack8(a, b, 1.0 / s);
+        q |= subgroupShuffleXor(q, 1u) << 16u;
+        if ((tid & 1u) == 0u) RwU32(p.dst + uint64_t(r * 19968u + c)).v[0] = q;
+    } else if (p.mode == 3u) {
+        uint total = p.rows * 19968u;
+        for (uint j = gl_GlobalInvocationID.x; j < total; j += gl_NumWorkGroups.x * 256u) {
+            uint r = j / 19968u, c = j % 19968u;
+            uint bi = r * 39936u + c;
+            F32(p.dst + uint64_t(j) * 4ul).v[0] = silu(F32(p.in0).v[bi]) * F32(p.in0).v[bi + 19968u];
+        }
+    }
+}

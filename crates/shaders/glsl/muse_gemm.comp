@@ -1,0 +1,117 @@
+#version 460
+// Muse Glimmer prefill GEMM: y [m][ldy] (f32, or f16 with p.f16) = a [m][k] * W^T, on int8 matrix units. a is int8 with a scale per row
+// and 256 columns (as [k / 256][m] f32); W [n][k] is Q4_K, requantized on the fly to int8 with a scale per 256-block.
+// Workgroup 256 rows x 128 columns, 16 waves as 4 (rows) x 4 (cols), each 64 x 32. Per 64-wide k step the loads of the
+// next step are issued before this step's products; the shared tiles are double buffered (one barrier per step).
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "q4.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t as; uint64_t w; uint64_t y; uint n; uint k; uint ldy; uint m; uint f16; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
+const uint ST = 9u;   // 8-byte units per 64-byte row: odd, so the 16 rows of a fragment hit distinct LDS banks
+shared uvec2 As[2][256 * ST];
+shared uvec2 Bs[2][128 * ST];
+shared float sas[2][256], sws[2][128];
+
+// Block header -> per 32-value sub-block a fixed point (8.8) scale and offset, and the block's int8 scale. The four
+// threads of a row each unpack two sub-blocks and swap results.
+float requant(uvec4 h, uint bh, out uint sm[8]) {
+    uint c0 = h.y >> (8u * bh), c1 = h.z >> (8u * bh), c = h.w >> (8u * bh);
+    float d = lo16(h.x), dm = hi16(h.x);
+    vec2 s = d * vec2(float(c0 & 63u), float((c & 15u) | ((c0 >> 2) & 48u)));
+    vec2 o = dm * vec2(float(c1 & 63u), float(((c >> 4) & 15u) | ((c1 >> 2) & 48u)));
+    vec2 e = abs(fma(s, vec2(15.0), -o)), ao = abs(o);
+    float mx = max(max(e.x, e.y), max(max(ao.x, ao.y), 1e-20));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    float inv = 32512.0 / mx;
+    uvec2 v = uvec2(fma(s, vec2(inv), vec2(0.5))) | (uvec2(fma(o, vec2(-inv), vec2(32896.5))) << 16);
+    uvec2 v1 = subgroupShuffleXor(v, 1u), v2 = subgroupShuffleXor(v, 2u), v3 = subgroupShuffleXor(v, 3u);
+    bool b0 = (bh & 1u) != 0u, b1 = (bh & 2u) != 0u;
+    uvec2 a0 = b0 ? v1 : v, a1 = b0 ? v : v1, a2 = b0 ? v3 : v2, a3 = b0 ? v2 : v3;
+    uvec2 q0 = b1 ? a2 : a0, q1 = b1 ? a3 : a1, q2 = b1 ? a0 : a2, q3 = b1 ? a1 : a3;
+    sm[0] = q0.x; sm[1] = q1.x; sm[2] = q2.x; sm[3] = q3.x; sm[4] = q0.y; sm[5] = q1.y; sm[6] = q2.y; sm[7] = q3.y;
+    return mx * (1.0 / 127.0);
+}
+// 4 weights (a nibble per byte) -> int8
+uint dq(uint q, uint sm) {
+    uint s = sm & 0x1FFFu, o = (sm >> 16) * 0x10001u;
+    uint e = (q & 0x000F000Fu) * s + o, d = ((q >> 8) & 0x000F000Fu) * s + o;
+    return (((e >> 8) & 0x00FF00FFu) | (d & 0xFF00FF00u)) ^ 0x80808080u;
+}
+
+#define ACC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+// loads at a uniform base + per-thread 32-bit offset
+#define GA(o) RoVec4(p.a + uint64_t(o) + uint64_t(ao)).v[0]
+#define GH(o) RoV4(p.w + uint64_t(o) + uint64_t(wo)).v[0]
+#define GQ(o) RoV2(p.w + uint64_t(o) + uint64_t(wq)).v[0]
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint n0 = gl_WorkGroupID.x * 128u, m0 = gl_WorkGroupID.y * 256u;
+    uint wr = (sg >> 2) * 64u, wc = (sg & 3u) * 32u;
+    uint ar = tid >> 1, ah = tid & 1u, br = tid >> 2, bh = tid & 3u;
+    uint ao = (m0 + ar) * p.k + 16u * ah;
+    uint wo = (n0 + br) * (p.k / 256u * 144u);
+    uint wq = wo + 8u * bh, so = (m0 + ar) * 4u;
+    ACF f[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) f[i] = ACF(0.0);
+    uint nb = p.k >> 8;
+    uvec4 a0 = GA(0u), a1 = GA(32u), hdr = GH(0u);
+    uvec2 q = GQ(16u);
+    float sa = F32(p.as).v[m0 + ar];
+    uint buf = 0u;
+    for (uint b = 0u; b < nb; b++) {
+        uint sm[8];
+        float sw = requant(hdr, bh, sm);
+        uint bb = b & 1u;
+        if (ah == 0u) sas[bb][ar] = sa;
+        if (bh == 0u) sws[bb][br] = sw;
+        ACC c[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = ACC(0);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint ai = ar * ST + 2u * ah;
+            As[buf][ai] = a0.xy; As[buf][ai + 1u] = a0.zw; As[buf][ai + 4u] = a1.xy; As[buf][ai + 5u] = a1.zw;
+            uvec2 lo = uvec2(dq(q.x, sm[2u * j]), dq(q.y, sm[2u * j]));
+            uvec2 hi = uvec2(dq(q.x >> 4, sm[2u * j + 1u]), dq(q.y >> 4, sm[2u * j + 1u]));
+            Bs[buf][br * ST + bh] = lo; Bs[buf][br * ST + bh + 4u] = hi;
+            // the next step's loads
+            if (j < 3u) {
+                a0 = GA(256u * b + 64u * j + 64u); a1 = GA(256u * b + 64u * j + 96u);
+                q = GQ(b * 144u + 48u + 32u * j);
+            } else if (b + 1u < nb) {
+                a0 = GA(256u * b + 256u); a1 = GA(256u * b + 288u);
+                hdr = GH(b * 144u + 144u);
+                q = GQ(b * 144u + 160u);
+                sa = F32(p.as + uint64_t((b + 1u) * p.m * 4u) + uint64_t(so)).v[0];
+            }
+            barrier();
+            [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) coopMatLoad(ma[i], As[buf], (wr + 16u * i) * ST + 2u * kk, ST, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint i = 0u; i < 2u; i++) coopMatLoad(mb[i], Bs[buf], (wc + 16u * i) * ST + 2u * kk, ST, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = coopMatMulAdd(ma[i >> 1], mb[i & 1u], c[i]);
+            }
+            buf ^= 1u;
+        }
+        // this block's scales are overwritten two blocks later (4 barriers away)
+        [[unroll]] for (uint u = 0u; u < 2u; u++) {
+            float s = sws[bb][wc + 16u * u + (lane & 15u)];
+            [[unroll]] for (uint t = 0u; t < 4u; t++)
+                [[unroll]] for (uint i = 0u; i < 8u; i++)
+                    f[2u * t + u][i] = fma(float(c[2u * t + u][i]), s * sas[bb][wr + 16u * t + (lane >> 4) * 8u + i], f[2u * t + u][i]);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint row = m0 + wr + 16u * (i >> 1), col = n0 + wc + 16u * (i & 1u);
+        if (p.f16 != 0u) coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(f[i]), F16(p.y).v, row * p.ldy + col, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+        else coopMatStore(f[i], F32(p.y).v, row * p.ldy + col, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
