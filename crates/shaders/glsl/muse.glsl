@@ -7,6 +7,8 @@ const uint MUSE_KV_HEADS = 2u;
 const uint MUSE_HQ = 4096u;
 const uint MUSE_QKV_STRIDE = 8704u;
 const uint MUSE_GATE_OFF = 4608u;
+// slots of a local layer's KV ring: the 2048 window plus the tokens a rejected draft may have overwritten
+const uint MUSE_RING = 2112u;
 
 const uint MKV_F16 = 0u;
 const uint MKV_Q8 = 1u;

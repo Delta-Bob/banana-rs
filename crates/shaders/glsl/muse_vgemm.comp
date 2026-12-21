@@ -1,0 +1,90 @@
+#version 460
+// Muse Glimmer decode GEMM: y [16][ldy] = a [16][k] * W^T for up to 16 tokens, on int8 matrix units. The weights are
+// read once whatever the token count, and that read is what bounds it. Formats and flags as in muse_gemm; BITS 8:
+// W is int8 [n][k] instead of 4-bit codes. Workgroup 16 rows x 256 columns, a wave per 32 columns. Per 64-wide k step
+// the loads of the next step are issued before this step's products; the shared tiles are double buffered.
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "muse_gemm.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BITS = 4u;
+shared uvec2 As[2][16 * ST];
+shared uvec2 Bs[2][256 * ST];
+shared vec2 sas[2][16], sws[2][256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint n0 = gl_WorkGroupID.x * 256u, wc = sg * 32u, nb = p.k >> 8, steps = p.k >> 6;
+    bool la = tid < 32u;   // these threads also load a: row ar, half ah of every 32 bytes
+    uint ar = (tid & 31u) >> 1, ah = tid & 1u, sb = BITS * 8u;
+    uint64_t aa = p.a + uint64_t(ar * p.k + 16u * ah);
+    uint64_t wa = p.w + uint64_t(n0 + tid) * uint64_t(p.k / 8u * BITS), ha = p.h + uint64_t(((n0 + tid) * nb) * 4u);
+    ACF f[2];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        f[i] = ACF(0.0);
+        if ((p.flags & F_ADD) != 0u) coopMatLoad(f[i], F32(p.y).v, n0 + wc + 16u * i, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    uvec4 a0, a1, q[4];
+#define LOAD(s) { if (la) { a0 = RoVec4(aa + uint64_t(64u * (s))).v[0]; a1 = RoVec4(aa + uint64_t(64u * (s) + 32u)).v[0]; } \
+        [[unroll]] for (uint i = 0u; i < BITS / 2u; i++) q[i] = RoVec4(wa + uint64_t(sb * (s) + 16u * i)).v[0]; }
+    LOAD(0u)
+    uint hdr = RwU32(ha).v[0];
+    float sa = la ? F32(p.as).v[ar] : 0.0;
+    uint buf = 0u;
+    for (uint b = 0u; b < nb; b++) {
+        uint bb = b & 1u;
+        sws[bb][tid] = unpackHalf2x16(hdr);
+        ACC c[2];
+        [[unroll]] for (uint i = 0u; i < 2u; i++) c[i] = ACC(0);
+        int sum = 0;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (la) {
+                uint ai = ar * ST + 2u * ah;
+                As[buf][ai] = a0.xy; As[buf][ai + 1u] = a0.zw; As[buf][ai + 4u] = a1.xy; As[buf][ai + 5u] = a1.zw;
+                sum += bytesum(a0) + bytesum(a1);
+                if (j == 3u) {
+                    int s = sum + subgroupShuffleXor(sum, 1u);
+                    if (ah == 0u) sas[bb][ar] = vec2(sa, sa * float(s));
+                }
+            }
+            uint bi = tid * ST;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uvec4 v = BITS == 8u ? q[i] : (q[i & 1u] >> (i < 2u ? 0u : 4u)) & 0x0F0F0F0Fu;
+                Bs[buf][bi + 2u * i] = v.xy; Bs[buf][bi + 2u * i + 1u] = v.zw;
+            }
+            uint s = 4u * b + j + 1u;
+            if (s < steps) LOAD(s)
+            if (j == 3u && b + 1u < nb) {
+                hdr = RwU32(ha).v[b + 1u];
+                if (la) sa = F32(p.as).v[(b + 1u) * p.m + ar];
+            }
+            barrier();
+            [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+                IA ma;
+                coopMatLoad(ma, As[buf], 2u * kk, ST, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                    IB mb;
+                    coopMatLoad(mb, Bs[buf], (wc + 16u * i) * ST + 2u * kk, ST, gl_CooperativeMatrixLayoutColumnMajor);
+                    c[i] = coopMatMulAdd(ma, mb, c[i]);
+                }
+            }
+            buf ^= 1u;
+        }
+        // this block's scales are overwritten two blocks later (4 barriers away)
+        [[unroll]] for (uint u = 0u; u < 2u; u++) {
+            vec2 w = sws[bb][wc + 16u * u + (lane & 15u)];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                vec2 s = sas[bb][(lane >> 4) * 8u + i];
+                f[u][i] += w.x * s.x * float(c[u][i]) - w.y * s.y;
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; i++) put(f[i], n0 + wc + 16u * i);
+}

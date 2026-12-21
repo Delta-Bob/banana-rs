@@ -1,7 +1,7 @@
 #version 460
-// Merge split-K prefill attention partials and apply act0 in one pass: part [splits][T][32][128] f32
+// Merge split-K attention partials (up to 48 splits) and apply act0 in one pass: part [splits][T][32][128] f32
 // (unnormalized) and part_ml [splits][T][32][2] (max, sum in log2 domain) -> int8 [padrows][4096] =
-// attn_out * sigmoid(qkv gate columns 4608..8703), scale per 256 columns at as8 [16][padrows] (0 for padding rows).
+// attn_out (* sigmoid(qkv gate columns 4608..8703) if `gate`), scale per 256 columns at as8 [16][padrows] (0 for padding rows).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
@@ -9,9 +9,10 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t part; uint64_t part_ml; uint64_t qkv; uint64_t dst;
-    uint splits; uint t; uint padrows; uint pad; uint64_t as8;
+    uint splits; uint t; uint padrows; uint gate; uint64_t as8;
 } p;
-shared float sw[8][32], qmax[8][4];
+shared vec2 ml[48][32];
+shared float qmax[8][4];
 
 void main() {
     uint tok = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
@@ -20,23 +21,14 @@ void main() {
         return;
     }
     if (tid < 32u) {
-        float ms[8], ls[8];
-        float M = -1e30;
-        [[unroll]] for (uint s = 0u; s < 8u; s++) {
-            ms[s] = -1e30; ls[s] = 0.0;
-            if (s < p.splits) {
-                uint idx = (s * p.t + tok) * 64u + tid * 2u;
-                ms[s] = F32(p.part_ml).v[idx];
-                ls[s] = F32(p.part_ml).v[idx + 1u];
-                if (ls[s] > 0.0) M = max(M, ms[s]);
-            }
+        float M = -1e30, L = 0.0;
+        for (uint s = 0u; s < p.splits; s++) {
+            uint idx = (s * p.t + tok) * 64u + tid * 2u;
+            ml[s][tid] = vec2(F32(p.part_ml).v[idx], F32(p.part_ml).v[idx + 1u]);
+            if (ml[s][tid].y > 0.0) M = max(M, ml[s][tid].x);
         }
-        float L = 0.0;
-        [[unroll]] for (uint s = 0u; s < 8u; s++) if (ls[s] > 0.0) L += exp2(ms[s] - M) * ls[s];
-        float inv = L > 0.0 ? 1.0 / L : 0.0;
-        [[unroll]] for (uint s = 0u; s < 8u; s++) {
-            sw[s][tid] = s < p.splits && ls[s] > 0.0 ? exp2(ms[s] - M) * inv : 0.0;
-        }
+        for (uint s = 0u; s < p.splits; s++) L += exp2(ml[s][tid].x - M) * ml[s][tid].y;
+        for (uint s = 0u; s < p.splits; s++) ml[s][tid].x = exp2(ml[s][tid].x - M) / L;
     }
     barrier();
     V4 part = V4(p.part), q = V4(p.qkv);
@@ -45,11 +37,8 @@ void main() {
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
         uint j = tid + k * 256u, head = j >> 5u;
         vec4 a = vec4(0.0);
-        [[unroll]] for (uint s = 0u; s < 8u; s++) {
-            if (s < p.splits) a += sw[s][head] * part.v[(s * p.t + tok) * 1024u + j];
-        }
-        vec4 g = q.v[gate_row + j];
-        a *= vec4(1.0) / (vec4(1.0) + exp(-g));
+        for (uint s = 0u; s < p.splits; s++) a += ml[s][head].x * part.v[(s * p.t + tok) * 1024u + j];
+        if (p.gate != 0u) a /= vec4(1.0) + exp(-q.v[gate_row + j]);
         o[k] = a;
         float m = subgroupMax(max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))));
         if (gl_SubgroupInvocationID == 0u) qmax[gl_SubgroupID][k] = m;

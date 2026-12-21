@@ -190,3 +190,93 @@ impl Weights {
         Ok(())
     }
 }
+
+pub struct DraftLayer {
+    pub attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub o: Tensor,
+    pub ffn_gate: Tensor,
+    pub ffn_up: Tensor,
+    pub ffn_down: Tensor,
+    /// The dynamic convolutions around attention and the FFN: `[side][tap][n_embd]`, and the projection that makes
+    /// `[side][tap][n_embd / 16]` more per token.
+    pub conv: [(Vec<f32>, Tensor); 2],
+}
+
+/// Muse Glimmer's DFlash-2 drafter: from the target's residuals at `taps` it proposes a block of 15 tokens at once,
+/// 16 candidates each, with low-rank scores that link neighbouring positions. It shares the target's embeddings and head.
+pub struct Drafter {
+    pub gguf: Gguf,
+    /// The target layers whose input residuals it reads.
+    pub taps: Vec<usize>,
+    pub mask: u32,
+    pub eps: f32,
+    pub rope_base: f32,
+    /// `[5 n_embd, n_embd]`: the tapped residuals to the drafter's context features, normed by `ctx_norm`.
+    pub fc: Tensor,
+    pub ctx_norm: Vec<f32>,
+    pub layers: Vec<DraftLayer>,
+    pub output_norm: Vec<f32>,
+    pub sel_hidden: Tensor,
+    pub sel_prev: Tensor,
+    pub sel_next: Tensor,
+}
+
+impl Drafter {
+    pub fn load(path: impl AsRef<Path>, c: &Config) -> Result<Self> {
+        let g = Gguf::open(path)?;
+        ensure!(g.str("general.architecture")? == "dflash", "not a DFlash drafter");
+        for (k, want) in [
+            ("block_count", 5), ("embedding_length", c.n_embd), ("feed_forward_length", c.n_ff), ("attention.head_count", 32),
+            ("attention.head_count_kv", 8), ("attention.key_length", 128), ("attention.sliding_window", 2048), ("block_size", 16),
+            ("conv_kernel_size", 2), ("conv_group_size", 16), ("selector_rank", 256), ("selector_top_k", 16),
+        ] {
+            let v = g.usize(&format!("dflash.{k}"))?;
+            ensure!(v == want, "drafter {k} is {v}, expected {want}");
+        }
+        let t = |n: &str| g.get(n).cloned();
+        let f = |n: &str| Ok::<_, anyhow::Error>(to_f32(g.get(n)?));
+        let layers = (0..5).map(|i| {
+            let w = |s: &str| format!("blk.{i}.{s}");
+            Ok(DraftLayer {
+                attn_norm: f(&w("attn_norm.weight"))?,
+                ffn_norm: f(&w("ffn_norm.weight"))?,
+                q_norm: f(&w("attn_q_norm.weight"))?,
+                k_norm: f(&w("attn_k_norm.weight"))?,
+                q: t(&w("attn_q.weight"))?,
+                k: t(&w("attn_k.weight"))?,
+                v: t(&w("attn_v.weight"))?,
+                o: t(&w("attn_output.weight"))?,
+                ffn_gate: t(&w("ffn_gate.weight"))?,
+                ffn_up: t(&w("ffn_up.weight"))?,
+                ffn_down: t(&w("ffn_down.weight"))?,
+                conv: [
+                    (f(&w("attn_conv_base"))?, t(&w("attn_conv_proj.weight"))?),
+                    (f(&w("ffn_conv_base"))?, t(&w("ffn_conv_proj.weight"))?),
+                ],
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let d = Self {
+            taps: g.u64s("dflash.target_layers")?.iter().map(|&l| l as usize).collect(),
+            mask: g.u64("tokenizer.ggml.mask_token_id")? as u32,
+            eps: g.f32("dflash.attention.layer_norm_rms_epsilon")?,
+            rope_base: g.f32("dflash.rope.freq_base")?,
+            fc: t("fc.weight")?,
+            ctx_norm: f("enc.output_norm.weight")?,
+            layers,
+            output_norm: f("output_norm.weight")?,
+            sel_hidden: t("selector_hidden.weight")?,
+            sel_prev: t("selector_predecessor.weight")?,
+            sel_next: t("selector_successor.weight")?,
+            gguf: g,
+        };
+        ensure!(d.taps.len() == 5 && d.taps.iter().all(|&l| l > 0 && l < c.n_layer), "drafter taps {:?}", d.taps);
+        ensure!(d.fc.cols() == 5 * c.n_embd && d.sel_prev.rows() == c.n_vocab && d.sel_next.rows() == c.n_vocab, "drafter shapes");
+        Ok(d)
+    }
+}

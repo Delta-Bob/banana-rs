@@ -32,7 +32,7 @@ shared uvec4 sh[PS + WV * PW];
 
 uint64_t kv_addr(uint kp, uint stride) {
     if (p.local == 0u) return p.kv_new + uint64_t(kp * stride);
-    if (kp < p.pos0) return p.kv_ring + uint64_t((kp % p.window) * stride);
+    if (kp < p.pos0) return p.kv_ring + uint64_t((kp % MUSE_RING) * stride);
     return p.kv_new + uint64_t((kp - p.pos0) * stride);
 }
 

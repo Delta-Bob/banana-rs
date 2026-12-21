@@ -1,0 +1,38 @@
+#version 460
+// DFlash-2 two-tap dynamic convolution over the block, a workgroup per token t:
+//   conv(v)[t][c] = (base[0][c] + dyn[t][0][g]) v[t][c] + (base[1][c] + dyn[t][1][g]) v[t - 1][c],  g = c / 16, v[-1] = 0
+// side 0: a8 = conv(rms_norm(x) * w): int8 at out8 [16][D], scale per 256 columns at as8 [26][16] (a sublayer's input)
+// side 1: x += conv(y) (its output)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define WG_REDUCE
+#include "common.glsl"
+#include "muse.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t x; uint64_t y; uint64_t w; uint64_t base; uint64_t dyn; uint64_t out8; uint64_t as8; float eps; uint side;
+} p;
+const uint D = 6656u, GR = D / 16u, DYN = 1792u;   // DYN: row stride of dyn
+#include "muse_a8.glsl"
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x;
+    F32 src = F32(p.side == 0u ? p.x : p.y);
+    float v[26], u[26], sv = 0.0, su = 0.0;
+    [[unroll]] for (uint j = 0u; j < 26u; j++) {
+        uint c = 2u * tid + 512u * (j >> 1) + (j & 1u);
+        v[j] = src.v[t * D + c];
+        u[j] = t == 0u ? 0.0 : src.v[(t - 1u) * D + c];
+        sv += v[j] * v[j]; su += u[j] * u[j];
+    }
+    float rv = 1.0, ru = 1.0;
+    if (p.side == 0u) { rv = inversesqrt(wg_sum(sv) / float(D) + p.eps); ru = inversesqrt(wg_sum(su) / float(D) + p.eps); }
+    F32 base = F32(p.base + uint64_t(p.side * 2u * D * 4u)), dy = F32(p.dyn + uint64_t((t * DYN + p.side * 2u * GR) * 4u));
+    [[unroll]] for (uint j = 0u; j < 26u; j++) {
+        uint c = 2u * tid + 512u * (j >> 1) + (j & 1u), g = c >> 4;
+        float w = p.side == 0u ? F32(p.w).v[c] : 1.0;
+        v[j] = w * ((base.v[c] + dy.v[g]) * rv * v[j] + (base.v[D + c] + dy.v[GR + g]) * ru * u[j]);
+        if (p.side != 0u) F32(p.x).v[t * D + c] += v[j];
+    }
+    if (p.side == 0u) write_a8(t, tid, v, p.out8, p.as8, 16u);
+}
