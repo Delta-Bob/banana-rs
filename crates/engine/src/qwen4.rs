@@ -86,6 +86,7 @@ fn ty_id(t: GgmlType) -> Result<u32> {
         GgmlType::IQ3S => 12,
         GgmlType::IQ1M => 13,
         GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
+        GgmlType::Q4_1 => anyhow::bail!("Q4_1 matrices are not supported on the GPU"),
     })
 }
 
@@ -374,16 +375,6 @@ struct DecodeLane {
     kv_offset: u64,
 }
 
-static ABLATION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
-
-/// Directions of the residual stream for engines loaded from now on to remove: 1 to 4 orthonormal rows of 2048
-/// f32 (None: none). They are projected out of the streams after every write to them, the same as removing them
-/// from every weight that writes to the streams and from the embeddings (abliteration), without editing the
-/// quantized weights.
-pub fn set_ablation(rows: Option<Vec<u8>>) {
-    *ABLATION.lock().unwrap() = rows;
-}
-
 pub struct Engine {
     ctx: Arc<Context>,
     ple_ev: Arc<HostEvent>,
@@ -541,7 +532,7 @@ impl Engine {
         };
         let zero = pk.put(&[0u8; 4 * D]); // also the u32 expert id 0
         let one = pk.f32(&[1.0]);
-        let ablate = match ABLATION.lock().unwrap().as_deref() {
+        let ablate = match crate::ABLATION.lock().unwrap().as_deref() {
             Some(b) => {
                 let k = b.len() / (4 * D);
                 ensure!(b.len() % (4 * D) == 0 && (1..=4).contains(&k), "ablation: want 1 to 4 rows of {D} f32");

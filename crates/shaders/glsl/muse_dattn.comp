@@ -1,0 +1,107 @@
+#version 460
+// DFlash-2 drafter attention on the matrix units, split-K: workgroup = one wave = (KV head kh, 4 of the 16 block tokens,
+// split of the key range), its 16 rows are those tokens' 4 query heads on kh. Keys are the target context (positions
+// before pos0, in the ring) within 2048 of the token, then the whole block (not causal). Online softmax in the log2
+// domain; partials as in muse_fattn, combined by muse_fattn_merge. K/V are f16 [16][128] per position: K heads, V heads.
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P {
+    uint64_t qkv;       // f32 [16][6144], q columns only
+    uint64_t kv_new;    // the block's K/V
+    uint64_t kv_ring;
+    uint64_t part;      // f32 [splits][16][4096]
+    uint64_t part_ml;   // f32 [splits][16][32][2]
+    uint pos0; uint splits;
+} p;
+const uint T = 16u, WINDOW = 2048u, STRIDE = 4096u;
+
+// in uvec4: a staging tile [16][17] (Q, then K / V of 16 keys) and P [16][3]
+const uint TS = 17u, PO = 16u * TS;
+shared uvec4 sh[PO + 48u];
+#define MUSE_STAGE sh
+#include "muse.glsl"
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+void main() {
+    uint kh = gl_WorkGroupID.x, tok0 = gl_WorkGroupID.y * 4u, sp = gl_WorkGroupID.z;
+    uint lane = gl_SubgroupInvocationID, col = lane & 15u, r0 = (lane >> 4) * 8u;
+    uint start = p.pos0 + 1u > WINDOW ? p.pos0 + 1u - WINDOW : 0u, end = p.pos0 + T;
+    uint tiles = (end - start + 15u) >> 4, t0 = sp * tiles / p.splits, t1 = (sp + 1u) * tiles / p.splits;
+
+    MA qa[8];
+    float sc = inversesqrt(128.0) * 1.4426950408889634;
+    [[unroll]] for (uint i = lane; i < 256u; i += 32u) {
+        uint r = i >> 4;
+        V4 q = V4(p.qkv + uint64_t(((tok0 + (r >> 2)) * 6144u + (kh * 4u + (r & 3u)) * 128u + 8u * (i & 15u)) * 4u));
+        vec4 a = q.v[0] * sc, b = q.v[1] * sc;
+        sh[r * TS + (i & 15u)] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
+    }
+    wave_sync();
+    [[unroll]] for (uint d = 0u; d < 8u; d++) coopMatLoad(qa[d], sh, 2u * d, TS, gl_CooperativeMatrixLayoutRowMajor);
+
+    ACC o[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) o[j] = ACC(0.0);
+    float m[8], l[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) { m[i] = -1e30; l[i] = 0.0; }
+
+    // each lane stages 2 K and 2 V blocks of a tile: keys lane >> 2 and (lane >> 2) + 8, block lane & 3
+    uint kq = lane >> 2, bq = lane & 3u;
+    for (uint t = t0; t < t1; t++) {
+        Raw rv[2];
+        wave_sync();
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            uint kp = min(start + t * 16u + kq + 8u * h, end - 1u);
+            uint64_t a = (kp < p.pos0 ? p.kv_ring + uint64_t(kp % MUSE_RING * STRIDE) : p.kv_new + uint64_t((kp - p.pos0) * STRIDE)) + uint64_t(kh * 256u + 64u * bq);
+            Raw rk = load_raw(a, MKV_F16);
+            rv[h] = load_raw(a + uint64_t(2048u), MKV_F16);
+            unpack_raw(rk, MKV_F16, (kq + 8u * h) * TS + 4u * bq);
+        }
+        wave_sync();
+        ACC s = ACC(0.0);
+        [[unroll]] for (uint d = 0u; d < 8u; d++) {
+            MB kb;
+            coopMatLoad(kb, sh, 2u * d, TS, gl_CooperativeMatrixLayoutColumnMajor);
+            s = coopMatMulAdd(qa[d], kb, s);
+        }
+        wave_sync();
+        [[unroll]] for (uint h = 0u; h < 2u; h++) unpack_raw(rv[h], MKV_F16, (kq + 8u * h) * TS + 4u * bq);
+        uint kp = start + t * 16u + col;
+        bool grow = false;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint qp = p.pos0 + tok0 + ((r0 + i) >> 2);
+            if (kp >= end || (kp < p.pos0 && kp + WINDOW <= qp)) s[i] = -1e30;
+            grow = grow || s[i] > m[i];
+        }
+        if (subgroupAny(grow)) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float mn = max(m[i], rowmax16(s[i])), cr = exp2(m[i] - mn);
+            l[i] *= cr;
+            m[i] = mn;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) o[j][i] *= cr;
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) { s[i] = exp2(s[i] - m[i]); l[i] += s[i]; }
+        coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(s), sh, PO, 3u, gl_CooperativeMatrixLayoutRowMajor);
+        wave_sync();
+        MA pa;
+        coopMatLoad(pa, sh, PO, 3u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            MB vb;
+            coopMatLoad(vb, sh, 2u * j, TS, gl_CooperativeMatrixLayoutRowMajor);
+            o[j] = coopMatMulAdd(pa, vb, o[j]);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        float L = rowsum16(l[i]);
+        uint r = r0 + i, h = (sp * T + tok0 + (r >> 2)) * 32u + kh * 4u + (r & 3u);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) F32(p.part).v[h * 128u + 16u * j + col] = o[j][i];
+        if (col == 0u) { F32(p.part_ml).v[2u * h] = m[i]; F32(p.part_ml).v[2u * h + 1u] = L; }
+    }
+}

@@ -14,7 +14,7 @@ pub struct Build {
     pub name: &'static str,
     pub about: &'static str,
     repo: &'static str,
-    /// the model (first part first), then the mmproj: repo paths, linked the same in the snapshot
+    /// the model (first part first; Muse: then its drafter), then the mmproj: repo paths, linked the same in the snapshot
     files: &'static [&'static str],
     /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
     alias: Option<(&'static str, &'static str)>,
@@ -43,6 +43,14 @@ pub const BUILDS: &[Build] = &[
         // GSQ keeps the MTP block at Q4_K, unsloth at Q5_K: with unsloth's, 75-81% of the drafts verify instead
         // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
         draft: Some("unsloth:UD-Q4_K_M"),
+    },
+    Build {
+        name: "muse:Q4_K",
+        about: "Muse Glimmer 1.5 30B dense multimodal, INT4 Q4_K (14.6 GB + 1.9 GB drafter + 1.5 GB vision)",
+        repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        files: &["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"],
+        alias: None,
+        draft: None,
     },
 ];
 

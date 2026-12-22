@@ -104,6 +104,7 @@ void main() {
     uint ks = MODE == 1u ? p.d : MODE == 2u ? p.rank : p.k;   // input floats per token
     uint ntask = ks / 64u, sg = gl_SubgroupSize;
     uint tpr = BAT == 2u ? 32u : BAT != 0u ? 8u : min(MODE == 2u ? sg / 4u : sg, ntask);
+    if (BAT == 0u && MODE != 1u && MODE != 2u) { while (ntask % tpr != 0u) tpr >>= 1u; }
     uint rpp = sg / tpr, passes = ntask / tpr;
     uint cs = MODE == 1u ? p.d : 64u * tpr;   // hc down, hc up: LDS floats per token
     q4_init(tid);

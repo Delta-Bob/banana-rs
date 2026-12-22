@@ -1,0 +1,148 @@
+#version 460
+// Muse Glimmer prefill attention on the matrix units (flash attention), split-K: workgroup = (KV head kh, block of 16
+// tokens, split of the key range). Wave w owns token pos0 + 16 * block + w and its 16 query rows (the query heads of
+// kh), so the K/V tiles a workgroup loads serve 256 rows. Per 64-key tile: S = Q K^T (f16 in, f32 out), the online
+// softmax (log2 domain) in registers, P (f16) through shared memory into an A matrix, O += P V. Causal; local layers
+// see the last `window` positions, old ones in the ring, the chunk's own in kv_new. muse_fattn_merge combines the splits.
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant) uniform P {
+    uint64_t qkv;       // f32 [T][8704], q columns only
+    uint64_t kv_new;
+    uint64_t kv_ring;
+    uint64_t part;      // f32 [splits][T][4096] unnormalized split outputs
+    uint64_t part_ml;   // f32 [splits][T][32][2] split (max, sum)
+    uint pos0; uint local; uint fmt; uint window; uint t; uint splits;
+} p;
+
+const uint WV = 16u, BC = 64u;
+// shared pool in uvec4 (8 halves): K tile [64][17], V tile [64][17], per wave P [16][5] (the Q staging
+// aliases it all before the loop)
+const uint TS = 17u, VS = BC * TS, PS = 2u * BC * TS, PW = 16u * 5u;
+shared uvec4 sh[PS + WV * PW];
+#define MUSE_STAGE sh
+#include "muse.glsl"
+
+uint64_t kv_addr(uint kp, uint stride) {
+    if (p.local == 0u) return p.kv_new + uint64_t(kp * stride);
+    if (kp < p.pos0) return p.kv_ring + uint64_t((kp % MUSE_RING) * stride);
+    return p.kv_new + uint64_t((kp - p.pos0) * stride);
+}
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+void main() {
+    uint kh = gl_WorkGroupID.x, first = gl_WorkGroupID.y * WV, sp = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, col = lane & 15u;
+    uint hb = kv_head_bytes(p.fmt), stride = 4u * hb;
+    uint ti = min(first + w, p.t - 1u), ppos = p.pos0 + ti;
+    uint lo = p.local != 0u && ppos + 1u > p.window ? ppos + 1u - p.window : 0u;
+    uint pfirst = p.pos0 + first, kend = p.pos0 + min(first + WV, p.t);
+    uint kstart = p.local != 0u && pfirst + 1u > p.window ? pfirst + 1u - p.window : 0u;
+    uint ntiles = (kend - kstart + BC - 1u) / BC;
+    uint t0 = sp * ntiles / p.splits, t1 = (sp + 1u) * ntiles / p.splits;
+
+    // Q: this wave's 16 rows (heads kh * 16 ..) as f16, pre-scaled by log2(e) / sqrt(128)
+    MA qa[8];
+    float sc = inversesqrt(128.0) * 1.4426950408889634;
+    uint qb = w * 16u * 9u;
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {   // two halves of the dims: [16][9] uvec4 per wave
+        if (g == 1u) wave_sync();
+        [[unroll]] for (uint i = lane; i < 128u; i += 32u) {
+            V4 q = V4(p.qkv + uint64_t((ti * MUSE_QKV_STRIDE + (kh * 16u + (i >> 3)) * 128u + 64u * g + 8u * (i & 7u)) * 4u));
+            vec4 a = q.v[0] * sc, b = q.v[1] * sc;
+            sh[qb + (i >> 3) * 9u + (i & 7u)] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
+        }
+        wave_sync();
+        [[unroll]] for (uint d = 0u; d < 4u; d++) coopMatLoad(qa[4u * g + d], sh, qb + 2u * d, 9u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+
+    ACC o[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) o[j] = ACC(0.0);
+    // softmax state of the rows this lane's accumulator elements hold: maximum, and the sum over this lane's columns
+    float m[8], l[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) { m[i] = -1e30; l[i] = 0.0; }
+
+    // a thread stages one 32-value block of the tile: key tid >> 3, K or V, block tid & 3
+    uint key = tid >> 3, kv = (tid >> 2) & 1u, bq = tid & 3u;
+    uint slot = kv * VS + key * TS + 4u * bq, bo = (2u * kv + kh) * hb + bq * (hb >> 2);
+#define FETCH(t) load_raw(kv_addr(min(kstart + (t) * BC + key, kend - 1u), stride) + uint64_t(bo), p.fmt)
+    Raw raw;
+    if (t0 < t1) raw = FETCH(t0);
+    uint pb = PS + w * PW;
+    for (uint tx = t0; tx < t1; tx++) {
+        barrier();
+        unpack_raw(raw, p.fmt, slot);
+        if (tx + 1u < t1) raw = FETCH(tx + 1u);
+        barrier();
+        if (first + w >= p.t) continue;   // no token: the wave only loads
+        // S = Q K^T: four 16 x 16 fragments
+        ACC s[4];
+        [[unroll]] for (uint f = 0u; f < 4u; f++) {
+            s[f] = ACC(0.0);
+            [[unroll]] for (uint d = 0u; d < 8u; d++) {
+                MB kb;
+                coopMatLoad(kb, sh, 16u * f * TS + 2u * d, TS, gl_CooperativeMatrixLayoutColumnMajor);
+                s[f] = coopMatMulAdd(qa[d], kb, s[f]);
+            }
+        }
+        // every row of a fragment is one query head of this wave's token, so the mask is per key
+        uint k0 = kstart + tx * BC;
+        if (k0 < lo || k0 + BC - 1u > ppos) [[unroll]] for (uint f = 0u; f < 4u; f++) {
+            uint kp = k0 + 16u * f + col;
+            if (kp > ppos || kp < lo) [[unroll]] for (uint i = 0u; i < 8u; i++) s[f][i] = -1e30;
+        }
+        // a new maximum is rare once the context is long: only then find it per row and rescale the sums
+        float mx[8];
+        bool grow = false;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            mx[i] = max(max(s[0][i], s[1][i]), max(s[2][i], s[3][i]));
+            grow = grow || mx[i] > m[i];
+        }
+        if (subgroupAny(grow)) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float mn = max(m[i], rowmax16(mx[i])), cr = exp2(m[i] - mn);
+            l[i] *= cr;
+            m[i] = mn;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) o[j][i] *= cr;
+        }
+        [[unroll]] for (uint f = 0u; f < 4u; f++) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float e = exp2(s[f][i] - m[i]);
+            s[f][i] = e;
+            l[i] += e;
+        }
+        // P in two halves of 32 keys (shared memory)
+        [[unroll]] for (uint g = 0u; g < 2u; g++) {
+            if (g == 1u) wave_sync();
+            [[unroll]] for (uint f = 0u; f < 2u; f++)
+                coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(s[2u * g + f]), sh, pb + 2u * f, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            wave_sync();
+            [[unroll]] for (uint f = 0u; f < 2u; f++) {
+                MA pa;
+                coopMatLoad(pa, sh, pb + 2u * f, 5u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    MB vb;
+                    coopMatLoad(vb, sh, VS + 16u * (2u * g + f) * TS + 2u * j, TS, gl_CooperativeMatrixLayoutRowMajor);
+                    o[j] = coopMatMulAdd(pa, vb, o[j]);
+                }
+            }
+        }
+    }
+    if (first + w >= p.t) return;
+    uint row = sp * p.t + ti, hq = kh * 16u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++)
+        coopMatStore(o[j], F32(p.part).v, row * 4096u + hq * 128u + 16u * j, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) l[i] = rowsum16(l[i]);
+    if (col == 0u) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint idx = (row * 32u + hq + (lane >> 4) * 8u + i) * 2u;
+        F32(p.part_ml).v[idx] = m[i];
+        F32(p.part_ml).v[idx + 1u] = l[i];
+    }
+}

@@ -1,0 +1,21 @@
+#version 460
+// Copy `npos` quantized KV positions from staging into the local sliding-window ring cache.
+// Position i comes from src + i*stride and lands at ring slot (pos0 + i) % ring.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t src; uint64_t dst;
+    uint npos; uint pos0; uint ring; uint stride_words;
+} p;
+
+void main() {
+    uint i = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    if (i >= p.npos) return;
+    uint slot = (p.pos0 + i) % p.ring;
+    uint64_t s = p.src + uint64_t(i) * uint64_t(p.stride_words) * 4ul;
+    uint64_t d = p.dst + uint64_t(slot) * uint64_t(p.stride_words) * 4ul;
+    for (uint c = tid; c < p.stride_words; c += 256u) {
+        RwU32(d + uint64_t(c) * 4ul).v[0] = RwU32(s + uint64_t(c) * 4ul).v[0];
+    }
+}

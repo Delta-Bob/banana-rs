@@ -1,5 +1,5 @@
-//! `banana serve`: Qwen4 on one RX 9070 behind an HTTP server speaking the OpenAI chat completions and Anthropic
-//! messages APIs (streaming, tools, reasoning, images).
+//! `banana serve`: Qwen4 and Muse Glimmer 1.5 on one RX 9070 behind an HTTP server speaking the OpenAI chat
+//! completions and Anthropic messages APIs (streaming, tools, reasoning, images).
 
 mod api;
 mod chat;
@@ -18,7 +18,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use api::{Api, Out};
 
 #[derive(Parser)]
-#[command(name = "banana", about = "Qwen4 inference server")]
+#[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -39,6 +39,7 @@ enum Cmd {
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// Slots: requests served at once (1, 2 or 4; also -np). With more than one, decode is plain (no MTP).
+        /// Muse Glimmer currently supports one slot only.
         #[arg(long, default_value_t = 1)]
         parallel: usize,
         /// KV cache format.
@@ -48,15 +49,15 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Decode one token at a time, without MTP speculative decoding.
+        /// Decode one token at a time, without speculative decoding.
         #[arg(long)]
         spec_off: bool,
         /// No vision: the mmproj is neither downloaded nor loaded.
         #[arg(long)]
         vision_off: bool,
-        /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32 (e.g. a
-        /// refusal subspace, for abliteration without editing the weights). Bare --ablate: the built-in refusal
-        /// subspace of the model's base model (any quant of Qwen4-35B-A3B).
+        /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32
+        /// for Qwen4, or one row of 6656 f32 for Muse (e.g. a refusal subspace, for abliteration without editing the
+        /// weights). Bare --ablate: the built-in refusal subspace of Qwen4-35B-A3B (any quant) or Muse Glimmer 1.5.
         #[arg(long, num_args = 0..=1)]
         ablate: Option<Option<PathBuf>>,
     },
@@ -69,7 +70,7 @@ fn first_gguf(d: &Path, depth: usize) -> Option<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).collect();
     v.sort();
     let name = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-    let ok = |n: &str| n.ends_with(".gguf") && !n.starts_with("mmproj") && (!n.contains("-of-") || n.contains("-00001-of-"));
+    let ok = |n: &str| n.ends_with(".gguf") && !n.starts_with("mmproj") && !n.starts_with("dflash") && (!n.contains("-of-") || n.contains("-00001-of-"));
     v.iter().find(|p| p.is_file() && ok(&name(p))).cloned().or_else(|| (depth > 0).then(|| v.iter().filter(|p| p.is_dir()).find_map(|p| first_gguf(p, depth - 1))).flatten())
 }
 
@@ -96,6 +97,8 @@ const REFUSAL: &[(&str, &[u8])] = &[
     // 3 directions: the SVD of the weight edits of Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF (Apache-2.0)
     // against unsloth/Qwen4-35B-A3B-GGUF, an exact rank 3 projection shared by every layer
     ("Qwen4-35B-A3B", include_bytes!("refusal-qwen4-35b-a3b.f32")),
+    // `direction` of OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored's abliteration_edit.safetensors (Apache-2.0)
+    ("Muse-Glimmer-1.5", include_bytes!("refusal-muse-glimmer-1.5-30b.f32")),
 ];
 
 /// The base model a GGUF says it is (general.basename, else general.name).
@@ -151,9 +154,11 @@ impl Router {
 
     fn load(&self) -> Result<chat::Model> {
         let (s, path) = (&self.s, &self.path);
-        let mmproj = find_mmproj(path).filter(|_| s.vision);
+        let mmproj = find_beside(path, "mmproj").filter(|_| s.vision);
         let t0 = std::time::Instant::now();
-        eprintln!("banana: loading {}", self.build.map_or("Qwen4", |b| b.name));
+        let arch = model::gguf::Gguf::open(path)?.str("general.architecture")?.to_string();
+        let fallback: String = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf").to_string();
+        eprintln!("banana: loading {}", self.build.map_or(fallback.as_str(), |b| b.name));
         eprintln!("  file      {}", path.display());
         eprintln!("  vision    {}", mmproj.as_ref().map_or(if s.vision { "off (no mmproj found)".into() } else { "off (--vision-off)".into() }, |p| p.display().to_string()));
         let rows = match &s.ablate {
@@ -167,30 +172,34 @@ impl Router {
             }
         };
         if let Some(r) = &rows {
-            eprintln!("  ablate    {} directions ({})", r.len() / (4 * 2048), s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
+            eprintln!("  ablate    {} KiB of directions ({})", r.len() >> 10, s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
         }
-        engine::qwen4::set_ablation(rows);
+        engine::set_ablation(rows);
         let spec = s.spec && s.parallel == 1;
-        let draft = self.build.and_then(|b| b.draft_from()).filter(|_| spec);
+        let (drafter, draft) = match arch.as_str() {
+            "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),
+            _ => ("MTP", self.build.and_then(|b| b.draft_from())),
+        };
+        let draft = draft.filter(|_| spec);
         if let Some(d) = &draft {
-            eprintln!("  draft     MTP block of {}", d.display());
+            eprintln!("  draft     {drafter}, {}", d.display());
         }
         let m = chat::Model::load(path, mmproj.as_deref(), draft.as_deref(), s.ctx, s.parallel, &s.kv, spec)?;
         let sp = m.sampling;
         let slots = if s.parallel == 1 { "1 slot".into() } else { format!("{} slots", s.parallel) };
-        eprintln!("  context   {slots} x {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { "MTP speculative decoding" } else { "plain decode" });
+        eprintln!("  context   {slots} x {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
         eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
         Ok(m)
     }
 }
 
-/// An mmproj*.gguf in the model's folder or the one above it.
-fn find_mmproj(model: &Path) -> Option<PathBuf> {
+/// A `prefix`*.gguf (mmproj, dflash) in the model's folder or the one above it.
+fn find_beside(model: &Path, prefix: &str) -> Option<PathBuf> {
     model.ancestors().skip(1).take(2).find_map(|d| {
         let mut v: Vec<PathBuf> = std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).collect();
         v.sort();
-        v.into_iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("mmproj") && n.ends_with(".gguf")))
+        v.into_iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".gguf")))
     })
 }
 
@@ -207,7 +216,7 @@ fn same_model_files(path: &Path, cached: &Path, vision: bool) -> bool {
     if a.is_empty() || a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| same(x, y)) {
         return false;
     }
-    !vision || match (find_mmproj(path), find_mmproj(cached)) {
+    !vision || match (find_beside(path, "mmproj"), find_beside(cached, "mmproj")) {
         (Some(a), Some(b)) => same(&a, &b),
         (None, None) => true,
         _ => false,

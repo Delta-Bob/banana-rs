@@ -13,28 +13,48 @@ pub struct ChatTemplate {
     env: Environment<'static>,
 }
 
+/// The local time.
+pub fn strftime_now(fmt: &str) -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as libc::time_t);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: valid time_t pointer and zeroed tm; localtime_r fills tm.
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let mut buf = vec![0u8; 256];
+    let cfmt = std::ffi::CString::new(fmt).unwrap_or_default();
+    // SAFETY: valid NUL-terminated format string and output buffer.
+    let n = unsafe { libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), cfmt.as_ptr(), &tm) };
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
 impl ChatTemplate {
     pub fn from_source(src: &str) -> Result<Self> {
         let src = src
             .replace("{%- generation -%}", "")
             .replace("{%- endgeneration -%}", "")
+            .replace("{%- generation %}", "")
+            .replace("{%- endgeneration %}", "")
             .replace("{% generation %}", "")
             .replace("{% endgeneration %}", "");
         let mut env = Environment::new();
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.add_filter("tojson", tojson);
-        // Python's dict.get(key[, default]), which Qwen's template uses
+        // Python's dict.get(key[, default]) and dict.items(), which the templates use
         env.set_unknown_method_callback(|_state, v, name, args| match (name, v.kind(), args) {
             ("get", ValueKind::Map, [k, rest @ ..]) if rest.len() <= 1 => {
                 let x = v.get_item(k)?;
                 Ok(if x.is_undefined() { rest.first().cloned().unwrap_or(Value::from(())) } else { x })
+            }
+            ("items", ValueKind::Map, []) => {
+                Ok(v.try_iter()?.map(|k| Ok(Value::from(vec![k.clone(), v.get_item(&k)?]))).collect::<Result<Vec<_>, Error>>()?.into())
             }
             _ => Err(Error::new(ErrorKind::UnknownMethod, format!("{name} on {}", v.kind()))),
         });
         env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
+        // Python's strftime_now(format), used by Muse Glimmer's template for the current date.
+        env.add_function("strftime_now", |fmt: String| Value::from_safe_string(strftime_now(&fmt)));
         env.add_template_owned("chat", src)?;
         Ok(Self { env })
     }
@@ -128,7 +148,8 @@ fn py_float(f: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::py_float;
+    use super::{ChatTemplate, py_float};
+    use serde_json::json;
 
     #[test]
     fn python_float_repr() {
@@ -137,5 +158,24 @@ mod tests {
         assert_eq!(py_float(1e-5), "1e-05");
         assert_eq!(py_float(1.5e20), "1.5e+20");
         assert_eq!(py_float(-2.25), "-2.25");
+    }
+
+    #[test]
+    fn dict_items_keep_their_order() {
+        let t = ChatTemplate::from_source("{% for k, v in a.items() %}{{ k }}={{ v }};{% endfor %}").unwrap();
+        assert_eq!(t.render(serde_json::json!({"a": {"path": "x", "new": 1, "a": true}})).unwrap().to_lowercase(), "path=x;new=1;a=true;");
+    }
+
+    #[test]
+    fn strips_generation_tags_and_exposes_strftime_now() {
+        let t = ChatTemplate::from_source(
+            "{{- bos_token -}}{%- generation -%}{{ messages[0].content }}{%- endgeneration -%} {{ strftime_now('%Y-%m-%d') }}",
+        )
+        .unwrap();
+        let out = t.render(json!({"bos_token": "<|b|>", "messages": [{"content": "hi"}]})).unwrap();
+        assert!(out.starts_with("<|b|>hi "), "{out:?}");
+        let date = out.trim_start_matches("<|b|>hi ");
+        assert_eq!(date.len(), 10, "{date:?}");
+        assert!(date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-');
     }
 }

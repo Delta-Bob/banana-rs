@@ -1,0 +1,522 @@
+//! Muse Glimmer GPU tests. Set MUSE_GGUF to a Muse GGUF to run them.
+//! `muse_gpu_matches_cpu` also needs MUSE_CPU=1 and optionally MUSE_DECODE=1 / MUSE_SPLIT=1 / MUSE_KV=f16|q8|q4r /
+//! MUSE_LONG=<tokens> (e.g. 2500: past the 2048-position sliding-window ring).
+//! `muse_vision_smoke` needs MUSE_MMPROJ and optionally MUSE_VISION_CPU=1.
+//! `muse_sliding_window_wrap` needs MUSE_WRAP=1 (it prefills ~2100 tokens twice).
+//! `muse_snapshot_restore` needs MUSE_SNAP=1 (it prefills ~6300 tokens).
+
+fn top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let mut v: Vec<(usize, f32)> = l.iter().copied().enumerate().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(k);
+    v
+}
+
+#[test]
+fn muse_default_prefill_decode() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
+    let toks: Vec<u32> = std::env::var("MUSE_TOKENS")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|| vec![200000, 9707, 11, 1879]);
+    eprintln!("prefill {}", toks.len());
+    let logits = e.prefill(&toks)?;
+    eprintln!("top after prefill: {:?}", &top(&logits, 10)[..10]);
+    let next = top(&logits, 1)[0].0 as u32;
+    for i in 0..3 {
+        let l = e.step(next)?;
+        let n = top(&l, 1)[0].0 as u32;
+        eprintln!("step {i}: next {n} top {:?}", &top(&l, 5));
+        let _ = n;
+    }
+    Ok(())
+}
+
+#[test]
+fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    if std::env::var_os("MUSE_CPU").is_none() { return Ok(()); }
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q8".into());
+    cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut gpu = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
+    let cpu = cpu_ref::muse::Model::new(model::muse::Weights::load(&path)?);
+    let mut st = cpu.new_state();
+    // MUSE_LONG=n: n synthetic tokens instead (n > 2048 crosses the local layers' KV ring wrap; the CPU
+    // reference takes a while at that length)
+    let toks: Vec<u32> = match std::env::var("MUSE_LONG") {
+        Ok(n) => (0..n.parse::<usize>()?).map(|i| 100 + ((i * 37) % 10_000) as u32).collect(),
+        Err(_) => vec![200000, 9707, 11, 1879],
+    };
+    let cl = cpu.forward(&mut st, &toks, &[toks.len() - 1]).pop().unwrap();
+    let gl = if std::env::var_os("MUSE_DECODE").is_some() {
+        let mut l = Vec::new();
+        for &t in &toks {
+            l = gpu.step(t)?;
+        }
+        l
+    } else if std::env::var_os("MUSE_SPLIT").is_some() {
+        let half = toks.len() / 2;
+        gpu.prefill(&toks[..half])?;
+        gpu.prefill(&toks[half..])?
+    } else {
+        gpu.prefill(&toks)?
+    };
+    let mut n = 0f64;
+    let mut d = 0f64;
+    for (a, b) in gl.iter().zip(&cl) {
+        n += ((*a - *b) as f64).powi(2);
+        d += (*b as f64).powi(2);
+    }
+    let rel = (n / d.max(1e-30)).sqrt();
+    eprintln!("logits rel {rel:.3e}; gpu top {:?}; cpu top {:?}", top(&gl, 5), top(&cl, 5));
+    // the int8 GEMMs alone differ by 3 to 6e-2 (muse-gate judges the quality)
+    let tol = if kv == "q4r" { 2e-1 } else { 8e-2 };
+    assert!(rel < tol, "logits relative error {rel:.3e} exceeds {tol} for {kv}");
+    Ok(())
+}
+
+
+fn vision_ref(mmproj: &str, rgb: &[u8], w: usize, h: usize) -> anyhow::Result<Vec<f32>> {
+    use model::ggml::to_f32;
+    use model::gguf::Gguf;
+    use rayon::prelude::*;
+    const E: usize = 1536;
+    const P: usize = 14;
+    let g = Gguf::open(mmproj)?;
+    let gw = w / P;
+    let gh = h / P;
+    let n = gw * gh;
+    let f = |n: &str| to_f32(g.get(n).unwrap());
+
+    // pixels [n][588]
+    let mut pix = vec![0f32; n * 3 * P * P];
+    for i in 0..n {
+        let (py, px) = (i / gw, i % gw);
+        for c in 0..3 {
+            for ky in 0..P {
+                for kx in 0..P {
+                    let v = rgb[((py * P + ky) * w + px * P + kx) * 3 + c] as f32 / 127.5 - 1.0;
+                    pix[i * 588 + c * 196 + ky * 14 + kx] = v;
+                }
+            }
+        }
+    }
+    let w0 = f("v.patch_embd.weight");
+    let w1 = f("v.patch_embd.weight.1");
+    let wsum: Vec<f32> = w0.iter().zip(&w1).map(|(a, b)| a + b).collect();
+    let mut x: Vec<Vec<f32>> = (0..n).map(|i| {
+        let mut o = vec![0f32; E];
+        for e in 0..E {
+            o[e] = (0..588).map(|k| wsum[e * 588 + k] * pix[i * 588 + k]).sum();
+        }
+        o
+    }).collect();
+    // position embeddings: table rows [1024][E] -> read as [side*side][E]
+    let pos = f("v.position_embd.weight");
+    let side = 32usize;
+    let axis = |i: usize, size: usize| -> [(usize, f32); 2] {
+        let src = (i as f32 + 0.5) * side as f32 / size as f32 - 0.5;
+        let fl = src.floor();
+        let d = src - fl;
+        let t0 = fl as isize;
+        let t1 = t0 + 1;
+        let in0 = (0..side as isize).contains(&t0);
+        let in1 = (0..side as isize).contains(&t1);
+        [(t0.clamp(0, side as isize - 1) as usize, if in0 { 1.0 - d } else { 0.0 }),
+         (t1.clamp(0, side as isize - 1) as usize, if in1 { d } else { 0.0 })]
+    };
+    for i in 0..n {
+        let (py, px) = (i / gw, i % gw);
+        let yt = axis(py, gh);
+        let xt = axis(px, gw);
+        for e in 0..E {
+            let mut v = 0f32;
+            for &(ty, wy) in &yt {
+                for &(tx, wx) in &xt {
+                    v += wy * wx * pos[(ty * side + tx) * E + e];
+                }
+            }
+            x[i][e] += v;
+        }
+    }
+    let layernorm = |x: &mut Vec<Vec<f32>>, gamma: &[f32], beta: &[f32]| {
+        for row in x.iter_mut() {
+            let mean = row.iter().sum::<f32>() / E as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / E as f32;
+            let rs = 1.0 / (var + 1e-5).sqrt();
+            for e in 0..E { row[e] = (row[e] - mean) * rs * gamma[e] + beta[e]; }
+        }
+    };
+    // y [out][in] * x [tokens][in] + bias -> [tokens][out]
+    let lin = |wm: &[f32], bias: Option<&[f32]>, x: &[Vec<f32>], out: usize, inp: usize| -> Vec<Vec<f32>> {
+        let mut y = vec![vec![0f32; out]; x.len()];
+        let rows: Vec<Vec<f32>> = (0..out).into_par_iter().map(|r| {
+            let wr = &wm[r * inp..(r + 1) * inp];
+            let mut vals = vec![0f32; x.len()];
+            for (t, xr) in x.iter().enumerate() {
+                let mut s = 0f32;
+                for c in 0..inp { s += wr[c] * xr[c]; }
+                vals[t] = s + bias.map_or(0.0, |b| b[r]);
+            }
+            vals
+        }).collect();
+        for (r, vals) in rows.into_iter().enumerate() {
+            for t in 0..x.len() { y[t][r] = vals[t]; }
+        }
+        y
+    };
+    let gelu = |v: f32| 0.5 * v * (1.0 + erf(v * std::f32::consts::FRAC_1_SQRT_2));
+    let pre_w = f("v.pre_ln.weight"); let pre_b = f("v.pre_ln.bias");
+    layernorm(&mut x, &pre_w, &pre_b);
+    for l in 0..50 {
+        let nm = |s: &str| format!("v.blk.{l}.{s}");
+        let mut h = x.clone();
+        layernorm(&mut h, &f(&nm("ln1.weight")), &f(&nm("ln1.bias")));
+        let q = lin(&f(&nm("attn_q.weight")), Some(&f(&nm("attn_q.bias"))), &h, E, E);
+        let k = lin(&f(&nm("attn_k.weight")), Some(&f(&nm("attn_k.bias"))), &h, E, E);
+        let v = lin(&f(&nm("attn_v.weight")), Some(&f(&nm("attn_v.bias"))), &h, E, E);
+        let mut q = q; let mut k = k;
+        // rope on head-major [head][token][96]? operate per token/head using NORM pairs
+        for t in 0..n {
+            let (py, px) = (t / gw, t % gw);
+            for head in 0..16 {
+                for d in (0..96).step_by(2) {
+                    let pp = d / 2;
+                    let posv = if pp < 24 { (px + 1) as f32 } else { (py + 1) as f32 };
+                    let fi = if pp < 24 { pp } else { pp - 24 } as f32;
+                    let theta = posv * (-(10000f32.ln()) * fi / 24.0).exp();
+                    let (cs, sn) = (theta.cos(), theta.sin());
+                    let a = q[t][head * 96 + d]; let b = q[t][head * 96 + d + 1];
+                    q[t][head * 96 + d] = a * cs - b * sn;
+                    q[t][head * 96 + d + 1] = b * cs + a * sn;
+                    let a = k[t][head * 96 + d]; let b = k[t][head * 96 + d + 1];
+                    k[t][head * 96 + d] = a * cs - b * sn;
+                    k[t][head * 96 + d + 1] = b * cs + a * sn;
+                }
+            }
+        }
+        let global = (l + 1) % 4 == 0 || l == 49;
+        let scale = 1.0f32 / 96f32.sqrt();
+        let mut att = vec![vec![0f32; E]; n];
+        for t in 0..n {
+            let (ty, tx) = (t / gw, t % gw);
+            for head in 0..16 {
+                let qi = &q[t][head * 96..(head + 1) * 96];
+                let mut scores = Vec::new();
+                let mut keys = Vec::new();
+                for j in 0..n {
+                    let (jy, jx) = (j / gw, j % gw);
+                    if !global && (tx / 32 != jx / 32 || ty / 32 != jy / 32) { continue; }
+                    let kj = &k[j][head * 96..(head + 1) * 96];
+                    let s: f32 = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores.push(s); keys.push(j);
+                }
+                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for (s_i, &j) in ex.iter().zip(&keys) {
+                    let p = s_i / sum;
+                    for d in 0..96 { att[t][head * 96 + d] += p * v[j][head * 96 + d]; }
+                }
+            }
+        }
+        let o = lin(&f(&nm("attn_out.weight")), Some(&f(&nm("attn_out.bias"))), &att, E, E);
+        for t in 0..n { for e in 0..E { x[t][e] += o[t][e]; } }
+        let mut h = x.clone();
+        layernorm(&mut h, &f(&nm("ln2.weight")), &f(&nm("ln2.bias")));
+        let mut up = lin(&f(&nm("ffn_up.weight")), Some(&f(&nm("ffn_up.bias"))), &h, 8960, E);
+        for t in 0..n { for i in 0..8960 { up[t][i] = gelu(up[t][i]); } }
+        let dn = lin(&f(&nm("ffn_down.weight")), Some(&f(&nm("ffn_down.bias"))), &up, E, 8960);
+        for t in 0..n { for e in 0..E { x[t][e] += dn[t][e]; } }
+    }
+    let post_w = f("v.post_ln.weight"); let post_b = f("v.post_ln.bias");
+    layernorm(&mut x, &post_w, &post_b);
+    let nx = gw / 2; let ny = gh / 2; let n_out = nx * ny;
+    let mut ps = vec![vec![0f32; E * 4]; n_out];
+    for oy in 0..ny {
+        for ox in 0..nx {
+            let o = oy * nx + ox;
+            for ry in 0..2 {
+                for rx in 0..2 {
+                    let t = (oy * 2 + ry) * gw + ox * 2 + rx;
+                    let s = ry * 2 + rx;
+                    for c in 0..E { ps[o][c * 4 + s] = x[t][c]; }
+                }
+            }
+        }
+    }
+    let a = lin(&f("mm.0.weight"), None, &ps, 4096, 6144);
+    let a: Vec<Vec<f32>> = a.into_iter().map(|r| r.into_iter().map(gelu).collect()).collect();
+    let b = lin(&f("mm.1.weight"), None, &a, 4096, 4096);
+    let b: Vec<Vec<f32>> = b.into_iter().map(|r| r.into_iter().map(gelu).collect()).collect();
+    let mut c = lin(&f("mm.2.weight"), None, &b, 6656, 4096);
+    for row in &mut c {
+        let ss: f32 = row.iter().map(|v| v * v).sum();
+        let r = 1.0 / (ss / 6656.0 + 1e-5).sqrt();
+        for v in row.iter_mut() { *v *= r; }
+    }
+    Ok(c.into_iter().flatten().collect())
+}
+
+// Abramowitz & Stegun erf approximation is close enough for the CPU reference here.
+fn erf(x: f32) -> f32 {
+    let s = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    s * (1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * (-ax * ax).exp())
+}
+
+/// Long-context smoke test across the 2048-position local KV ring wrap: the same 2100-token prompt prefilled
+/// in engine chunks and in caller-supplied 512-token chunks must agree, and a following decode step must work.
+#[test]
+fn muse_sliding_window_wrap() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    if std::env::var_os("MUSE_WRAP").is_none() { return Ok(()); }
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
+    let n = 2100usize;
+    let toks: Vec<u32> = (0..n).map(|i| 100 + ((i * 37) % 10_000) as u32).collect();
+    let a = e.prefill(&toks)?;
+    assert!(a.iter().all(|v| v.is_finite()), "non-finite logits after wrapped prefill");
+    e.reset()?;
+    let mut b = Vec::new();
+    for part in toks.chunks(512) {
+        b = e.prefill(part)?;
+    }
+    let mut num = 0f64;
+    let mut den = 0f64;
+    for (x, y) in a.iter().zip(&b) {
+        num += ((*x - *y) as f64).powi(2);
+        den += (*y as f64).powi(2);
+    }
+    let rel = (num / den.max(1e-30)).sqrt();
+    eprintln!("wrap logits rel {rel:.3e}");
+    let tol = match kv.as_str() { "f16" => 5e-3, "q8" => 2e-2, _ => 2e-1 };
+    assert!(rel < tol, "wrapped/chunked logits relative error {rel:.3e} exceeds {tol} for {kv}");
+    let l = e.step(123)?;
+    assert!(l.iter().all(|v| v.is_finite()), "non-finite logits after wrapped decode step");
+    Ok(())
+}
+
+#[test]
+fn muse_vision_smoke() -> anyhow::Result<()> {
+    let (Ok(gguf), Ok(mmproj)) = (std::env::var("MUSE_GGUF"), std::env::var("MUSE_MMPROJ")) else { return Ok(()) };
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let t0 = std::time::Instant::now();
+    let mut e = engine::muse::Engine::load_with(&gguf, 4096, None, &kv)?;
+    let v = engine::muse::vision::Vision::load(&mmproj)?;
+    eprintln!("loaded model + vision in {:.1} s", t0.elapsed().as_secs_f64());
+    let (w, h, raw) = if let Ok(p) = std::env::var("MUSE_IMAGE_RAW") {
+        let w: usize = std::env::var("MUSE_IMAGE_W")?.parse()?;
+        let h: usize = std::env::var("MUSE_IMAGE_H")?.parse()?;
+        (w, h, std::fs::read(p)?)
+    } else {
+        let (w, h) = (28usize, 28usize);
+        let mut rgb = vec![0u8; 3 * w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                rgb[i] = (x * 255 / w.max(1)) as u8;
+                rgb[i + 1] = (y * 255 / h.max(1)) as u8;
+                rgb[i + 2] = 128;
+            }
+        }
+        (w, h, rgb)
+    };
+    let t1 = std::time::Instant::now();
+    let (nx, ny, emb) = e.encode_image(&v, &raw, w, h)?;
+    eprintln!("encoded {w}x{h} -> {nx}x{ny} ({} values) in {:.2} s", emb.len(), t1.elapsed().as_secs_f64());
+    if let Ok(p) = std::env::var("MUSE_VISION_OUT") {
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, std::mem::size_of_val(emb.as_slice())) };
+        std::fs::write(p, bytes)?;
+    }
+    if let Ok(p) = std::env::var("MUSE_VISION_IN") {
+        std::fs::write(p, &raw)?;
+    }
+    eprintln!("first: {:?} last: {:?}", &emb[..6], &emb[emb.len()-6..]);
+    assert!(emb.iter().all(|x| x.is_finite()), "non-finite vision embedding");
+    if std::env::var_os("MUSE_VISION_CPU").is_some() {
+        let t2 = std::time::Instant::now();
+        let r = vision_ref(&mmproj, &raw, w, h)?;
+        let mut num = 0f64; let mut den = 0f64; let mut maxd = 0f32;
+        for (a, b) in emb.iter().zip(&r) {
+            num += ((*a - *b) as f64).powi(2); den += (*b as f64).powi(2);
+            maxd = maxd.max((*a - *b).abs());
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        eprintln!("vision CPU ref in {:.1} s: rel {rel:.3e}, max abs {maxd:.3e}; gpu {:?} cpu {:?}",
+            t2.elapsed().as_secs_f64(), &emb[..4], &r[..4]);
+        assert!(rel < 2e-2, "vision embeddings relative error {rel:.3e} exceeds 2e-2");
+    }
+    Ok(())
+}
+
+/// MUSE_BENCH=1 (or a comma list of positions): one 262k-context allocation (q4r unless MUSE_KV), prefilled up to
+/// 8k, 131k and ~262k positions; after each, 32 timed greedy decode steps, and with MUSE_DFLASH=<drafter gguf> 32 rounds
+/// of a draft and a 16-token verify. Muse is dense, so synthetic tokens time like text.
+#[test]
+fn muse_bench() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(marks) = std::env::var("MUSE_BENCH") else { return Ok(()) };
+    let marks: Vec<usize> = if marks == "1" { vec![8_192, 131_072, 262_144 - 64] } else {
+        marks.split(',').map(|m| m.parse()).collect::<Result<_, _>>()?
+    };
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv)?;
+    let tok = |i: usize| 100 + ((i * 37) % 10_000) as u32;
+    let mut pos = 0usize;
+    for target in marks {
+        let toks: Vec<u32> = (pos..target).map(tok).collect();
+        let t = std::time::Instant::now();
+        let mut l = e.prefill(&toks)?;
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!("prefill {pos}..{target}: {:.1} s, {:.0} tok/s", dt, toks.len() as f64 / dt);
+        pos = target;
+        let t = std::time::Instant::now();
+        for _ in 0..32 {
+            l = e.step(l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32)?;
+        }
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!("decode at {pos}: {:.1} tok/s ({:.1} ms/token)", 32.0 / dt, dt * 1e3 / 32.0);
+        pos += 32;
+        if e.has_drafter() {
+            let mut t = [0.0; 2];
+            for _ in 0..32 {
+                let t0 = std::time::Instant::now();
+                e.draft(100)?;
+                t[0] += t0.elapsed().as_secs_f64() * 1e3 / 32.0;
+                e.verify(&[100; 16])?;
+                t[1] += t0.elapsed().as_secs_f64() * 1e3 / 32.0;
+                e.rewind(16);
+            }
+            eprintln!("round at {pos}: draft {:.1} ms, verify {:.1} ms", t[0], t[1] - t[0]);
+        }
+    }
+    Ok(())
+}
+
+/// MUSE_DEC_LONG=n: decode attention against prefill attention at a long position: prefill n tokens then step one,
+/// vs prefill all n + 1; the last logits must agree. Then 16 tokens in one step against one by one, on a ring that
+/// rejected drafts have written to.
+#[test]
+fn muse_decode_matches_prefill() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(n) = std::env::var("MUSE_DEC_LONG") else { return Ok(()) };
+    let n: usize = n.parse()?;
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, n + 64, None, &kv)?;
+    let toks: Vec<u32> = (0..=n).map(|i| 100 + ((i * 37) % 10_000) as u32).collect();
+    let a = e.prefill(&toks)?;
+    e.reset()?;
+    e.prefill(&toks[..n])?;
+    let b = e.step(toks[n])?;
+    let (mut num, mut den) = (0f64, 0f64);
+    for (x, y) in a.iter().zip(&b) {
+        num += ((*x - *y) as f64).powi(2);
+        den += (*x as f64).powi(2);
+    }
+    let rel = (num / den.max(1e-30)).sqrt();
+    eprintln!("decode vs prefill at {n}: rel {rel:.3e}; top {:?} vs {:?}", top(&a, 3), top(&b, 3));
+    assert!(rel < 5e-2, "decode/prefill logits relative error {rel:.3e}");
+    let more = &toks[1..17];
+    let one: Vec<Vec<f32>> = more.iter().map(|&t| e.step(t)).collect::<Result<_, _>>()?;
+    for _ in 0..3 {
+        e.rewind(16);
+        e.verify(&[7; 16])?;
+    }
+    e.rewind(16);
+    e.verify(more)?;
+    for (i, a) in one.iter().enumerate() {
+        let (num, den) = e.row(i).iter().zip(a).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+        let rel = (num / den).sqrt();
+        eprintln!("verify row {i}: rel {rel:.3e}");
+        // bit-identical inside the 2048 window; past it the keys are grouped differently, which int8 rounding amplifies
+        assert!(rel < if n + 32 < 2048 { 1e-6 } else { 2e-1 }, "verify row {i} is off by {rel:.3e}");
+    }
+    Ok(())
+}
+
+/// Prompt-cache snapshot: save after a 2100-token prefix, overwrite the whole local ring with other tokens (and a
+/// decode step), restore, continue; the logits must equal a fresh prefix + continuation with the same chunking.
+#[test]
+fn muse_snapshot_restore() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, 8192, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv)?;
+    let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
+    let (prefix, other, cont) = (seq(2100, 37), seq(2100, 53), seq(64, 71));
+    e.prefill(&prefix)?;
+    e.save()?;
+    e.prefill(&other)?;
+    e.step(123)?;
+    e.restore()?;
+    assert_eq!(e.tokens(), &prefix[..]);
+    // the drafter's cache is part of it
+    let drafts = |e: &mut engine::muse::Engine| -> anyhow::Result<Vec<_>> {
+        if !e.has_drafter() { return Ok(Vec::new()); }
+        e.draft(100)?;
+        Ok((0..15).map(|i| e.draft_scores(i, 100)).collect())
+    };
+    let a = e.prefill(&cont)?;
+    let da = drafts(&mut e)?;
+    e.reset()?;
+    assert_eq!(e.saved(), None);
+    e.prefill(&prefix)?;
+    let b = e.prefill(&cont)?;
+    assert!(da == drafts(&mut e)?, "restored drafts differ");
+    let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!("snapshot restore max logit diff {diff:e}");
+    assert!(diff == 0.0, "restored logits differ from a fresh prefill by {diff:e}");
+    Ok(())
+}
+
+/// Prompt cache over several conversations (MUSE_SNAP=1): one that another replaced, one that branches off early, and
+/// one cut back to a snapshot must all continue with the logits of a fresh prefill.
+#[test]
+fn muse_conversations() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
+    let mut e = engine::muse::Engine::load_with(&path, 32768, None, "q4r")?;
+    let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
+    let (system, a, b, more) = (seq(3000, 37), seq(6000, 53), seq(5000, 71), seq(64, 91));
+    let a = [&system[..], &a, &more].concat();
+    let b = [&system[..], &b, &more].concat();
+    // the cuts keep the chunks, and so the rounding, the same
+    let run = |e: &mut engine::muse::Engine, ids: &[u32], want: usize| -> anyhow::Result<Vec<f32>> {
+        let from = e.resume(ids, &[])?;
+        assert_eq!(from, want);
+        if from == 0 {
+            e.prefill(&ids[..3000])?;
+            e.save()?;
+        }
+        if from < ids.len() - 64 {
+            e.prefill(&ids[from.max(3000)..ids.len() - 64])?;
+            e.save()?;
+        }
+        e.prefill(&ids[ids.len() - 64..])
+    };
+    let la = run(&mut e, &a, 0)?;
+    let lb = run(&mut e, &b, 3000)?;
+    assert!(run(&mut e, &a, 9000)? == la, "a parked conversation differs");
+    assert!(run(&mut e, &b, 8000)? == lb, "the branch differs");
+    // tokens past the snapshot are dropped, and far back only the system prompt is left
+    for t in 0..70 {
+        e.step(t)?;
+    }
+    assert!(run(&mut e, &b, 8000)? == lb, "a cut back conversation differs");
+    e.reset()?;
+    assert!(run(&mut e, &a, 9000)? == la, "a parked conversation differs after a reset");
+    // a parked conversation keeps all its snapshots
+    e.reset()?;
+    for c in a.chunks(1000) {
+        e.prefill(c)?;
+        e.save()?;
+    }
+    assert_eq!(e.resume(&[&system[..], &more].concat(), &[])?, 3000);
+    assert_eq!(e.reusable(&[&a[..7100], &more].concat(), &[]), 7000);
+    eprintln!("conversations: ok");
+    Ok(())
+}

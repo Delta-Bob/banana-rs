@@ -12,3 +12,4 @@ serde_json.workspace = true
 fancy-regex.workspace = true
 minijinja.workspace = true
 model.workspace = true
+libc.workspace = true

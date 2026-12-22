@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
-use crate::chat::{Done, Ev, Finish, Gen, Model, Sampling};
+use crate::chat::{TOO_LONG, Done, Ev, Finish, Gen, Model, Sampling};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Api {
@@ -61,17 +61,6 @@ fn text_of(c: &Value) -> String {
     }
 }
 
-/// OpenAI / OpenRouter / llama.cpp effort names -> the template's.
-fn effort_name(e: &str) -> Option<String> {
-    Some(match e {
-        "none" | "off" | "disabled" => "off",
-        "minimal" | "low" => "low",
-        "medium" | "high" => "high",
-        "xhigh" | "max" => "xhigh",
-        _ => return None,
-    }.into())
-}
-
 fn sampling(b: &Value, d: Sampling) -> Sampling {
     let f = |k: &str, d: f32| b[k].as_f64().map_or(d, |v| v as f32);
     Sampling {
@@ -117,8 +106,8 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
             let kw = &b["chat_template_kwargs"];
             effort = kw["reasoning_effort"].as_str().map(String::from)
                 .or_else(|| (kw["enable_thinking"] == false).then(|| "off".into()))
-                .or_else(|| b["reasoning_effort"].as_str().and_then(effort_name))
-                .or_else(|| b["reasoning"]["effort"].as_str().and_then(effort_name));
+                .or_else(|| b["reasoning_effort"].as_str().and_then(|e| m.effort_name(e)))
+                .or_else(|| b["reasoning"]["effort"].as_str().and_then(|e| m.effort_name(e)));
         }
         Api::Anthropic => {
             let sys = text_of(&b["system"]);
@@ -172,7 +161,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
                     4097..=16384 => "high",
                     _ => "xhigh",
                 }.into()),
-                _ => b["output_config"]["effort"].as_str().and_then(effort_name),
+                _ => b["output_config"]["effort"].as_str().and_then(|e| m.effort_name(e)),
             };
         }
     }
@@ -256,6 +245,7 @@ impl Out {
     pub fn ev(&mut self, ev: Ev) -> bool {
         let streaming = self.w.is_some();
         match ev {
+            Ev::Wait => self.ping(),
             Ev::Start { prompt, cached } => {
                 (self.prompt, self.cached) = (prompt, cached);
                 if !streaming {
@@ -395,6 +385,7 @@ impl Out {
     /// An error after the stream started.
     pub fn fail(mut self, msg: &str) {
         let e = match self.api {
+            _ if msg.starts_with(TOO_LONG) => error_body(self.api, msg),
             Api::OpenAi => json!({"error": {"message": msg, "type": "server_error"}}),
             Api::Anthropic => json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
         };
@@ -415,7 +406,10 @@ pub fn chunk(w: &mut Box<dyn Write + Send>, b: &[u8]) -> std::io::Result<()> {
 
 pub fn error_body(api: Api, msg: &str) -> Value {
     match api {
-        Api::OpenAi => json!({"error": {"message": msg, "type": "invalid_request_error", "code": 400}}),
+        Api::OpenAi => {
+            let code = if msg.starts_with(TOO_LONG) { json!("context_length_exceeded") } else { json!(400) };
+            json!({"error": {"message": msg, "type": "invalid_request_error", "code": code}})
+        }
         Api::Anthropic => json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}),
     }
 }
