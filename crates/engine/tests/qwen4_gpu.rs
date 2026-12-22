@@ -416,97 +416,6 @@ fn qwen4_vision_gpu() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compares independent decode with shared projections at unequal sequence positions.
-/// With QWEN4_LAYERS, compare residuals instead of logits.
-#[test]
-fn qwen4_batch_matches_serial() -> anyhow::Result<()> {
-    let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load_batch_with(path, ctx(256), 4, &kv())?;
-    let trace = [
-        9707, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374,
-        1430, 11, 1079, 2525, 30, 1207, 525, 3555,
-    ];
-    let token = |sequence: usize, step: usize| trace[(step + 5 * sequence) % trace.len()];
-    let prompts: Vec<Vec<_>> = (0..4).map(|sequence| {
-        (0..sequence + 3).map(|i| token(sequence, i + 9)).collect()
-    }).collect();
-    let mut expected = vec![Vec::new(); 4];
-    let output = |gpu: &engine::qwen4::Engine, logits: Vec<f32>, sequence: Option<usize>| -> Vec<Vec<f32>> {
-        if !logits.is_empty() {
-            return vec![logits];
-        }
-        let offset = sequence.unwrap_or(0) * gpu.n_layers;
-        (0..gpu.n_layers).map(|layer| gpu.layer_res(offset + layer).unwrap()).collect()
-    };
-
-    for (sequence, expected) in expected.iter_mut().enumerate() {
-        gpu.reset()?;
-        gpu.prefill(&prompts[sequence])?;
-        for step in 0..16 {
-            let logits = gpu.step(token(sequence, step))?;
-            expected.push(output(&gpu, logits, None));
-        }
-    }
-    gpu.reset()?;
-    for (sequence, prompt) in prompts.iter().enumerate() {
-        gpu.prefill_serving(sequence, prompt, &[])?;
-        gpu.save_sequence(sequence)?;
-    }
-    gpu.release_serving_scratch()?;
-    for step in 0..16 {
-        let tokens = std::array::from_fn::<_, 4, _>(|sequence| token(sequence, step));
-        let mut actual = vec![Vec::new(); tokens.len()];
-        // Run all four, arbitrary subsets, and individual slots against the same serial reference.
-        let groups: &[&[usize]] = match step % 4 {
-            0 => &[&[0, 1, 2, 3]],
-            1 => &[&[0, 2, 3], &[1]],
-            2 => &[&[1, 3], &[0, 2]],
-            _ => &[&[0], &[1], &[2], &[3]],
-        };
-        for group in groups {
-            let input: Vec<_> = group.iter().map(|&sequence| (sequence, tokens[sequence])).collect();
-            for (row, (&sequence, logits)) in group.iter().zip(gpu.step_active(&input)?).enumerate() {
-                actual[sequence] = output(&gpu, logits, Some(row));
-            }
-        }
-        for (sequence, actual) in actual.into_iter().enumerate() {
-            for (layer, (a, b)) in actual.iter().zip(&expected[sequence][step]).enumerate() {
-                assert_eq!(a.len(), b.len());
-                let error = rel(a, b);
-                assert!(error < 1e-5, "step {step}, sequence {sequence}, output {layer}: rel {error:.3e}");
-            }
-        }
-    }
-    for (sequence, prompt) in prompts.iter().enumerate() {
-        assert_eq!(gpu.restore_sequence(sequence)?, prompt.len());
-        assert_eq!(gpu.sequence_history(sequence), prompt);
-    }
-    let input: Vec<_> = (0..4).map(|sequence| (sequence, token(sequence, 0))).collect();
-    for (sequence, logits) in gpu.step_active(&input)?.into_iter().enumerate() {
-        for (a, b) in output(&gpu, logits, Some(sequence)).iter().zip(&expected[sequence][0]) {
-            assert_eq!(a.len(), b.len());
-            assert!(rel(a, b) < 1e-5, "restored sequence {sequence} changed its output");
-        }
-    }
-    for step in 1..16 {
-        gpu.step_sequence(3, token(3, step))?;
-    }
-    for (source, target) in [(3, 0), (0, 1), (1, 2)] {
-        assert_eq!(gpu.fork_sequence(source, target)?, gpu.sequence_history(source).len());
-        assert_eq!(gpu.sequence_history(source), gpu.sequence_history(target));
-        let mut slots = [source, target];
-        slots.sort_unstable();
-        let logits = gpu.step_active(&slots.map(|slot| (slot, 9707)))?;
-        let a = output(&gpu, logits[0].clone(), Some(0));
-        let b = output(&gpu, logits[1].clone(), Some(1));
-        for (a, b) in a.iter().zip(&b) {
-            let error = rel(a, b);
-            assert!(error < 1e-5, "fork from {source} to {target} changed its output by {error:.3e}");
-        }
-    }
-    Ok(())
-}
-
 /// QSA selects the largest scores, ties go to the lowest block index, and selected
 /// indices are emitted in ascending order. Cover tail words, candidate sorting and
 /// the >2048-equal-scores fallback independently of model logits.
@@ -524,7 +433,7 @@ fn qwen4_block_selection_order() -> anyhow::Result<()> {
         let chosen = Buffer::new(&ctx, 4 * top as u64, Mem::Readback)?;
         params.write(0, &[4 * n - 1]);
         let push = Push::new().u64(scores.addr).u64(chosen.addr).u64(params.addr)
-            .u32(top).u32(0).u32(n).u32(0);
+            .u32(top).u32(0).u32(n);
         for pattern in 0..4 {
             let data: Vec<_> = (0..n).map(|i| {
                 let h = i.wrapping_mul(0x9e37_79b9);

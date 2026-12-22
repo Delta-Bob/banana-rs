@@ -276,7 +276,7 @@ impl super::Engine {
                 vit(c, 4, [rows(v.dim), (n / 4) as u32, 1], [0, y, wv + b2, 0, out.addr, 0], n / 4, v.dim, 0);
             }
             c.end()?;
-            c.submit(&[], &[])?;
+            c.submit()?;
         }
         for c in cmds {
             c.wait()?;

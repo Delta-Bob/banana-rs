@@ -3,7 +3,7 @@
 // sel [t][top], part [t][16][splits][258]) runs an online softmax over its share of the token's
 // cells and writes (max, sum, unnormalized output [256]) to part. The cells: all positions 0..pos while there are
 // at most `top` complete blocks of 4, else the selected blocks' cells (sel, see q4_select) and the incomplete
-// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) or 4-bit ones (kvf 2, 3: see q4_attn_prep's q4_put) in pages of 1024 positions, pg x 64 KiB apart); qr is pre-scaled. A lane holds 256 / SG
+// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) or 4-bit ones (kvf 2: see q4_attn_prep's q4_put) in pages of 1024 positions, pg x 64 KiB apart); qr is pre-scaled. A lane holds 256 / SG
 // dims (8 in wave32); the NW subgroups take every NW-th cell and are merged at the end.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -49,8 +49,8 @@ void main() {
                 kv[2u * j] = h4(kw.x, kw.y); kv[2u * j + 1u] = h4(kw.z, kw.w);
                 vv[2u * j] = h4(vw.x, vw.y); vv[2u * j + 1u] = h4(vw.z, vw.w);
             }
-        } else if (p.kvf >= 2u) {
-            uint bs = p.kvf == 2u ? 32u : 16u, nsw = 128u / bs;
+        } else if (p.kvf == 2u) {
+            const uint bs = 32u, nsw = 4u;
             uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * (nsw + 32u) * 4u);
             RwU32 kr = RwU32(p.kc + off), vr = RwU32(p.vc + off);
             [[unroll]] for (uint j = 0u; j < V4L; j++) {

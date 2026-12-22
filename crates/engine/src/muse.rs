@@ -255,7 +255,7 @@ impl Engine {
         let kv_fmt = match kv {
             "f16" => KV_F16,
             "q8" => KV_Q8,
-            "q4r" | "q4r16" | "q4" => KV_Q4,
+            "q4r" | "q4" => KV_Q4,
             v => bail!("KV format {v}: use f16, q8 or q4r"),
         };
         let w = Weights::load(path)?;
@@ -704,52 +704,6 @@ impl Engine {
         Ok(self.row(0))
     }
 
-    // Batch API is not implemented yet; keep the methods so chat's generic wrapper compiles.
-    pub fn load_batch_with(path: impl AsRef<Path>, max_ctx: usize, sequences: usize, kv: &str) -> Result<Self> {
-        ensure!(sequences == 1, "Muse Glimmer does not support multi-slot batching yet");
-        Self::load_with(path, max_ctx, None, kv)
-    }
-
-    pub fn reset_sequence(&mut self, sequence: usize) -> Result<()> {
-        ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.reset()
-    }
-    pub fn sequence_history(&self, sequence: usize) -> &[u32] {
-        if sequence == 0 { &self.tokens } else { &[] }
-    }
-    pub fn saved_sequence(&self, sequence: usize) -> Option<usize> {
-        if sequence == 0 { self.saved() } else { None }
-    }
-    pub fn restore_sequence(&mut self, sequence: usize) -> Result<usize> {
-        ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.restore()?;
-        Ok(self.pos)
-    }
-    pub fn save_sequence(&mut self, sequence: usize) -> Result<()> {
-        ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.save()
-    }
-    pub fn fork_sequence(&mut self, _source: usize, _target: usize) -> Result<usize> {
-        bail!("Muse Glimmer does not support forking")
-    }
-    pub fn add_sequence_image(&mut self, sequence: usize, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.add_image(0, start, nx, ny, emb)
-    }
-    pub fn release_serving_scratch(&mut self) -> Result<()> {
-        Ok(())
-    }
-    pub fn prefill_serving(&mut self, _sequence: usize, tokens: &[u32], _next: &[u32]) -> Result<()> {
-        self.prefill(tokens).map(|_| ())
-    }
-    pub fn step_sequence(&mut self, sequence: usize, token: u32) -> Result<Vec<f32>> {
-        ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.step(token)
-    }
-    pub fn step_active(&mut self, tokens: &[(usize, u32)]) -> Result<Vec<Vec<f32>>> {
-        ensure!(tokens.len() == 1 && tokens[0].0 == 0, "Muse Glimmer does not support batched steps");
-        Ok(vec![self.step(tokens[0].1)?])
-    }
     pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(emb.len() == nx * ny * D, "image embedding has {} values, expected {}", emb.len(), nx * ny * D);
         ensure!(self.images.last().is_none_or(|im| im.start + im.nx * im.ny <= start), "bad image placement");

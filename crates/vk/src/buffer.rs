@@ -48,7 +48,6 @@ pub struct Buffer {
     /// GPU virtual address, for push constants.
     pub addr: u64,
     ptr: *mut u8,
-    owns_memory: bool,
 }
 
 unsafe impl Send for Buffer {}
@@ -81,39 +80,7 @@ impl Buffer {
             unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 }
         };
         let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        Ok(Self { ctx: ctx.clone(), buffer, memory, size, addr, ptr, owns_memory: true })
-    }
-
-    /// Makes existing host memory (page-aligned, e.g. from `HostAlloc`) GPU-visible without copying.
-    /// The GPU reads it over PCIe; the caller keeps it alive and in place for the buffer's lifetime.
-    ///
-    /// # Safety
-    /// `ptr..ptr+size` must stay valid and allocated until the buffer is dropped.
-    pub unsafe fn import_host(ctx: &Arc<Context>, ptr: *mut u8, size: u64) -> Result<Self> {
-        let d = &ctx.device;
-        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-        unsafe {
-            (ctx.ext_host.fp().get_memory_host_pointer_properties_ext)(d.handle(), ht, ptr as *const _, &mut props)
-                .result()
-                .context("vkGetMemoryHostPointerPropertiesEXT")?
-        };
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
-        let buffer =
-            unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(USAGE).push_next(&mut ext), None)? };
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let ty = ctx.memory_type(vk::MemoryPropertyFlags::HOST_VISIBLE, req.memory_type_bits & props.memory_type_bits)?;
-        let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut _);
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(size)
-            .memory_type_index(ty)
-            .push_next(&mut import)
-            .push_next(&mut flags);
-        let memory = unsafe { d.allocate_memory(&info, None) }.context("importing host memory")?;
-        unsafe { d.bind_buffer_memory(buffer, memory, 0)? };
-        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        Ok(Self { ctx: ctx.clone(), buffer, memory, size, addr, ptr, owns_memory: true })
+        Ok(Self { ctx: ctx.clone(), buffer, memory, size, addr, ptr })
     }
 
     pub fn is_mapped(&self) -> bool {
@@ -151,47 +118,8 @@ impl Drop for Buffer {
         let d = &self.ctx.device;
         unsafe {
             d.destroy_buffer(self.buffer, None);
-            if self.owns_memory {
-                d.free_memory(self.memory, None);
-            }
+            d.free_memory(self.memory, None);
         }
-    }
-}
-
-/// Page-aligned host allocation (for importing into Vulkan and for CPU expert kernels).
-pub struct HostAlloc {
-    ptr: *mut u8,
-    layout: std::alloc::Layout,
-}
-
-unsafe impl Send for HostAlloc {}
-unsafe impl Sync for HostAlloc {}
-
-impl HostAlloc {
-    pub fn new(size: usize) -> Result<Self> {
-        let layout = std::alloc::Layout::from_size_align(size.next_multiple_of(1 << 21), 1 << 21)?;
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        ensure!(!ptr.is_null(), "out of memory allocating {} MiB", size >> 20);
-        Ok(Self { ptr, layout })
-    }
-    pub fn ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-    pub fn len(&self) -> usize {
-        self.layout.size()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.layout.size() == 0
-    }
-    #[allow(clippy::mut_from_ref)]
-    pub fn bytes_mut(&self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
-    }
-}
-
-impl Drop for HostAlloc {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
     }
 }
 
@@ -223,10 +151,6 @@ impl SparseBuffer {
         let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let n = size.div_ceil(page) as usize;
         Ok(Self { ctx: ctx.clone(), buffer, size, addr, page, memory_type, pages: vec![None; n] })
-    }
-
-    pub fn resident_bytes(&self) -> u64 {
-        self.pages.iter().filter(|p| p.is_some()).count() as u64 * self.page
     }
 
     /// Makes `[0, bytes)` resident, allocating and binding pages that are missing. Blocks until bound.

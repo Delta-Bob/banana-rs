@@ -166,39 +166,6 @@ impl Engine {
             _ => bail!("vision encoder does not match the text model"),
         }
     }
-    fn chunk(&self) -> usize {
-        match self { Engine::Qwen4(e) => e.chunk, Engine::Muse(e) => e.chunk }
-    }
-    fn reset_sequence(&mut self, sequence: usize) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.reset_sequence(sequence), Engine::Muse(e) => e.reset_sequence(sequence) }
-    }
-    fn sequence_history(&self, sequence: usize) -> &[u32] {
-        match self { Engine::Qwen4(e) => e.sequence_history(sequence), Engine::Muse(e) => e.sequence_history(sequence) }
-    }
-    fn saved_sequence(&self, sequence: usize) -> Option<usize> {
-        match self { Engine::Qwen4(e) => e.saved_sequence(sequence), Engine::Muse(e) => e.saved_sequence(sequence) }
-    }
-    fn restore_sequence(&mut self, sequence: usize) -> Result<usize> {
-        match self { Engine::Qwen4(e) => e.restore_sequence(sequence), Engine::Muse(e) => e.restore_sequence(sequence) }
-    }
-    fn save_sequence(&mut self, sequence: usize) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.save_sequence(sequence), Engine::Muse(e) => e.save_sequence(sequence) }
-    }
-    fn fork_sequence(&mut self, source: usize, target: usize) -> Result<usize> {
-        match self { Engine::Qwen4(e) => e.fork_sequence(source, target), Engine::Muse(e) => e.fork_sequence(source, target) }
-    }
-    fn add_sequence_image(&mut self, sequence: usize, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.add_sequence_image(sequence, start, nx, ny, emb), Engine::Muse(e) => e.add_sequence_image(sequence, start, nx, ny, emb) }
-    }
-    fn release_serving_scratch(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.release_serving_scratch(), Engine::Muse(e) => e.release_serving_scratch() }
-    }
-    fn prefill_serving(&mut self, sequence: usize, tokens: &[u32], next: &[u32]) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.prefill_serving(sequence, tokens, next), Engine::Muse(e) => e.prefill_serving(sequence, tokens, next) }
-    }
-    fn step_active(&mut self, tokens: &[(usize, u32)]) -> Result<Vec<Vec<f32>>> {
-        match self { Engine::Qwen4(e) => e.step_active(tokens), Engine::Muse(e) => e.step_active(tokens) }
-    }
 }
 
 pub struct Model {
@@ -222,7 +189,6 @@ pub struct Model {
     dates: Vec<String>,
     /// (first slot, content hash) of the images in the engine (Qwen4; Muse's engine keeps them)
     imgs: Vec<(usize, u64)>,
-    batch_images: Vec<Vec<(usize, u64)>>,
 }
 
 /// An image ready for the encoder: RGB at its target size.
@@ -288,14 +254,13 @@ fn effort_name(arch: Arch, e: &str) -> Option<String> {
 impl Model {
     /// `draft`: Qwen4: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`);
     /// Muse: its DFlash-2 drafter
-    pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, draft: Option<&std::path::Path>, ctx: usize, parallel: usize, kv: &str, spec: bool) -> Result<Self> {
+    pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, draft: Option<&std::path::Path>, ctx: usize, kv: &str, spec: bool) -> Result<Self> {
         let g = model::gguf::Gguf::open(path)?;
         let arch = match g.str("general.architecture")? {
             "muse-glimmer" => Arch::Muse,
             "qwen4exp" => Arch::Qwen4,
             other => bail!("unsupported model architecture {other}"),
         };
-        ensure!(arch != Arch::Muse || parallel == 1, "Muse Glimmer currently supports only one slot (--parallel 1)");
         let tok = text::Tokenizer::from_gguf(&g)?;
         let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
         let eos = match arch {
@@ -336,7 +301,7 @@ impl Model {
         let vision = mmproj.map(|p| Vision::load(arch, p)).transpose()?;
         let e = match arch {
             Arch::Muse => Engine::Muse(engine::muse::Engine::load_with(path, ctx, draft.filter(|_| spec), kv)?),
-            Arch::Qwen4 if parallel == 1 => {
+            Arch::Qwen4 => {
                 let load = || match draft {
                     Some(d) if spec => engine::qwen4::Engine::load_drafting(path, d, ctx, kv),
                     _ => engine::qwen4::Engine::load_with(path, ctx, spec, kv),
@@ -351,10 +316,9 @@ impl Model {
                 };
                 Engine::Qwen4(e)
             }
-            Arch::Qwen4 => Engine::Qwen4(engine::qwen4::Engine::load_batch_with(path, ctx, parallel, kv)?),
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new(), imgs: Vec::new(), batch_images: vec![Vec::new(); parallel] })
+        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new(), imgs: Vec::new() })
     }
 
     /// Maps API reasoning-effort names to the value the model's chat template accepts.
@@ -595,14 +559,14 @@ impl Model {
                 let start_verify = profile_decode.then(Instant::now);
                 let logits = self.e.verify_view(&[x, d])?;
                 if let Some(start) = start_verify { verify_time += start.elapsed(); }
-                let target = Distribution::new(&logits[..vocab], &s, true);
+                let target = Distribution::new(&logits[..vocab], &s);
                 proposals += 1;
                 let offered = proposal.probability(d);
                 let wanted = target.probability(d);
                 let draw = uniform(&mut rng);
                 if wanted >= offered || draw * offered < wanted {
                     accepted += 1;
-                    vec![d, Distribution::new(&logits[vocab..], &s, true).draw(&mut rng)]
+                    vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
                 } else {
                     self.e.rewind(1);
                     vec![target.residual(&proposal).draw(&mut rng)]
@@ -616,181 +580,6 @@ impl Model {
                 verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels);
         }
         Ok(Done { finish, prompt: n, cached: from, generated, prompt_ms, gen_ms: t1.elapsed().as_secs_f64() * 1e3 })
-    }
-
-    pub fn admit(&mut self, g: Gen, free: &[usize]) -> Result<(usize, BatchGen)> {
-        let started = Instant::now();
-        let sizes = g.images.iter().map(|bytes| self.img_grid(bytes)).collect::<Result<Vec<_>>>()?;
-        let keys: Vec<_> = g.images.iter().map(|bytes| image_key(bytes)).collect();
-        let (ids, placed, thinking) = self.prompt(&g, &sizes, None)?;
-        let reusable = |sequence: usize| {
-            let have = self.e.sequence_history(sequence);
-            let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
-            for &(pos, key) in &self.batch_images[sequence] {
-                if pos < common && !placed.iter().any(|&(start, image, _, _)| start == pos && keys[image] == key) {
-                    common = pos;
-                }
-            }
-            for &(pos, image, _, _) in &placed {
-                if pos < common && !self.batch_images[sequence].contains(&(pos, keys[image])) {
-                    common = pos;
-                }
-            }
-            if common == have.len() && common < ids.len() {
-                (common, false)
-            } else if let Some(at) = self.e.saved_sequence(sequence).filter(|&at| at <= common && at < ids.len()) {
-                (at, true)
-            } else {
-                (0, false)
-            }
-        };
-        let (slot, (cached, restore)) = free.iter().map(|&slot| (slot, reusable(slot)))
-            .max_by_key(|&(_, (cached, _))| cached).expect("admission needs a free slot");
-        if restore {
-            self.e.restore_sequence(slot)?;
-            self.batch_images[slot].retain(|&(pos, _)| pos < cached);
-        } else if cached == 0 {
-            self.reset_batch_slot(slot)?;
-        }
-        let mut images: Vec<_> = placed.into_iter().zip(g.images).filter_map(|((pos, index, nx, ny), bytes)| {
-            let key = keys[index];
-            (pos >= cached && !self.batch_images[slot].contains(&(pos, key)))
-                .then_some((pos, nx, ny, bytes))
-        }).collect();
-        images.reverse();
-        Ok((slot, BatchGen {
-            ids, images, text_only: sizes.is_empty(), cached, started, decoding: None, next: None, generated: 0,
-            parser: Parser::new(thinking, g.stop, g.tools, self.muse),
-            sampling: g.sampling, rng: initial_seed(g.sampling), max: g.max_tokens.unwrap_or(usize::MAX),
-        }))
-    }
-
-    /// Process at most one prompt chunk so active requests can decode between chunks.
-    pub fn prefill_batch_chunk(&mut self, slot: usize, g: &mut BatchGen, decoding: bool, limit: usize) -> Result<()> {
-        let pos = self.e.sequence_history(slot).len();
-        if let Some((start, nx, ny, bytes)) = g.images.last().filter(|entry| entry.0 == pos) {
-            self.e.release_serving_scratch()?;
-            let image = load_img(bytes, self.arch)?;
-            let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &image.rgb, image.w, image.h)?;
-            ensure!((*nx, *ny) == (enx, eny), "image grid");
-            self.e.add_sequence_image(slot, *start, *nx, *ny, emb)?;
-            self.batch_images[slot].push((*start, image.key));
-            g.images.pop();
-            return Ok(());
-        }
-        let chunk = if decoding { self.e.chunk().min(256) } else { self.e.chunk() };
-        let end = (pos + chunk).min(limit).min(g.ids.len() - 1).min(g.images.last().map_or(usize::MAX, |image| image.0));
-        // While no client is decoding, use GPU prefill time to fault in the next PLE rows.
-        let next = if decoding {
-            &[]
-        } else {
-            &g.ids[end..(end + chunk).min(g.ids.len() - 1)]
-        };
-        self.e.prefill_serving(slot, &g.ids[pos..end], next)
-    }
-
-    pub fn prefix_len(&self, slot: usize) -> usize {
-        self.e.sequence_history(slot).len()
-    }
-
-    pub fn shared_prompt(&self, target: usize, dst: &BatchGen, source: usize, src: &BatchGen) -> Option<usize> {
-        if !dst.text_only || !src.text_only || src.decoding.is_some() {
-            return None;
-        }
-        let at = dst.ids[..dst.ids.len() - 1].iter().zip(&src.ids[..src.ids.len() - 1])
-            .take_while(|(a, b)| a == b).count();
-        (at >= self.prefix_len(target) + self.e.chunk() && at >= self.prefix_len(source)).then_some(at)
-    }
-
-    pub fn fork_prompt(&mut self, source: usize, target: usize, dst: &mut BatchGen) -> Result<()> {
-        dst.cached = self.e.fork_sequence(source, target)?;
-        self.batch_images[target].clear();
-        Ok(())
-    }
-
-    pub fn release_prefill_scratch(&mut self) -> Result<()> {
-        self.e.release_serving_scratch()
-    }
-
-    pub fn save_prompt(&mut self, slot: usize, g: &BatchGen) -> Result<()> {
-        if g.decoding.is_none() && self.e.sequence_history(slot).len() >= self.e.chunk() {
-            self.e.save_sequence(slot)?;
-        }
-        Ok(())
-    }
-
-    pub fn reset_batch_slot(&mut self, slot: usize) -> Result<()> {
-        self.e.reset_sequence(slot)?;
-        self.batch_images[slot].clear();
-        Ok(())
-    }
-
-    pub fn needs_prefill(&self, slot: usize, g: &BatchGen) -> bool {
-        g.decoding.is_none() && (!g.images.is_empty() || self.e.sequence_history(slot).len() < g.ids.len() - 1)
-    }
-
-    pub fn decode_batch(&mut self, tokens: &[(usize, u32)]) -> Result<Vec<Vec<f32>>> {
-        self.e.step_active(tokens)
-    }
-
-    pub fn accept_batch(&self, slot: usize, g: &mut BatchGen, token: u32, out: &mut dyn FnMut(Ev) -> bool) -> Option<Done> {
-        let n = g.ids.len();
-        if g.decoding.is_none() {
-            g.decoding = Some(Instant::now());
-            if !out(Ev::Start { prompt: n, cached: g.cached }) {
-                return Some(g.done(Finish::Stop));
-            }
-        }
-        g.generated += 1;
-        let finish = if self.eos.contains(&token) {
-            Some(g.parser.end(out).unwrap_or(Finish::Stop))
-        } else if let Some(finish) = g.parser.push(&self.tok, token, out) {
-            Some(finish)
-        } else if !g.parser.alive {
-            Some(Finish::Stop)
-        } else if g.generated >= g.max || self.e.sequence_history(slot).len() >= self.ctx {
-            g.parser.end(out);
-            Some(Finish::Length)
-        } else {
-            g.next = Some(token);
-            None
-        };
-        finish.map(|finish| g.done(finish))
-    }
-
-}
-
-pub struct BatchGen {
-    ids: Vec<u32>,
-    images: Vec<(usize, usize, usize, Vec<u8>)>,
-    text_only: bool,
-    cached: usize,
-    started: Instant,
-    decoding: Option<Instant>,
-    next: Option<u32>,
-    generated: usize,
-    parser: Parser,
-    sampling: Sampling,
-    rng: u64,
-    max: usize,
-}
-
-impl BatchGen {
-    pub fn token(&self) -> u32 {
-        self.next.unwrap_or_else(|| *self.ids.last().unwrap())
-    }
-
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        sample_with_candidates(logits, &self.sampling, &mut self.rng, true)
-    }
-
-    fn done(&self, finish: Finish) -> Done {
-        let decoding = self.decoding.expect("started decoding");
-        Done {
-            finish, prompt: self.ids.len(), cached: self.cached, generated: self.generated,
-            prompt_ms: decoding.duration_since(self.started).as_secs_f64() * 1e3,
-            gen_ms: decoding.elapsed().as_secs_f64() * 1e3,
-        }
     }
 }
 
@@ -811,7 +600,7 @@ fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, 
     e.verify(&run)?;
     let mut next = Vec::new();
     for (i, q) in proposals.iter().enumerate() {
-        let target = Distribution::new(e.row(i), s, true);
+        let target = Distribution::new(e.row(i), s);
         let d = run[i + 1];
         let (offered, wanted) = (q.probability(d), target.probability(d));
         let ok = wanted >= offered || uniform(rng) * offered < wanted;
@@ -821,7 +610,7 @@ fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, 
             return Ok((next, n - 1));
         }
     }
-    next.push(Distribution::new(e.row(n - 1), s, true).draw(rng));
+    next.push(Distribution::new(e.row(n - 1), s).draw(rng));
     Ok((next, n - 1))
 }
 
@@ -832,7 +621,10 @@ fn initial_seed(sampling: Sampling) -> u64 {
 
 /// llama.cpp's default chain for the samplers we take: top-k, top-p, min-p, then temperature.
 fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
-    sample_with_candidates(l, s, rng, false)
+    if s.temp <= 0.0 {
+        return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    }
+    Distribution::new(l, s).draw(rng)
 }
 
 fn select_candidates(logits: &[f32], k: usize) -> Vec<u32> {
@@ -925,13 +717,6 @@ fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
     distinct_heap_candidates(logits, k).unwrap_or_else(|| select_candidates(logits, k))
 }
 
-fn sample_with_candidates(l: &[f32], s: &Sampling, rng: &mut u64, batched: bool) -> u32 {
-    if s.temp <= 0.0 {
-        return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-    }
-    Distribution::new(l, s, batched).draw(rng)
-}
-
 struct Distribution {
     tokens: Vec<u32>,
     weights: Vec<f32>,
@@ -939,15 +724,15 @@ struct Distribution {
 }
 
 impl Distribution {
-    fn new(l: &[f32], s: &Sampling, batched: bool) -> Self {
+    fn new(l: &[f32], s: &Sampling) -> Self {
         let k = if s.top_k == 0 { MAX_CANDIDATES } else { s.top_k.min(MAX_CANDIDATES) }.min(l.len());
-        let ix = if batched && k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) };
+        let ix = if k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) };
         Self::from_ranked(l, s, &ix, |i| i)
     }
 
     fn for_draft(e: &engine::qwen4::Engine, s: &Sampling) -> Self {
         let (scores, tokens) = e.draft_scores();
-        let Some(tokens) = tokens else { return Self::new(&scores, s, true) };
+        let Some(tokens) = tokens else { return Self::new(&scores, s) };
         Self::with_draft_ids(&scores, tokens, e.vocab, s)
     }
 
@@ -973,7 +758,7 @@ impl Distribution {
         for (&token, &score) in tokens.iter().zip(scores) {
             dense[token as usize] = score;
         }
-        Self::new(&dense, s, true)
+        Self::new(&dense, s)
     }
 
     fn from_ranked(l: &[f32], s: &Sampling, ix: &[u32], token: impl Fn(u32) -> u32) -> Self {
@@ -1683,7 +1468,7 @@ mod tests {
             for top_k in 0..=9 {
                 let s = super::Sampling { temp: 1.0, top_k, top_p: 0.95, min_p: 0.0, seed: None };
                 let actual = Distribution::with_draft_ids(&scores, &tokens, dense.len(), &s);
-                let expected = Distribution::new(&dense, &s, true);
+                let expected = Distribution::new(&dense, &s);
                 assert_eq!(actual.tokens, expected.tokens);
                 assert_eq!(actual.weights, expected.weights);
                 assert_eq!(actual.total, expected.total);
@@ -1708,7 +1493,7 @@ mod tests {
             for top_k in [1, 20, 64, 65, 0] {
                 let s = super::Sampling { temp: 0.8, top_k, top_p: 0.95, min_p: 0.01, seed: Some(19) };
                 let actual = Distribution::with_draft_ids(&scores, &tokens, vocab, &s);
-                let expected = Distribution::new(&dense, &s, true);
+                let expected = Distribution::new(&dense, &s);
                 assert_eq!(actual.tokens, expected.tokens);
                 assert_eq!(actual.weights, expected.weights);
                 assert_eq!(actual.total, expected.total);
@@ -1721,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_selection_keeps_seeded_order_even_with_ties() {
+    fn heap_selection_keeps_seeded_order_even_with_ties() {
         let mixed = [f32::NEG_INFINITY, -2.0, -0.0, 0.0, 7.0, 3.0, 7.0, -1.0, 4.0, 5.0];
         for scores in [&mixed[..], &[0.0, -1.0, -2.0, 0.0, 9.0, -0.0][..]] {
             for k in 1..=scores.len() {

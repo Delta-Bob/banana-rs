@@ -38,7 +38,7 @@ use super::{D, gpu_row_bytes, gpu_rows};
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A decode submission older than this aborts at its next cold layer that must stage (amdgpu kills one that runs
-/// about 2 s; `vkprobe --job-timeout`).
+/// about 2 s).
 pub const DEADLINE: Duration = Duration::from_millis(500);
 
 /// How a decode submission's cold layers were served.

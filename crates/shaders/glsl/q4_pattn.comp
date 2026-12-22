@@ -3,7 +3,7 @@
 // four heads and one group of four cells in each 16-cell tile. Decode the 8 dimensions a
 // lane needs directly from the selected record instead of staging full K and V tiles in LDS.
 // Keep the split, lane and reduction order unchanged. Only the final merge uses shared Ks.
-// KVF is fixed at engine creation: f16, q8, q4r or q4r16.
+// KVF is fixed at engine creation: f16, q8 or q4r.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -18,7 +18,7 @@ shared float ms[4][8], ls[4][8];
 shared float lut[16];
 
 
-const uint REC = KVF == 0u ? 512u : KVF == 1u ? 272u : KVF == 2u ? 144u : 160u;
+const uint REC = KVF == 0u ? 512u : KVF == 1u ? 272u : 144u;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RawR { uint v[]; };
 
 // Dimensions 4 * idx .. 4 * idx + 3 of the record. Each format uses the same scales,
@@ -28,14 +28,13 @@ vec4 read4(uint64_t addr, uint idx) {
     if (KVF == 0u) {
         return vec4(unpackHalf2x16(row.v[2u * idx]), unpackHalf2x16(row.v[2u * idx + 1u]));
     }
-    uint scale = KVF == 3u ? idx / 4u : idx / 8u;
+    uint scale = idx / 8u;
     float sc = unpackHalf2x16(row.v[scale / 2u] >> (16u * (scale & 1u))).x;
     if (KVF == 1u) {
         uint q = row.v[4u + idx];
         return vec4(ivec4(int(q) << 24, int(q) << 16, int(q) << 8, int(q)) >> 24) * sc;
     }
-    uint start = KVF == 2u ? 4u : 8u;
-    uint n = row.v[start + idx / 2u] >> (16u * (idx & 1u));
+    uint n = row.v[4u + idx / 2u] >> (16u * (idx & 1u));
     return vec4(lut[n & 15u], lut[(n >> 4) & 15u], lut[(n >> 8) & 15u], lut[(n >> 12) & 15u]) * sc;
 }
 

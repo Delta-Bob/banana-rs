@@ -1,4 +1,4 @@
-//! Command recording, submission, timeline semaphores and GPU timestamps.
+//! Command recording, submission and GPU timestamps.
 
 use std::sync::Arc;
 
@@ -213,43 +213,18 @@ impl Cmd {
 
     /// Submits and blocks until done.
     pub fn submit_wait(&self) -> Result<()> {
-        self.submit(&[], &[])?;
+        self.submit()?;
         self.wait()
     }
 
-    /// Submits, waiting on and signalling timeline semaphore values. Signals the internal fence.
-    pub fn submit(&self, waits: &[(&Timeline, u64)], signals: &[(&Timeline, u64)]) -> Result<()> {
-        unsafe { self.ctx.device.reset_fences(&[self.fence])? };
-        self.submit_inner(waits, signals, self.fence)
-    }
-
-    /// Submits without the fence, so the same (reusable) recording can be in flight many times.
-    pub fn submit_unfenced(&self, waits: &[(&Timeline, u64)], signals: &[(&Timeline, u64)]) -> Result<()> {
-        self.submit_inner(waits, signals, vk::Fence::null())
-    }
-
-    fn submit_inner(&self, waits: &[(&Timeline, u64)], signals: &[(&Timeline, u64)], fence: vk::Fence) -> Result<()> {
+    /// Submits; signals the internal fence.
+    pub fn submit(&self) -> Result<()> {
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cb)];
-        let w: Vec<_> = waits
-            .iter()
-            .map(|(t, v)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(t.sem)
-                    .value(*v)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect();
-        let s: Vec<_> = signals
-            .iter()
-            .map(|(t, v)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(t.sem)
-                    .value(*v)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect();
-        let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&w).signal_semaphore_infos(&s)];
-        unsafe { self.ctx.device.queue_submit2(self.queue, &info, fence)? };
+        let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs)];
+        unsafe {
+            self.ctx.device.reset_fences(&[self.fence])?;
+            self.ctx.device.queue_submit2(self.queue, &info, self.fence)?;
+        }
         Ok(())
     }
 
@@ -271,43 +246,6 @@ impl Drop for Cmd {
             self.ctx.device.destroy_fence(self.fence, None);
             self.ctx.device.destroy_command_pool(self.pool, None);
         }
-    }
-}
-
-pub struct Timeline {
-    ctx: Arc<Context>,
-    pub sem: vk::Semaphore,
-}
-
-impl Timeline {
-    pub fn new(ctx: &Arc<Context>, initial: u64) -> Result<Self> {
-        let mut t = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(initial);
-        let sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut t), None)? };
-        Ok(Self { ctx: ctx.clone(), sem })
-    }
-
-    pub fn signal(&self, v: u64) -> Result<()> {
-        unsafe { self.ctx.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(self.sem).value(v))? };
-        Ok(())
-    }
-
-    pub fn wait(&self, v: u64) -> Result<()> {
-        let s = [self.sem];
-        let vals = [v];
-        unsafe {
-            self.ctx.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&vals), u64::MAX)?
-        };
-        Ok(())
-    }
-
-    pub fn value(&self) -> Result<u64> {
-        Ok(unsafe { self.ctx.device.get_semaphore_counter_value(self.sem)? })
-    }
-}
-
-impl Drop for Timeline {
-    fn drop(&mut self) {
-        unsafe { self.ctx.device.destroy_semaphore(self.sem, None) };
     }
 }
 
