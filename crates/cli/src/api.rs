@@ -245,6 +245,7 @@ impl Out {
     pub fn ev(&mut self, ev: Ev) -> bool {
         let streaming = self.w.is_some();
         match ev {
+            Ev::Wait => self.ping(),
             Ev::Start { prompt, cached } => {
                 (self.prompt, self.cached) = (prompt, cached);
                 if !streaming {

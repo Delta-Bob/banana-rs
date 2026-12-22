@@ -55,6 +55,8 @@ pub struct Gen {
 }
 
 pub enum Ev {
+    /// still working, with nothing to show yet (now and then)
+    Wait,
     /// the prompt is in: its token count, of which `cached` came from the prompt cache
     Start { prompt: usize, cached: usize },
     Think(String),
@@ -138,8 +140,9 @@ impl Engine {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         match self { Engine::Qwen4(e) => e.prefill(tokens), Engine::Muse(e) => e.prefill(tokens) }
     }
-    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e) => e.prefill_with(tokens, progress), Engine::Muse(e) => e.prefill_with(tokens, progress) }
+    /// `progress` returns false to stop (Muse only).
+    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
+        match self { Engine::Qwen4(e) => e.prefill_with(tokens, &mut |n| { progress(n); }), Engine::Muse(e) => e.prefill_with(tokens, progress) }
     }
     fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         match self { Engine::Qwen4(e) => e.verify_view(tokens), Engine::Muse(e) => e.verify_view(tokens) }
@@ -150,8 +153,8 @@ impl Engine {
     fn draft_history(&mut self, tokens: &[u32]) -> Result<()> {
         self.qwen4_mut().draft_history(tokens)
     }
-    fn add_image(&mut self, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.add_image(start, nx, ny, emb), Engine::Muse(e) => e.add_image(start, nx, ny, emb) }
+    fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
+        match self { Engine::Qwen4(e) => e.add_image(start, nx, ny, emb), Engine::Muse(e) => e.add_image(key, start, nx, ny, emb) }
     }
     fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
         match (self, v) {
@@ -211,7 +214,10 @@ pub struct Model {
     bos: String,
     pub sampling: Sampling,
     pub spec: bool,
-    /// (first slot, content hash) of the images in the engine
+    /// The days conversations started on, the latest last: Muse's prompt begins with the date, and a conversation that
+    /// runs past midnight must keep its own to stay cached.
+    dates: Vec<String>,
+    /// (first slot, content hash) of the images in the engine (Qwen4; Muse's engine keeps them)
     imgs: Vec<(usize, u64)>,
     batch_images: Vec<Vec<(usize, u64)>>,
 }
@@ -345,7 +351,7 @@ impl Model {
             Arch::Qwen4 => Engine::Qwen4(engine::qwen4::Engine::load_batch_with(path, ctx, parallel, kv)?),
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, imgs: Vec::new(), batch_images: vec![Vec::new(); parallel] })
+        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new(), imgs: Vec::new(), batch_images: vec![Vec::new(); parallel] })
     }
 
     /// Maps API reasoning-effort names to the value the model's chat template accepts.
@@ -354,8 +360,11 @@ impl Model {
     }
 
     /// The prompt text, and whether it leaves the model thinking.
-    fn render(&self, g: &Gen) -> Result<(String, bool)> {
+    fn render(&self, g: &Gen, date: Option<&str>) -> Result<(String, bool)> {
         let mut ctx = json!({"messages": g.messages, "add_generation_prompt": true});
+        if let Some(d) = date {
+            ctx["current_date"] = d.into();
+        }
         if !self.bos.is_empty() {
             ctx["bos_token"] = self.bos.as_str().into();
         }
@@ -414,13 +423,13 @@ impl Model {
     /// The prompt's token count (images by their size alone).
     pub fn count(&self, g: &Gen) -> Result<usize> {
         let sizes = g.images.iter().map(|b| self.img_grid(b)).collect::<Result<Vec<_>>>()?;
-        let (text, _) = self.render(g)?;
+        let (text, _) = self.render(g, None)?;
         let raw = self.tok.encode(&text, true);
         Ok(self.expand(&raw, &sizes)?.0.len())
     }
 
-    fn prompt(&self, g: &Gen, sizes: &[(usize, usize)]) -> Result<(Vec<u32>, Vec<(usize, usize, usize, usize)>, bool)> {
-        let (text, thinking) = self.render(g)?;
+    fn prompt(&self, g: &Gen, sizes: &[(usize, usize)], date: Option<&str>) -> Result<(Vec<u32>, Vec<(usize, usize, usize, usize)>, bool)> {
+        let (text, thinking) = self.render(g, date)?;
         let raw = self.tok.encode(&text, true);
         let (ids, placed) = self.expand(&raw, sizes)?;
         ensure!(!ids.is_empty(), "empty prompt");
@@ -434,44 +443,81 @@ impl Model {
         let t0 = Instant::now();
         let imgs = g.images.iter().map(|b| load_img(b, self.arch)).collect::<Result<Vec<_>>>()?;
         let sizes: Vec<_> = imgs.iter().map(|img| (img.w / self.arch.cell(), img.h / self.arch.cell())).collect();
-        let (ids, placed, thinking) = self.prompt(g, &sizes)?;
-
-        // prompt cache: continue the engine's tokens, or restore the snapshot taken one token before the last
-        // prompt's end, or start over; images in the reused part must be the same
-        let have = self.e.tokens();
-        let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
-        for &(s, key) in &self.imgs {
-            if s < common && !placed.iter().any(|&(ps, k, _, _)| ps == s && imgs[k].key == key) {
-                common = common.min(s);
+        let (ids, placed, thinking, from) = if let Engine::Muse(_) = &self.e {
+            let today = text::strftime_now("%Y-%m-%d");
+            if self.dates.last() != Some(&today) {
+                self.dates.push(today);
+                self.dates.drain(..self.dates.len().saturating_sub(3));
             }
-        }
-        let from = if common == have.len() && common < ids.len() {
-            common
-        } else if let Some(p) = self.e.saved().filter(|&p| p <= common && p < ids.len()) {
-            self.e.restore()?;
-            p
+            let mut best = None;
+            for d in self.dates.iter().rev() {
+                let (ids, placed, thinking) = self.prompt(g, &sizes, Some(d))?;
+                let keys: Vec<_> = placed.iter().map(|p| (p.0, imgs[p.1].key)).collect();
+                let Engine::Muse(e) = &self.e else { unreachable!() };
+                let n = e.reusable(&ids, &keys);
+                if best.as_ref().is_none_or(|b: &(usize, _, _, _, _)| n > b.0) {
+                    best = Some((n, ids, placed, thinking, keys));
+                }
+            }
+            let (_, ids, placed, thinking, keys) = best.unwrap();
+            let Engine::Muse(e) = &mut self.e else { unreachable!() };
+            let from = e.resume(&ids, &keys)?;
+            (ids, placed, thinking, from)
         } else {
-            self.e.reset()?;
-            0
+            let (ids, placed, thinking) = self.prompt(g, &sizes, None)?;
+            // prompt cache: continue the engine's tokens, or restore the snapshot taken one token before the last
+            // prompt's end, or start over; images in the reused part must be the same
+            let have = self.e.tokens();
+            let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            for &(s, key) in &self.imgs {
+                if s < common && !placed.iter().any(|&(ps, k, _, _)| ps == s && imgs[k].key == key) {
+                    common = common.min(s);
+                }
+            }
+            let from = if common == have.len() && common < ids.len() {
+                common
+            } else if let Some(p) = self.e.saved().filter(|&p| p <= common && p < ids.len()) {
+                self.e.restore()?;
+                p
+            } else {
+                self.e.reset()?;
+                0
+            };
+            (ids, placed, thinking, from)
         };
         self.imgs.retain(|&(s, _)| s < from);
         for &(s, k, nx, ny) in placed.iter().filter(|p| p.0 >= from) {
             let im = &imgs[k];
             let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &im.rgb, im.w, im.h)?;
             ensure!((enx, eny) == (nx, ny), "image grid");
-            self.e.add_image(s, nx, ny, emb)?;
+            self.e.add_image(im.key, s, nx, ny, emb)?;
             self.imgs.push((s, im.key));
         }
         let n = ids.len();
         if from < n - 1 {
             // progress on one line that rewrites itself, on a terminal only
             let (t, total, tty) = (Instant::now(), n - from, std::io::stderr().is_terminal());
-            self.e.prefill_with(&ids[from..n - 1], &mut |done| {
-                let s = t.elapsed().as_secs_f64();
-                if tty {
-                    eprint!("\r\x1b[K    prefill {}/{total} tokens, {s:.1} s, {:.0} tok/s", done + 1, done as f64 / s.max(1e-9));
+            // Muse: a snapshot after the system prompt and its tools, which other conversations share
+            let shared = self.muse.and_then(|m| ids.iter().position(|&t| t == m.eot)).map(|i| i + 1).filter(|&i| i >= from + 1024 && i < n - 1);
+            let mut start = from;
+            for end in shared.into_iter().chain([n - 1]) {
+                let mut alive = true;
+                self.e.prefill_with(&ids[start..end], &mut |done| {
+                    let (s, done) = (t.elapsed().as_secs_f64(), start - from + done);
+                    if tty {
+                        eprint!("\r\x1b[K    prefill {}/{total} tokens, {s:.1} s, {:.0} tok/s", done + 1, done as f64 / s.max(1e-9));
+                    }
+                    alive = out(Ev::Wait);
+                    alive
+                })?;
+                if !alive && self.arch == Arch::Muse {
+                    return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms: t0.elapsed().as_secs_f64() * 1e3, gen_ms: 0.0 });
                 }
-            })?;
+                if end < n - 1 {
+                    self.e.save()?;
+                }
+                start = end;
+            }
             if tty {
                 eprint!("\r\x1b[K");
             }
@@ -502,7 +548,15 @@ impl Model {
         let mut accepted = 0;
         let mut draft_time = std::time::Duration::ZERO;
         let mut verify_time = std::time::Duration::ZERO;
+        let mut beat = Instant::now();
         let finish = 'run: loop {
+            // a tool call is only sent once complete
+            if beat.elapsed().as_secs() >= 2 {
+                if !out(Ev::Wait) {
+                    break Finish::Stop;
+                }
+                beat = Instant::now();
+            }
             for &t in &next {
                 generated += 1;
                 if self.eos.contains(&t) {
@@ -565,7 +619,7 @@ impl Model {
         let started = Instant::now();
         let sizes = g.images.iter().map(|bytes| self.img_grid(bytes)).collect::<Result<Vec<_>>>()?;
         let keys: Vec<_> = g.images.iter().map(|bytes| image_key(bytes)).collect();
-        let (ids, placed, thinking) = self.prompt(&g, &sizes)?;
+        let (ids, placed, thinking) = self.prompt(&g, &sizes, None)?;
         let reusable = |sequence: usize| {
             let have = self.e.sequence_history(sequence);
             let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
@@ -1392,7 +1446,7 @@ mod tests {
     }
     fn ev_detail(ev: Ev) -> (String, String) {
         match ev {
-            Ev::Start { .. } => ("start".into(), String::new()),
+            Ev::Start { .. } | Ev::Wait => ("start".into(), String::new()),
             Ev::Think(s) => ("think".into(), s),
             Ev::Text(s) => ("text".into(), s),
             Ev::Tool { name, args } => ("tool".into(), format!("{name}:{args}")),

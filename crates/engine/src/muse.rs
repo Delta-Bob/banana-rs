@@ -6,6 +6,7 @@
 //! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16, q8 (per-32 f32
 //! scale) or q4 (per-32 f16 scale/offset). The math is `cpu_ref::muse`'s.
 
+mod cache;
 mod draft;
 mod pack;
 pub mod vision;
@@ -19,6 +20,7 @@ use model::ggml::{GgmlType, row};
 use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
+use cache::{Parked, Snap};
 use draft::Draft;
 use pack::{Lin, Packer};
 
@@ -35,6 +37,8 @@ const WAVE: u32 = 32;
 pub const NT: usize = 16;
 /// Slots of a local layer's KV ring (MUSE_RING): the window, and the tokens a dropped draft may have overwritten.
 const RING: usize = 2048 + 64;
+/// Prefill snapshots about every this many tokens.
+const SNAP_EVERY: usize = 16384;
 /// `Engine::gemm` flags
 const HALF: u32 = 1;
 const ADD: u32 = 2;
@@ -193,11 +197,14 @@ fn softcap(c: &model::muse::Config, v: f32) -> f32 {
     c.softcap * (v * c.logit_scale / c.softcap).tanh()
 }
 
+#[derive(Clone)]
 struct Image {
+    /// Identifies its content.
+    key: u64,
     start: usize,
     nx: usize,
     ny: usize,
-    emb: Vec<f32>,
+    emb: Arc<Vec<f32>>,
 }
 
 
@@ -208,9 +215,9 @@ pub struct Engine {
     /// The local layers' KV rings (then the drafter's), and a cache per global layer whose memory grows with the context.
     kv: Buffer,
     kv_global: Vec<SparseBuffer>,
-    /// Prompt-cache snapshot (in host memory): a copy of the local layers' KV rings.
-    snap: Buffer,
-    snap_at: Option<usize>,
+    /// The prompt cache (`cache`): snapshots of this conversation, by position, and other conversations, the most recent last.
+    snaps: Vec<Snap>,
+    parked: Vec<Parked>,
     /// Grows to `vision::SCRATCH_BYTES` with the first image.
     scratch: SparseBuffer,
     embed_host: Buffer,
@@ -303,7 +310,6 @@ impl Engine {
         let local_bytes = n_local * ring_bytes + if draft.is_some() { draft::KV_BYTES as u64 } else { 0 };
         let global_bytes = n_global * max_ctx as u64 * stride as u64;
         let kv_buf = Buffer::new(&ctx, local_bytes, Mem::Device)?;
-        let snap = Buffer::new(&ctx, local_bytes, Mem::Readback)?;
         let kv_global = (0..n_global)
             .map(|_| SparseBuffer::new(&ctx, max_ctx as u64 * stride as u64, KV_PAGE))
             .collect::<Result<Vec<_>>>()?;
@@ -348,8 +354,8 @@ impl Engine {
             _weights: weights_buf,
             kv: kv_buf,
             kv_global,
-            snap,
-            snap_at: None,
+            snaps: Vec::new(),
+            parked: Vec::new(),
             scratch: scratch_buf,
             embed_host,
             logits,
@@ -381,7 +387,7 @@ impl Engine {
 
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
-        self.snap_at = None;
+        self.snaps.clear();
         self.tokens.clear();
         self.images.clear();
         Ok(())
@@ -389,40 +395,6 @@ impl Engine {
 
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
-    }
-
-    /// Snapshots the current position for the prompt cache. Global layers keep every position, so only the
-    /// local layers' rings (which later tokens overwrite) need a copy; the snapshot holds while `pos` stays at or
-    /// past it.
-    pub fn save(&mut self) -> Result<()> {
-        self.ring_copy(true)?;
-        self.snap_at = Some(self.pos);
-        Ok(())
-    }
-
-    pub fn saved(&self) -> Option<usize> {
-        self.snap_at
-    }
-
-    /// Goes back to the last `save` (dropping the tokens and images after it).
-    pub fn restore(&mut self) -> Result<()> {
-        let at = self.snap_at.ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
-        self.ring_copy(false)?;
-        self.pos = at;
-        self.tokens.truncate(at);
-        self.images.retain(|im| im.start < at);
-        Ok(())
-    }
-
-    fn ring_copy(&self, save: bool) -> Result<()> {
-        self.cmd.begin(false)?;
-        if save {
-            self.cmd.copy(&self.kv, 0, &self.snap, 0, self.snap.size);
-        } else {
-            self.cmd.copy(&self.snap, 0, &self.kv, 0, self.snap.size);
-        }
-        self.cmd.end()?;
-        self.cmd.submit_wait()
     }
 
     pub fn room(&self) -> usize {
@@ -439,9 +411,7 @@ impl Engine {
         assert!(n <= RING - self.w.cfg.sliding_window || self.pos <= RING, "Muse rewind of {n} tokens at position {}", self.pos);
         if n > 0 {
             self.pos -= n;
-            if self.snap_at.is_some_and(|at| at > self.pos) {
-                self.snap_at = None;
-            }
+            self.snaps.retain(|s| s.at <= self.pos);
             self.tokens.truncate(self.pos);
             self.images.retain(|im| im.start + im.nx * im.ny <= self.pos);
         }
@@ -612,9 +582,8 @@ impl Engine {
         self.capped = 0;
     }
 
-    /// Runs `toks` at the current position. `logits`: of how many rows, from the last back. `feed`: the drafter gets
-    /// its context features of these tokens.
-    fn run_chunk(&mut self, toks: &[u32], logits: usize, feed: bool) -> Result<()> {
+    /// Runs `toks` at the current position. `logits`: of how many rows, from the last back.
+    fn run_chunk(&mut self, toks: &[u32], logits: usize) -> Result<()> {
         let (pos0, t) = (self.pos, toks.len());
         for b in &mut self.kv_global {
             b.ensure_resident(((pos0 + t) * self.stride) as u64)?;
@@ -634,7 +603,7 @@ impl Engine {
         } else {
             self.copy_f32(self.embed_host.addr, x, t * D);
         }
-        let draft = self.draft.as_ref().filter(|_| feed);
+        let draft = self.draft.as_ref();
         self.norm(t, mp, x, Some((self.layers[0].attn_norm, self.w.cfg.eps)), a8);
         for (li, layer) in self.layers.iter().enumerate() {
             if let Some(d) = draft {
@@ -673,10 +642,11 @@ impl Engine {
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_with(tokens, &mut |_| {})
+        self.prefill_with(tokens, &mut |_| true)
     }
 
-    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
+    /// `progress` gets the tokens done after each chunk; false stops there (and returns no logits).
+    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
         ensure!(tokens.len() <= self.max_ctx - self.pos, "context full ({} tokens)", self.max_ctx);
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -684,9 +654,14 @@ impl Engine {
         let mut done = 0;
         for chunk in tokens.chunks(self.chunk) {
             done += chunk.len();
-            // the drafter looks back 2048 tokens
-            self.run_chunk(chunk, (done == tokens.len()) as usize, done + self.w.cfg.sliding_window > tokens.len())?;
-            progress(done);
+            self.run_chunk(chunk, (done == tokens.len()) as usize)?;
+            if !progress(done) {
+                return Ok(Vec::new());
+            }
+            // a place to go back to if a later prompt changes something after it
+            if self.pos % SNAP_EVERY < chunk.len() && done < tokens.len() {
+                self.save()?;
+            }
         }
         Ok(self.row(0).to_vec())
     }
@@ -709,7 +684,7 @@ impl Engine {
     pub fn verify(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!((1..=NT).contains(&tokens.len()), "Muse Glimmer verifies 1 to {NT} tokens per step");
         ensure!(self.pos + tokens.len() <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-        self.run_chunk(tokens, tokens.len(), true)
+        self.run_chunk(tokens, tokens.len())
     }
 
     /// The logits after the first of `tokens`.
@@ -748,7 +723,7 @@ impl Engine {
     }
     pub fn add_sequence_image(&mut self, sequence: usize, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(sequence == 0, "Muse Glimmer has only one sequence");
-        self.add_image(start, nx, ny, emb)
+        self.add_image(0, start, nx, ny, emb)
     }
     pub fn release_serving_scratch(&mut self) -> Result<()> {
         Ok(())
@@ -764,10 +739,10 @@ impl Engine {
         ensure!(tokens.len() == 1 && tokens[0].0 == 0, "Muse Glimmer does not support batched steps");
         Ok(vec![self.step(tokens[0].1)?])
     }
-    pub fn add_image(&mut self, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
+    pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(emb.len() == nx * ny * D, "image embedding has {} values, expected {}", emb.len(), nx * ny * D);
         ensure!(self.images.last().is_none_or(|im| im.start + im.nx * im.ny <= start), "bad image placement");
-        self.images.push(Image { start, nx, ny, emb });
+        self.images.push(Image { key, start, nx, ny, emb: Arc::new(emb) });
         Ok(())
     }
 }

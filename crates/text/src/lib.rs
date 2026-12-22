@@ -4,5 +4,5 @@
 pub mod template;
 pub mod tokenizer;
 
-pub use template::ChatTemplate;
+pub use template::{ChatTemplate, strftime_now};
 pub use tokenizer::Tokenizer;

@@ -472,3 +472,51 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
     assert!(diff == 0.0, "restored logits differ from a fresh prefill by {diff:e}");
     Ok(())
 }
+
+/// Prompt cache over several conversations (MUSE_SNAP=1): one that another replaced, one that branches off early, and
+/// one cut back to a snapshot must all continue with the logits of a fresh prefill.
+#[test]
+fn muse_conversations() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
+    let mut e = engine::muse::Engine::load_with(&path, 32768, None, "q4r")?;
+    let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
+    let (system, a, b, more) = (seq(3000, 37), seq(6000, 53), seq(5000, 71), seq(64, 91));
+    let a = [&system[..], &a, &more].concat();
+    let b = [&system[..], &b, &more].concat();
+    // the cuts keep the chunks, and so the rounding, the same
+    let run = |e: &mut engine::muse::Engine, ids: &[u32], want: usize| -> anyhow::Result<Vec<f32>> {
+        let from = e.resume(ids, &[])?;
+        assert_eq!(from, want);
+        if from == 0 {
+            e.prefill(&ids[..3000])?;
+            e.save()?;
+        }
+        if from < ids.len() - 64 {
+            e.prefill(&ids[from.max(3000)..ids.len() - 64])?;
+            e.save()?;
+        }
+        e.prefill(&ids[ids.len() - 64..])
+    };
+    let la = run(&mut e, &a, 0)?;
+    let lb = run(&mut e, &b, 3000)?;
+    assert!(run(&mut e, &a, 9000)? == la, "a parked conversation differs");
+    assert!(run(&mut e, &b, 8000)? == lb, "the branch differs");
+    // tokens past the snapshot are dropped, and far back only the system prompt is left
+    for t in 0..70 {
+        e.step(t)?;
+    }
+    assert!(run(&mut e, &b, 8000)? == lb, "a cut back conversation differs");
+    e.reset()?;
+    assert!(run(&mut e, &a, 9000)? == la, "a parked conversation differs after a reset");
+    // a parked conversation keeps all its snapshots
+    e.reset()?;
+    for c in a.chunks(1000) {
+        e.prefill(c)?;
+        e.save()?;
+    }
+    assert_eq!(e.resume(&[&system[..], &more].concat(), &[])?, 3000);
+    assert_eq!(e.reusable(&[&a[..7100], &more].concat(), &[]), 7000);
+    eprintln!("conversations: ok");
+    Ok(())
+}

@@ -62,7 +62,7 @@ cargo build --release
 - `gsq:IQ3_XXS` - Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO 3-bit)
 - `muse:Q4_K` - Muse Glimmer 1.5 30B dense multimodal (INT4 Q4_K + DFlash-2 drafter + `muse-glimmer-1.5` vision projector)
 
-Both architectures speak the same OpenAI/Anthropic APIs. Muse Glimmer supports chat, streaming, reasoning (`to=self`), commentary, tool calling (ATEM markup) and image inputs; its output parser stops on `<|eot|>`/`<|end_of_text|>` and extracts tool calls from `to=<tool>` messages.
+Both architectures speak the same OpenAI/Anthropic APIs. Muse Glimmer supports chat, streaming, reasoning (`to=self`), commentary, tool calling (ATEM markup) and image inputs; its output parser stops on `<|eot|>`/`<|end_of_text|>` and extracts tool calls from `to=<tool>` messages. For coding harnesses, its prompt cache keeps several conversations (side requests don't evict the main one; up to about 5 GB of host memory) and goes back to the last snapshot before a change in an earlier message.
 
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.
