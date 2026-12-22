@@ -1,5 +1,5 @@
 # banana-rs
-super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4. rust + vulkan.
+super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4 (RX 9070 / 9070 XT). rust + vulkan.
 
 - built for rdna4 only, so the kernels don't compromise
 - speculative decoding (mtp for qwen4, dflash-2 for muse)
@@ -16,10 +16,24 @@ speeds are the median across the whole context range (8k to 262k)
 \* out of gpu memory at 262k context unless part of the model runs on the cpu.
 
 ## Requirements
-- an RDNA4 gpu
+- an RDNA4 gpu (see below)
 - linux with a vulkan radv driver
-- `glslangValidator` for the shaders
+- `glslangValidator` for the shaders (only to build)
 - free disk space for model
+
+### Which gpus
+| gpu | vram | status |
+|---|---:|---|
+| RX 9070 | 16 GB | tested, all the speeds above are from it |
+| RX 9070 XT | 16 GB | untested, should work: same chip with more cores |
+| Radeon AI PRO R9700 | 32 GB | untested, should work: same chip as the 9070 XT with twice the vram |
+| RX 9060 XT 16 GB | 16 GB | untested, may work but slower: half the cores and memory bandwidth of the 9070 XT |
+| RX 9060, 9060 XT 8 GB | 8 GB | not supported, too little vram |
+
+if you run it on an untested one, open an issue with how it went.
+
+## Download
+a prebuilt linux x86-64 binary is on the [releases page](https://github.com/Delta-Bob/banana-rs/releases/latest). it needs a cpu with avx2 and glibc 2.34 or newer.
 
 ## Build
 ```bash
