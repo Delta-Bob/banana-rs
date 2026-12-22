@@ -517,6 +517,14 @@ fn muse_conversations() -> anyhow::Result<()> {
     }
     assert_eq!(e.resume(&[&system[..], &more].concat(), &[])?, 3000);
     assert_eq!(e.reusable(&[&a[..7100], &more].concat(), &[]), 7000);
+    // with all snapshots taken, parking must not drop the one gone back to
+    e.reset()?;
+    for c in a[..8000].chunks(500) {
+        e.prefill(c)?;
+        e.save()?;
+    }
+    e.prefill(&a[8000..])?;
+    assert_eq!(e.resume(&[&a[..1200], &more].concat(), &[])?, 1000);
     eprintln!("conversations: ok");
     Ok(())
 }

@@ -48,19 +48,24 @@ fn reusable(tokens: &[u32], old: &[Image], snaps: &[Snap], ids: &[u32], images: 
     snaps.iter().rev().map(|s| s.at).find(|&at| at <= common && at < ids.len()).unwrap_or(0)
 }
 
-/// Drops the snapshot closest to its neighbours: never the first (the system prompt's) or the last.
-fn thin(snaps: &mut Vec<Snap>) -> Snap {
-    let i = (1..snaps.len() - 1).min_by_key(|&i| snaps[i + 1].at - snaps[i - 1].at).unwrap();
+/// Drops the snapshot closest to its neighbours: never the first (the system prompt's), the last or the one at `keep`.
+fn thin(snaps: &mut Vec<Snap>, keep: usize) -> Snap {
+    let i = (1..snaps.len() - 1).filter(|&i| snaps[i].at != keep).min_by_key(|&i| snaps[i + 1].at - snaps[i - 1].at).unwrap();
     snaps.remove(i)
 }
 
 impl Engine {
     /// Snapshots the current position.
     pub fn save(&mut self) -> Result<()> {
+        self.save_keeping(0)
+    }
+
+    /// `save`, without dropping the snapshot at `keep` to make room.
+    fn save_keeping(&mut self, keep: usize) -> Result<()> {
         if self.saved() == Some(self.pos) {
             return Ok(());
         }
-        let rings = if self.snaps.len() < SNAPS { Buffer::new(&self.ctx, self.kv.size, Mem::Readback)? } else { thin(&mut self.snaps).rings };
+        let rings = if self.snaps.len() < SNAPS { Buffer::new(&self.ctx, self.kv.size, Mem::Readback)? } else { thin(&mut self.snaps, keep).rings };
         self.cmd.begin(false)?;
         self.cmd.copy(&self.kv, 0, &rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
@@ -125,7 +130,7 @@ impl Engine {
         if self.pos < WORTH {
             return Ok(());
         }
-        self.save()?;
+        self.save_keeping(at)?;
         let bytes = (self.pos * self.stride) as u64;
         let kv = Buffer::new(&self.ctx, bytes * self.kv_global.len() as u64, Mem::Readback)?;
         self.cmd.begin(false)?;
