@@ -32,6 +32,8 @@
 layout(constant_id = 2) const uint NTS = 1u;
 layout(constant_id = 3) const uint XSN = 8704u;
 layout(constant_id = 4) const uint BAT = 0u;
+// the columns BAT stages at a time: 2048, or fewer to keep the LDS under 32 KB (over it, half the waves fit)
+const uint SC = XSN / NTS / 17u * 16u;
 shared float xs[XSN];
 #define XS(i) xs[XP(i)]
 // plain, combine: a lane's 64 activations per token come straight from memory into registers (no staging, no
@@ -110,6 +112,7 @@ void main() {
     q4_init(tid);
     float acc[NT], ss[NT], r[NT];
     [[unroll]] for (uint t = 0u; t < NT; t++) { acc[t] = 0.0; ss[t] = 0.0; r[t] = 1.0; }
+    const bool PIECES = MODE == 1u && BAT != 0u && SC < 2048u;   // hc down stages in the loop below
     if (MODE == 1u) {
         // xn_s = x_s r g: x_s g goes to LDS, 1/rms r is applied to the dot products
         [[unroll]] for (uint t = 0u; t < NT; t++) {
@@ -119,7 +122,7 @@ void main() {
                 uint i = 4u * (tid + 256u * j);
                 vec4 v = V4(p.x).v[(o + i) / 4u], wv = v * V4(p.a0).v[(s * p.d + i) / 4u];
                 ss[t] += dot(v, v);
-                XS(t * cs + i) = wv.x; XS(t * cs + i + 1u) = wv.y; XS(t * cs + i + 2u) = wv.z; XS(t * cs + i + 3u) = wv.w;
+                if (!PIECES) { XS(t * cs + i) = wv.x; XS(t * cs + i + 1u) = wv.y; XS(t * cs + i + 2u) = wv.z; XS(t * cs + i + 3u) = wv.w; }
             }
         }
         barrier();
@@ -148,20 +151,30 @@ void main() {
         // K-quant sums), then added as that kernel's xor-16 and xor-8 steps add them (fp add commutes exactly)
         float zero = uintBitsToFloat(p.n >> 31), part[4][NTD];
         [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint t = 0u; t < NT; t++) part[j][t] = zero;
-        for (uint q = 0u; q < ks / 2048u; q++) {
+        const uint H = 2048u / SC;
+        for (uint q = 0u; q < ks / 2048u; q++) [[unroll]] for (uint h = 0u; h < H; h++) {
+            uint c0 = 2048u * q + SC * h;   // the first staged column
             if (MODE != 1u) {
                 barrier();
-                for (uint i = tid; i < NTS * 512u; i += gl_WorkGroupSize.x) {
-                    uint t = i / 512u, c = 4u * (i % 512u);
-                    vec4 v = V4(p.x).v[(t * p.k + 2048u * q + c) / 4u];
-                    uint f = t * 2048u + c;
+                for (uint i = tid; i < NTS * SC / 4u; i += gl_WorkGroupSize.x) {
+                    uint t = i / (SC / 4u), c = 4u * (i % (SC / 4u));
+                    vec4 v = V4(p.x).v[(t * p.k + c0 + c) / 4u];
+                    uint f = t * SC + c;
                     XS(f) = v.x; XS(f + 1u) = v.y; XS(f + 2u) = v.z; XS(f + 3u) = v.w;
                 }
                 barrier();
+            } else if (SC < 2048u) {
+                barrier();
+                if (tid < SC / 4u) [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    if (t >= NTS) break;
+                    uint c = 4u * tid, f = t * SC + c;
+                    vec4 v = V4(p.x).v[((t * 4u + s) * p.d + c0 + c) / 4u], wv = v * V4(p.a0).v[(s * p.d + c0 + c) / 4u];
+                    XS(f) = wv.x; XS(f + 1u) = wv.y; XS(f + 2u) = wv.z; XS(f + 3u) = wv.w;
+                }
+                barrier();
             }
-            uint x0 = MODE == 1u ? 0u : 0u - 2048u * q;
-            [[unroll]] for (uint j = 0u; j < (32u / tpr); j++)
-                if (valid) dotn(w + uint64_t(row) * rb, tl + tpr * j + 32u * q, x0, 2048u, NTS, part[j]);
+            [[unroll]] for (uint j = 0u; j < 32u / tpr; j++)
+                if (j * H / (32u / tpr) == h && valid) dotn(w + uint64_t(row) * rb, tl + tpr * j + 32u * q, 0u - c0, SC, NTS, part[j]);
         }
         [[unroll]] for (uint t = 0u; t < NT; t++) {
             if (tpr == 8u) acc[t] = (part[0][t] + part[2][t]) + (part[1][t] + part[3][t]);

@@ -41,6 +41,8 @@ fn main() -> Result<()> {
         "the corpus is too short for the full-context case"
     );
 
+    // the n-gram table in RAM: SSD stalls must not show in the rates
+    engine::NGRAM_RAM.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut engine = Engine::load_with(&path, CONTEXT, true, &kv)?;
     ensure!(engine.has_mtp(), "MTP unavailable");
     let mut prefix = 0;

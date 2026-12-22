@@ -1604,6 +1604,11 @@ impl Engine {
         self.routes.read(0, 8 * self.n_layers)
     }
 
+    /// The experts of every token of the last decode step, [token][layer][8].
+    pub fn step_routes(&self) -> Vec<u32> {
+        self.routes.read(0, 8 * self.n_layers * self.last_nt)
+    }
+
     pub fn cache_hit_rate(&self) -> f64 {
         self.cache.hits as f64 / self.cache.uses.max(1) as f64
     }
@@ -2018,10 +2023,10 @@ impl Graph {
             gu(l.sh_ty, if nt % 2 == 0 { 2 } else { 0 }, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
             self.mv_b(r, nt, "shared_down", PLAIN, &l.sh_down, sh_act, s.moe, [0; 4], [D as u32, 0], true);
         }
-        gu(l.gu_ty, if nt % 2 == 0 { 3 } else { 0 }, s.ids, l.table, s.act, l.up_off, 8, true);
+        gu(l.gu_ty, if nt > 1 { 3 } else { 0 }, s.ids, l.table, s.act, l.up_off, 8, true);
         let push = Push::new().u64(s.act).u64(s.ids).u64(s.wts).u64(l.table).u64(s.res).u32(0).u32(l.down_off).u32(ff as u32).u32(D as u32).u32(8).u32(DROWS);
         let push = push.u64(s.lo + 256 * 4).u64(s.moe).u32((HC * (self.cfg.hc_rank + 4)) as u32).u64(p.grid.addr);
-        r.go("moe_down", &p.moe[&(l.d_ty, 1)], [(D / (MOE_WG / WAVE_SIZE as usize) / DROWS as usize) as u32, n32, 1], push, true);
+        r.go("moe_down", &p.moe[&(l.d_ty, 1)], [n32, (D / (MOE_WG / WAVE_SIZE as usize) / DROWS as usize) as u32, 1], push, true);
         self.ablate(r, s.res, nt);
         if let Some(dbg) = dbg {
             copy(r, s.res + ((nt - 1) * HC * D * 4) as u64, dbg, HC * D, true);
@@ -2298,11 +2303,11 @@ impl Graph {
     #[allow(clippy::too_many_arguments)]
     fn mv_b(&self, r: &Rec<'_, Pipes>, nt: usize, label: &str, mode: u32, lin: &Lin, x: u64, y: u64, a: [u64; 4], st: [u32; 2], bar: bool) {
         let sg = WAVE_SIZE as usize;
-        // Two-row HC down products reuse their normalized tile. Two-row Q8_0 projections use a whole wave (32
+        // HC down products of several rows reuse their normalized tile. Two-row Q8_0 projections use a whole wave (32
         // lanes a row); the other formats, and the large output head, keep eight (their decode is dearer per
         // byte, and more rows in flight hide it: GSQ's mixed K/IQ quants verify 0.6 ms a step faster).
         let bat = sg == 32 && ((mode & BATCHED != 0 && nt > 1 && lin.k % 2048 == 0)
-            || (mode == HC_DOWN && nt == 2 && D == 2048));
+            || (mode == HC_DOWN && nt > 1 && D == 2048));
         let mode = mode & !BATCHED;
         assert!(mode == PLAIN || lin.parts.len() == 1, "{label}: only plain products take mixed formats");
         let ks = match mode {
@@ -2311,8 +2316,8 @@ impl Graph {
             _ => lin.k,
         };
         let lds = match mode {
-            _ if bat => 2176 * nt as u32,
-            HC_DOWN => 2176 * nt as u32,
+            _ if bat => (if nt > 3 { 1088 } else { 2176 }) * nt as u32,
+            HC_DOWN => 2176,
             HC_UP => 2176,
             _ => 64,
         };

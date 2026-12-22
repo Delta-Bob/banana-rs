@@ -267,6 +267,7 @@ dependencies = [
  "model",
  "rayon",
  "shaders",
+ "text",
  "vk",
 ]
 

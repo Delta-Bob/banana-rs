@@ -285,19 +285,29 @@ fn qwen4_wide_verify_matches_steps() -> anyhow::Result<()> {
     gpu.prefill(&prompt)?;
     gpu.save()?;
     let width = engine::qwen4::NT;
+    let v = gpu.vocab;
+    let next: Vec<u32> = base.iter().chain(&base).copied().take(2 * width).collect();
     let mut want = Vec::new();
-    for &token in &base[..2 * width] {
-        want.extend(gpu.verify_top(&[token])?);
+    for &token in &next {
+        want.extend(gpu.step(token)?);
     }
+    let same = |got: &[f32], at: usize, what: &str| {
+        let diff = got.iter().zip(&want[at * v..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let max: Vec<f32> = got.chunks(v).enumerate().map(|(t, g)| g.iter().zip(&want[(at + t) * v..]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)).collect();
+        assert!(diff == 0, "{what}: {diff} logits differ from single steps, by up to {max:?} per token");
+    };
+    // the first `keep` of `count` tokens are right; after the rewind, a full-width step
     for count in 2..=width {
-        gpu.restore()?;
-        let mut draft = base[..count].to_vec();
-        draft[count - 1] = 248044;
-        let top = gpu.verify_top(&draft)?;
-        assert_eq!(&top[..count - 1], &want[..count - 1], "width {count}");
-        gpu.rewind(1);
-        let top = gpu.verify_top(&base[count - 1..count - 1 + width])?;
-        assert_eq!(&top, &want[count - 1..count - 1 + width], "width {count} after rewind");
+        for keep in 1..=count {
+            gpu.restore()?;
+            let mut draft = next[..count].to_vec();
+            draft[keep..].fill(248044);
+            let l = gpu.verify(&draft)?;
+            same(&l[..keep * v], 0, &format!("{keep} of {count}"));
+            gpu.rewind(count - keep);
+            let l = gpu.verify(&next[keep..keep + width])?;
+            same(&l, keep, &format!("after {keep} of {count}"));
+        }
     }
     // Skipping the draft head and feed-forward work must leave identical MTP history.
     gpu.restore()?;
@@ -489,4 +499,91 @@ fn qwen4_block_selection_order() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Times `verify_top` by width at three depths of a 262k context (CORPUS: a text file), on the corpus's own tokens.
+#[test]
+fn qwen4_verify_width_bench() -> anyhow::Result<()> {
+    let (Ok(path), Ok(corpus)) = (std::env::var("QWEN4_GGUF"), std::env::var("CORPUS")) else { return Ok(()) };
+    let tok = text::Tokenizer::from_gguf(&model::gguf::Gguf::open(&path)?)?;
+    let toks = tok.encode(&std::fs::read_to_string(corpus)?, false);
+    let rounds = 48;
+    let need = 64 + 8 * rounds;
+    let mut gpu = load_bench(&path)?;
+    let mut done = 0;
+    let depths = std::env::var("DEPTHS").map_or(vec![8192, 131_072, 262_144 - need - 8], |v| v.split(',').map(|d| d.parse().unwrap()).collect());
+    for depth in depths {
+        if done > 0 { gpu.restore()?; }
+        gpu.prefill(&toks[done..depth])?;
+        gpu.save()?;
+        done = depth;
+        for pass in 0..2 {
+            for w in 1..=engine::qwen4::NT {
+                gpu.restore()?;
+                let mut ms = Vec::new();
+                for r in 0..rounds + 8 {
+                    let at = depth + r * w;
+                    if at + w > toks.len() || at + w > 262_143 { break; }
+                    let t = std::time::Instant::now();
+                    gpu.verify_top(&toks[at..at + w])?;
+                    if r >= 8 { ms.push(t.elapsed().as_secs_f64() * 1e3); }
+                }
+                ms.sort_by(f64::total_cmp);
+                println!("depth {depth} pass {pass} width {w}: median {:.2} ms, mean {:.2}, cache hits {:.1}%", ms[ms.len() / 2], ms.iter().sum::<f64>() / ms.len() as f64, 100.0 * gpu.cache_hit_rate());
+                if w == 8 {
+                    let ids = gpu.step_routes();
+                    let layers = ids.len() / 64;
+                    let uniq = |n: usize| (0..layers).map(|l| (0..n).flat_map(|t| ids[8 * (t * layers + l)..][..8].to_vec()).collect::<std::collections::HashSet<_>>().len()).sum::<usize>() as f64 / layers as f64;
+                    println!("   distinct experts per layer: 2 tokens {:.1}/16, 4 {:.1}/32, 8 {:.1}/64", uniq(2), uniq(4), uniq(8));
+                }
+                if std::env::var_os("WIDTH_PROFILE").is_some() {
+                    let mut k = gpu.profile(false)?;
+                    k.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    println!("   {}", k.iter().take(24).map(|(n, ms, c)| format!("{n} {ms:.2} ({c})")).collect::<Vec<_>>().join(", "));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Full-width steps against single ones on real text (CORPUS): their rounding must not matter.
+#[test]
+fn qwen4_wide_verify_quality() -> anyhow::Result<()> {
+    let (Ok(path), Ok(corpus)) = (std::env::var("QWEN4_GGUF"), std::env::var("CORPUS")) else { return Ok(()) };
+    let tok = text::Tokenizer::from_gguf(&model::gguf::Gguf::open(&path)?)?;
+    let toks = tok.encode(&std::fs::read_to_string(corpus)?, false);
+    let mut gpu = load_bench(&path)?;
+    let (at, n, v) = (8192, 512, gpu.vocab);
+    gpu.prefill(&toks[..at])?;
+    gpu.save()?;
+    let want: Vec<Vec<f32>> = toks[at..at + n].iter().map(|&t| gpu.step(t)).collect::<Result<_, _>>()?;
+    for w in [2, 3, 4, 5, engine::qwen4::NT] {
+        gpu.restore()?;
+        let (mut kls, mut top, mut nll) = (Vec::new(), 0, [0f64; 2]);
+        for (c, chunk) in toks[at..at + n].chunks(w).enumerate() {
+            for (i, got) in gpu.verify(chunk)?.chunks(v).enumerate() {
+                let p = c * w + i;
+                let best = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+                let lse = |l: &[f32]| { let m = l.iter().fold(f32::MIN, |a, &b| a.max(b)); m as f64 + l.iter().map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln() };
+                kls.push(kl(&want[p], got));
+                top += (best(&want[p]) == best(got)) as usize;
+                let y = toks[at + p + 1] as usize;
+                nll[0] += lse(&want[p]) - want[p][y] as f64;
+                nll[1] += lse(got) - got[y] as f64;
+            }
+        }
+        println!("   off at {:?}", kls.iter().enumerate().filter(|(_, k)| **k > 1e-7).map(|(i, k)| format!("{i}:{k:.0e}")).take(40).collect::<Vec<_>>());
+        kls.sort_by(f64::total_cmp);
+        let mean = kls.iter().sum::<f64>() / n as f64;
+        println!("width {w}: top-1 {top}/{n}, KL mean {mean:.2e} max {:.2e}, ppl {:.5} against {:.5}", kls[n - 1], (nll[1] / n as f64).exp(), (nll[0] / n as f64).exp());
+        assert!(mean < 1e-3, "width {w} is off");
+    }
+    Ok(())
+}
+
+/// 262k of q4r KV, the n-gram table in RAM (no SSD reads in the timings).
+fn load_bench(path: &str) -> anyhow::Result<engine::qwen4::Engine> {
+    engine::NGRAM_RAM.store(true, std::sync::atomic::Ordering::Relaxed);
+    engine::qwen4::Engine::load_with(path, 262_144, true, "q4r")
 }
