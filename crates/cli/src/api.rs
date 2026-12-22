@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
-use crate::chat::{Done, Ev, Finish, Gen, Model, Sampling};
+use crate::chat::{TOO_LONG, Done, Ev, Finish, Gen, Model, Sampling};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Api {
@@ -385,6 +385,7 @@ impl Out {
     /// An error after the stream started.
     pub fn fail(mut self, msg: &str) {
         let e = match self.api {
+            _ if msg.starts_with(TOO_LONG) => error_body(self.api, msg),
             Api::OpenAi => json!({"error": {"message": msg, "type": "server_error"}}),
             Api::Anthropic => json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
         };
@@ -405,7 +406,10 @@ pub fn chunk(w: &mut Box<dyn Write + Send>, b: &[u8]) -> std::io::Result<()> {
 
 pub fn error_body(api: Api, msg: &str) -> Value {
     match api {
-        Api::OpenAi => json!({"error": {"message": msg, "type": "invalid_request_error", "code": 400}}),
+        Api::OpenAi => {
+            let code = if msg.starts_with(TOO_LONG) { json!("context_length_exceeded") } else { json!(400) };
+            json!({"error": {"message": msg, "type": "invalid_request_error", "code": code}})
+        }
         Api::Anthropic => json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}),
     }
 }

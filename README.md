@@ -64,6 +64,47 @@ cargo build --release
 
 Both architectures speak the same OpenAI/Anthropic APIs. Muse Glimmer supports chat, streaming, reasoning (`to=self`), commentary, tool calling (ATEM markup) and image inputs; its output parser stops on `<|eot|>`/`<|end_of_text|>` and extracts tool calls from `to=<tool>` messages. For coding harnesses, its prompt cache keeps several conversations (side requests don't evict the main one; up to about 5 GB of host memory) and goes back to the last snapshot before a change in an earlier message.
 
+## Coding harnesses
+With `banana serve -m muse:Q4_K` running. Tested with opencode 2.5.1 and pi 1.11.0.
+
+opencode, in `~/.config/opencode/opencode.jsonc`:
+```jsonc
+"model": "banana/muse:Q4_K",
+"providers": {
+  "banana": {
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "none" },
+    "models": {
+      "muse:Q4_K": {
+        "name": "Muse Glimmer 1.5 30B",
+        "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] } },
+        "compatibility": { "reasoningField": "reasoning_content" },
+        "limit": { "context": 262144, "output": 32000 }
+      }
+    }
+  }
+}
+```
+
+pi, in `~/.pi/agent/models.json` (then `/thinking xhigh`, as pi sends its own level):
+```json
+{
+  "providers": {
+    "banana": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [{
+        "id": "muse:Q4_K", "name": "Muse Glimmer 1.5 30B",
+        "reasoning": true, "input": ["text", "image"],
+        "contextWindow": 262144, "maxTokens": 32000,
+        "thinkingLevelMap": { "off": null, "minimal": null, "xhigh": "xhigh" }
+      }]
+    }
+  }
+}
+```
+
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.
 the subspace was recovered from the weight edits in [Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF](https://huggingface.co/Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF) (Apache-2.0, from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)): its abliterated tensors differ from unsloth's by an exact rank 3 projection, shared by every layer, which an SVD of the difference gives back.

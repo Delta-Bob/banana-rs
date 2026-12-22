@@ -54,6 +54,9 @@ pub struct Gen {
     pub stop: Vec<String>,
 }
 
+/// How the error for a prompt over the context starts: harnesses know these words (and llama.cpp's after them), and compact.
+pub const TOO_LONG: &str = "prompt is too long";
+
 pub enum Ev {
     /// still working, with nothing to show yet (now and then)
     Wait,
@@ -433,7 +436,7 @@ impl Model {
         let raw = self.tok.encode(&text, true);
         let (ids, placed) = self.expand(&raw, sizes)?;
         ensure!(!ids.is_empty(), "empty prompt");
-        ensure!(ids.len() < self.ctx, "the prompt ({} tokens) does not fit the context ({})", ids.len(), self.ctx);
+        ensure!(ids.len() < self.ctx, "{TOO_LONG}: {} tokens exceeds the available context size ({} tokens)", ids.len(), self.ctx);
         ensure!(self.vision.is_some() || sizes.is_empty(), "no vision encoder (mmproj) loaded");
         Ok((ids, placed, thinking))
     }
