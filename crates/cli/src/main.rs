@@ -55,9 +55,9 @@ enum Cmd {
         /// No vision: the mmproj is neither downloaded nor loaded.
         #[arg(long)]
         vision_off: bool,
-        /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32 (e.g. a
-        /// refusal subspace, for abliteration without editing the weights). Bare --ablate: the built-in refusal
-        /// subspace of the model's base model (any quant of Qwen4-35B-A3B; Qwen4 only).
+        /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32
+        /// for Qwen4, or one row of 6656 f32 for Muse (e.g. a refusal subspace, for abliteration without editing the
+        /// weights). Bare --ablate: the built-in refusal subspace of Qwen4-35B-A3B (any quant) or Muse Glimmer 1.5.
         #[arg(long, num_args = 0..=1)]
         ablate: Option<Option<PathBuf>>,
     },
@@ -97,6 +97,8 @@ const REFUSAL: &[(&str, &[u8])] = &[
     // 3 directions: the SVD of the weight edits of Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF (Apache-2.0)
     // against unsloth/Qwen4-35B-A3B-GGUF, an exact rank 3 projection shared by every layer
     ("Qwen4-35B-A3B", include_bytes!("refusal-qwen4-35b-a3b.f32")),
+    // `direction` of OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored's abliteration_edit.safetensors (Apache-2.0)
+    ("Muse-Glimmer-1.5", include_bytes!("refusal-muse-glimmer-1.5-30b.f32")),
 ];
 
 /// The base model a GGUF says it is (general.basename, else general.name).
@@ -159,9 +161,6 @@ impl Router {
         eprintln!("banana: loading {}", self.build.map_or(fallback.as_str(), |b| b.name));
         eprintln!("  file      {}", path.display());
         eprintln!("  vision    {}", mmproj.as_ref().map_or(if s.vision { "off (no mmproj found)".into() } else { "off (--vision-off)".into() }, |p| p.display().to_string()));
-        if arch != "qwen4exp" && s.ablate.is_some() {
-            anyhow::bail!("--ablate is only supported for Qwen4 models (this is {arch})");
-        }
         let rows = match &s.ablate {
             None => None,
             Some(Some(f)) => Some(std::fs::read(f).map_err(|e| anyhow::anyhow!("--ablate {}: {e}", f.display()))?),
@@ -173,9 +172,9 @@ impl Router {
             }
         };
         if let Some(r) = &rows {
-            eprintln!("  ablate    {} directions ({})", r.len() / (4 * 2048), s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
+            eprintln!("  ablate    {} KiB of directions ({})", r.len() >> 10, s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
         }
-        engine::qwen4::set_ablation(rows);
+        engine::set_ablation(rows);
         let spec = s.spec && s.parallel == 1;
         let (drafter, draft) = match arch.as_str() {
             "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),

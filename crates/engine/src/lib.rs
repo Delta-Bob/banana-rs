@@ -7,6 +7,16 @@ pub mod qwen4;
 
 use vk::{Cmd, Pipeline, Push, Timestamps};
 
+static ABLATION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Directions of the residual stream for engines loaded from now on to remove (None: none), the same as editing the
+/// weights (abliteration) but without touching the quantized weights. Qwen4: 1 to 4 orthonormal rows of 2048 f32,
+/// projected out of the streams after every write to them. Muse: one row of 6656 f32, projected out of what every
+/// attention and FFN adds to the stream.
+pub fn set_ablation(rows: Option<Vec<u8>>) {
+    *ABLATION.lock().unwrap() = rows;
+}
+
 /// Bump allocator over one byte buffer, 256-byte aligned.
 #[derive(Default)]
 struct Pack(Vec<u8>);

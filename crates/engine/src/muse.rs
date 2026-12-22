@@ -228,6 +228,8 @@ pub struct Engine {
     layers: Vec<LayerA>,
     head: Lin,
     output_norm: u64,
+    /// `set_ablation`'s direction (0: none).
+    ablate: u64,
     _draft_weights: Option<Buffer>,
     draft: Option<Draft>,
     vocab: usize,
@@ -283,6 +285,13 @@ impl Engine {
         }
         let mut output_norm = pk.f32s(&w.output_norm);
         let mut head = pk.q4(&[&w.output])?;
+        let ablate = match crate::ABLATION.lock().unwrap().as_deref() {
+            Some(b) => {
+                ensure!(b.len() == 4 * D, "ablation: want one row of {D} f32");
+                Some(pk.f32s(&b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>()))
+            }
+            None => None,
+        };
         let total = pk.bytes();
         let weights_buf = pk.upload(&ctx)?;
         let base = weights_buf.addr;
@@ -296,6 +305,7 @@ impl Engine {
         }
         head.rebase(base);
         output_norm += base;
+        let ablate = ablate.map_or(0, |a| a + base);
         let (draft_weights, mut draft) = match drafter {
             Some(p) => Draft::load(&ctx, &Drafter::load(p, &c)?).with_context(|| format!("{}", p.display())).map(|(b, d)| (Some(b), Some(d)))?,
             None => (None, None),
@@ -365,6 +375,7 @@ impl Engine {
             layers,
             head,
             output_norm,
+            ablate,
             _draft_weights: draft_weights,
             draft,
             vocab,
@@ -488,7 +499,7 @@ impl Engine {
     /// A GEMM input (int8 at `a`, scales at `scales`) from f32 rows `x`: normed by (`w`, `eps`), or as they are.
     fn norm(&self, rows: usize, mp: usize, x: u64, w: Option<(u64, f32)>, (a, scales): (u64, u64)) {
         let (w, eps, mode) = w.map_or((0, 1.0, 2), |(w, eps)| (w, eps, 0));
-        let push = Push::new().u64(x).u64(0).u64(0).u64(w).u64(a).u64(0).f32(0.0).f32(eps).u32(rows as u32).u32(mp as u32).u32(mode).u32(0).u64(scales);
+        let push = Push::new().u64(x).u64(0).u64(0).u64(w).u64(a).u64(0).f32(0.0).f32(eps).u32(rows as u32).u32(mp as u32).u32(mode).u32(0).u64(scales).u64(0);
         self.cmd.dispatch(&self.p.norm, [mp as u32, 1, 1], &push.0).barrier();
     }
 
@@ -496,7 +507,7 @@ impl Engine {
     fn post_norm(&self, rows: usize, mp: usize, post: u64, next: u64) {
         let s = &self.s;
         let push = Push::new().u64(s.x).u64(s.y).u64(post).u64(next).u64(s.a8).u64(s.x)
-            .f32(POST_NORM_EPS).f32(self.w.cfg.eps).u32(rows as u32).u32(mp as u32).u32(1).u32(0).u64(s.as8);
+            .f32(POST_NORM_EPS).f32(self.w.cfg.eps).u32(rows as u32).u32(mp as u32).u32(1).u32(0).u64(s.as8).u64(self.ablate);
         self.cmd.dispatch(&self.p.norm, [mp as u32, 1, 1], &push.0).barrier();
     }
 

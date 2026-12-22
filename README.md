@@ -7,7 +7,7 @@ fast qwen4-35b-a3b and muse-glimmer-1.5-30b on rdna4. rust + vulkan.
 
 - built for rdna4 only, so the kernels don't compromise
 - speculative decoding (mtp for qwen4, dflash-2 for muse), vision, q4r kv cache
-- `--ablate` removes refusals without touching the weights (qwen4)
+- `--ablate` removes refusals without touching the weights
 
 ```bash
 cargo build --release
@@ -119,5 +119,7 @@ pi, in `~/.pi/agent/models.json` (then `/thinking xhigh`, as pi sends its own le
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.
 the subspace was recovered from the weight edits in [Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF](https://huggingface.co/Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF) (Apache-2.0, from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)): its abliterated tensors differ from unsloth's by an exact rank 3 projection, shared by every layer, which an SVD of the difference gives back.
+
+for muse it's 1 direction instead of 3, taken from [OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) (Apache-2.0).
 
 the end
