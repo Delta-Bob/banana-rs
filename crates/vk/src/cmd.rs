@@ -119,6 +119,17 @@ impl Cmd {
         self
     }
 
+    /// Makes host writes made during the submission (after a `wait_host_event`) visible to later shaders.
+    pub fn host_write_barrier(&self) -> &Self {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::HOST)
+            .src_access_mask(vk::AccessFlags2::HOST_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_STORAGE_READ)];
+        unsafe { self.ctx.device.cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+        self
+    }
+
     /// Makes shader writes visible to the host after the submission completes.
     pub fn host_barrier(&self) -> &Self {
         let mb = [vk::MemoryBarrier2::default()
@@ -169,6 +180,25 @@ impl Cmd {
         let deps = [vk::DependencyInfo::default().memory_barriers(&mb)];
         unsafe { self.ctx.device.cmd_wait_events2(self.cb, &[e], &deps) };
         self
+    }
+
+    /// Until `end_skip`, every dispatch runs only if the u32 at `offset` in `b` is non-zero when the GPU reaches it
+    /// (on a compute queue RADV checks it before each dispatch: COND_EXEC). Barriers, events and timestamps
+    /// always run.
+    pub fn skip_if_zero(&self, b: &crate::Buffer, offset: u64) -> &Self {
+        let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(b.buffer).offset(offset);
+        unsafe { (self.ctx.ext_cond.fp().cmd_begin_conditional_rendering_ext)(self.cb, &info) };
+        self
+    }
+
+    pub fn end_skip(&self) -> &Self {
+        unsafe { (self.ctx.ext_cond.fp().cmd_end_conditional_rendering_ext)(self.cb) };
+        self
+    }
+
+    /// `set_event` on a `HostEvent` (the CPU polls it with `HostEvent::is_set`).
+    pub fn set_host(&self, e: &HostEvent) -> &Self {
+        self.set_event(e.ev)
     }
 
     /// `wait_host_event` on a `HostEvent`.
@@ -336,6 +366,12 @@ impl HostEvent {
     pub fn set(&self) -> Result<()> {
         unsafe { self.ctx.device.set_event(self.ev)? };
         Ok(())
+    }
+
+    /// Whether the event is set (by the host, or by a command buffer's `set_event`). No syscall on RADV: the CPU
+    /// can spin on it.
+    pub fn is_set(&self) -> Result<bool> {
+        Ok(unsafe { self.ctx.device.get_event_status(self.ev)? })
     }
 
     /// Only once no submitted command still waits on it.

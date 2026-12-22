@@ -8,6 +8,12 @@ fn kv() -> String {
     std::env::var("QWEN4_KV").unwrap_or_else(|_| "q8".into())
 }
 
+/// The context a test loads: what it needs, or QWEN4_TEST_CTX if larger (the placement of a real 262k
+/// context: less VRAM for experts, more in host memory or cold).
+fn ctx(need: usize) -> usize {
+    std::env::var("QWEN4_TEST_CTX").ok().and_then(|v| v.parse().ok()).map_or(need, |c: usize| c.max(need))
+}
+
 fn rel(a: &[f32], b: &[f32]) -> f64 {
     let (mut n, mut d) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
@@ -180,7 +186,7 @@ fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
 #[test]
 fn qwen4_verify_matches_steps() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load_with(&path, 1024, true, &kv())?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, ctx(1024), true, &kv())?;
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374, 1430, 11, 1079, 2525, 30, 1207, 525, 3555];
     let toks: Vec<u32> = (0..60).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
     let (prompt, mid) = (5, 30); // prefill toks[..prompt], decode, prefill toks[mid .. mid + 6], decode the rest
@@ -240,7 +246,7 @@ fn qwen4_verify_matches_steps() -> anyhow::Result<()> {
 #[test]
 fn qwen4_wide_verify_matches_steps() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load_with(&path, 9216, true, &kv())?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, ctx(9216), true, &kv())?;
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 785, 4226, 374, 1430, 11, 1079];
     let prompt: Vec<_> = (0..8190).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
     gpu.prefill(&prompt)?;
@@ -283,7 +289,7 @@ fn qwen4_wide_verify_matches_steps() -> anyhow::Result<()> {
 #[test]
 fn qwen4_compact_snapshot_survives_ring_wrap() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load_with(&path, 32768, true, &kv())?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, ctx(32768), true, &kv())?;
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 785, 4226, 374, 1430, 11, 1079];
     let prefix: Vec<_> = (0..8190).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
     gpu.prefill(&prefix)?;
@@ -348,7 +354,7 @@ fn qwen4_mtp_matches_cpu() -> anyhow::Result<()> {
     let cl = cpu.mtp_forward(&mut cpu.new_mtp_state(), &toks[..p + 3], &hs);
     drop(cpu);
 
-    let mut gpu = engine::qwen4::Engine::load_with(&path, 1024, true, &kv())?;
+    let mut gpu = engine::qwen4::Engine::load_with(&path, ctx(1024), true, &kv())?;
     gpu.draft(&toks[..1])?;
     for i in 0..p {
         gpu.step(toks[i])?;
@@ -415,7 +421,7 @@ fn qwen4_vision_gpu() -> anyhow::Result<()> {
 #[test]
 fn qwen4_batch_matches_serial() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
-    let mut gpu = engine::qwen4::Engine::load_batch_with(path, 256, 4, &kv())?;
+    let mut gpu = engine::qwen4::Engine::load_batch_with(path, ctx(256), 4, &kv())?;
     let trace = [
         9707, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374,
         1430, 11, 1079, 2525, 30, 1207, 525, 3555,

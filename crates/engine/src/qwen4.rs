@@ -4,7 +4,8 @@
 //! Weights stay in their GGUF formats (blocks padded to u32 alignment, see `q4.glsl`) and are decoded inside the
 //! kernels: by the matrix-vector kernels in decode, while staging tiles of the f16 cooperative-matrix GEMMs in
 //! prefill. Dense weights live in VRAM; experts too while they fit, the rest in host memory behind the shared
-//! VRAM expert cache (`cache.rs`). The CPU gathers the token embeddings and the 16 PLE table rows per token (the
+//! VRAM expert cache (`cache.rs`), and any the GPU's host-memory limit has no room for in the mapped file, staged
+//! as passes route to them (`cold.rs`). The CPU gathers the token embeddings and the 16 PLE table rows per token (the
 //! 11 GB table stays mmapped); everything else runs on the GPU. The math is `cpu_ref::qwen4`'s; see PLAN-qwen4.md.
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use vk::{Buffer, Cmd, Context, HostEvent, Mem, Pipeline, PipelineOptions, Push, 
 
 use super::{Arena, Pack, Rec, cache};
 
+mod cold;
 mod ple_cache;
 pub mod vision;
 
@@ -198,6 +200,8 @@ struct LayerA {
     sh_down: Lin,
     /// experts in VRAM (else host memory, partly cached)
     vram: bool,
+    /// some experts are cold (`cold.rs`): the doorbells (gpu, cpu) around the layer's routed experts
+    cold: Option<(Arc<HostEvent>, Arc<HostEvent>)>,
 }
 
 pub struct Pipes {
@@ -385,6 +389,8 @@ pub struct Engine {
     ple_ev: Arc<HostEvent>,
     _keep: Vec<Buffer>,
     cache: cache::ExpertCache,
+    /// experts neither VRAM nor the GTT limit had room for (None: there are none)
+    cold: Option<cold::ColdTier>,
     state: Buffer,
     /// Prompt snapshot: the committed recurrent state, live indexer tails, and the trunk's last streams.
     snap: Buffer,
@@ -607,6 +613,7 @@ impl Engine {
                 sh_up_off,
                 sh_down: Lin::new(&mut pk, &[&l.sh_down])?,
                 vram: false,
+                cold: None,
             });
         }
         let head = (partial.is_none()).then(|| -> Result<_> { Ok((hc(&mut pk, &w.head_hc)?, Lin::new(&mut pk, &[&w.output])?)) }).transpose()?;
@@ -801,32 +808,74 @@ impl Engine {
         let proutes = debug.is_some().then(|| Buffer::new(&ctx, (32 * n_layers * PROUTES) as u64, Mem::Readback)).transpose()?;
 
         // experts: in host memory, read over PCIe through the expert cache, except the MTP block's (not cached) and
-        // those the GPU's host-memory limit (GTT, about half of RAM; less 1 GiB) forces into VRAM: the most used
-        // per byte by the usage profile (without one, the largest blobs), which stay there. All other VRAM is the
-        // cache, with the KV pages past the context in use.
+        // those the GPU's host-memory limit (GTT, about half of RAM by default; less 1 GiB) forces into VRAM: the
+        // most used per byte by the usage profile (without one, the largest blobs), which stay there. All other
+        // VRAM is the cache, with the KV pages past the context in use. Should VRAM and GTT together be short,
+        // the least used stay cold in the mapped file, staged into a GTT ring as passes need them (`cold.rs`).
+        // BANANA_HOST_CAP_GB stands in for the GTT limit (to try a smaller machine's).
         let gib = |v: f64| (v * (1u64 << 30) as f64) as u64;
         let env_gb = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
         let (budget, used, _) = ctx.memory_budget().into_iter().find(|h| h.2).unwrap_or((0, 0, true));
         let free = budget.saturating_sub(used).saturating_sub(gib(env_gb("BANANA_VRAM_HEADROOM_GB", 0.25)));
-        let host_cap = ctx.memory_budget().into_iter().find(|h| !h.2).map_or(u64::MAX, |h| h.0.saturating_sub(h.1)).saturating_sub(gib(1.0));
+        let host_cap = match std::env::var("BANANA_HOST_CAP_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(v) => gib(v),
+            None => ctx.memory_budget().into_iter().find(|h| !h.2).map_or(u64::MAX, |h| h.0.saturating_sub(h.1)).saturating_sub(gib(1.0)),
+        };
         let ne = cfg.n_expert;
         let usage = cache::load_profile(PROFILE, n_layers, ne);
         let mut resident: Vec<Vec<bool>> = (0..layers.len()).map(|li| vec![li >= n_layers; ne]).collect();
+        let mut cold: Vec<Vec<bool>> = vec![vec![false; ne]; layers.len()];
         let mut in_ram: u64 = (0..n_layers).map(|li| (blobs[li] * ne) as u64).sum();
         let mut order: Vec<(usize, usize)> = (0..n_layers).flat_map(|li| (0..ne).map(move |e| (li, e))).collect();
         let per_byte = |&(li, e): &(usize, usize)| usage[li][e] / blobs[li] as f32;
         order.sort_by(|a, b| per_byte(b).total_cmp(&per_byte(a)).then(blobs[b.0].cmp(&blobs[a.0])).then(b.0.cmp(&a.0)));
-        for (li, e) in order {
-            if in_ram <= host_cap {
-                break;
+        let top = cfg.idx_top_k / cfg.kpool;
+        // the VRAM the trunk's experts may take beside prefill chunks of the smallest size (then nothing is cold:
+        // the chunk is cut instead, below) and of full size (placing cold experts)
+        let mtp_vram: u64 = (n_layers..layers.len()).map(|li| (blobs[li] * ne) as u64).sum();
+        // (+ a margin: the cache rounds its buffer down to whole slots of each format, and prefill must still be
+        // able to borrow a full chunk's scratch from it, or it allocates more VRAM than there is)
+        let margin = 256u64 << 20;
+        let room_for = |chunk: usize| free.saturating_sub(mtp_vram + margin).saturating_sub(PScratch::new(0, chunk, max_ctx, top).1);
+        let room = room_for(chunk);
+        let (mut ring, mut slot) = (0u64, 0u64);
+        if in_ram.saturating_sub(host_cap) <= room_for(256) {
+            for &(li, e) in &order {
+                if in_ram <= host_cap {
+                    break;
+                }
+                resident[li][e] = true;
+                in_ram -= blobs[li] as u64;
             }
-            resident[li][e] = true;
-            in_ram -= blobs[li] as u64;
+        } else {
+            // the hottest in VRAM while there is room, the next under the GTT limit, the rest cold; the ring the
+            // cold ones need comes out of the GTT limit too, so place again until it is big enough
+            loop {
+                let cap = host_cap.saturating_sub(ring);
+                let (mut v, mut h) = (0u64, 0u64);
+                for &(li, e) in &order {
+                    let b = blobs[li] as u64;
+                    resident[li][e] = v + b <= room;
+                    cold[li][e] = !resident[li][e] && h + b > cap;
+                    if resident[li][e] {
+                        v += b;
+                    } else if !cold[li][e] {
+                        h += b;
+                    }
+                }
+                in_ram = h;
+                slot = (0..n_layers).filter(|&li| cold[li].contains(&true)).map(|li| blobs[li] as u64).max().unwrap_or(0);
+                let need = cold::ring_bytes((0..n_layers).map(|li| cold[li].iter().filter(|&&c| c).count()), slot);
+                if need <= ring {
+                    break;
+                }
+                ring = need;
+                ensure!(ring < host_cap, "the GPU's host-memory limit ({:.2} GiB) leaves no room for staging cold experts", host_cap as f64 / gib(1.0) as f64);
+            }
         }
         let in_vram: u64 = (0..layers.len()).map(|li| resident[li].iter().filter(|&&r| r).count() as u64 * blobs[li] as u64).sum();
         // deep in the context the KV pages are taken, so prefill scratch comes from the cache's own buffer: the
         // chunk must fit there (only short of VRAM, as with f16 KV at 262k, is it made smaller)
-        let top = cfg.idx_top_k / cfg.kpool;
         let mut chunk = chunk;
         while chunk > 256 && PScratch::new(0, chunk, max_ctx, top).1 > free.saturating_sub(in_vram) {
             chunk /= 2;
@@ -855,13 +904,43 @@ impl Engine {
         };
         let mut keep = vec![dense];
         let mut outer = Vec::new();
+        let in_host = |li: usize, e: usize| !resident[li][e] && !cold[li][e];
         let mut formats: Vec<_> = blobs.iter().enumerate()
-            .filter_map(|(li, &blob)| resident[li].contains(&false).then_some(blob)).collect();
+            .filter_map(|(li, &blob)| (0..ne).any(|e| in_host(li, e)).then_some(blob)).collect();
         formats.sort_unstable();
         formats.dedup();
+        // A cold layer's address table moves to host memory: the CPU rewrites it while the GPU waits mid-pass, and
+        // its writes into VRAM through the BAR are not ordered with the doorbell it rings in host memory after them
+        // (the GPU could see the doorbell first and read a stale address). Writes to host memory are.
+        let tstride = (8 * ne).next_multiple_of(256) as u64;
+        let n_cold = (0..layers.len()).filter(|&li| cold[li].contains(&true)).count() as u64;
+        let ctables = (n_cold > 0).then(|| Buffer::new(&ctx, n_cold * tstride, Mem::Upload)).transpose()?;
+        let mut cold_layers = Vec::new();
         for (li, l) in layers.iter_mut().enumerate() {
             let blob = blobs[li] as u64;
-            let (res, host): (Vec<usize>, Vec<usize>) = (0..ne).partition(|&e| resident[li][e]);
+            let res: Vec<usize> = (0..ne).filter(|&e| resident[li][e]).collect();
+            let host: Vec<usize> = (0..ne).filter(|&e| in_host(li, e)).collect();
+            let chill: Vec<usize> = (0..ne).filter(|&e| cold[li][e]).collect();
+            let mut tp = unsafe { keep[0].ptr().add((l.table - base) as usize) } as *mut u64;
+            if !chill.is_empty() {
+                let ct = ctables.as_ref().unwrap();
+                let off = cold_layers.len() as u64 * tstride;
+                l.table = ct.addr + off;
+                tp = unsafe { ct.ptr().add(off as usize) } as *mut u64;
+                let (gpu, cpu) = (Arc::new(HostEvent::new(&ctx)?), Arc::new(HostEvent::new(&ctx)?));
+                l.cold = Some((gpu.clone(), cpu.clone()));
+                let wl = wl[li];
+                cold_layers.push(cold::ColdLayer {
+                    run: li,
+                    table: tp,
+                    experts: chill,
+                    gate: wl.gate_exps.clone(),
+                    up: wl.up_exps.clone(),
+                    down: wl.down_exps.clone(),
+                    gpu,
+                    cpu,
+                });
+            }
             let mut table = vec![0u64; ne];
             if !res.is_empty() {
                 let b = Buffer::with_priority(&ctx, res.len() as u64 * blob, Mem::Rebar, 1.0)?;
@@ -871,7 +950,7 @@ impl Engine {
                 }
                 keep.push(b);
             }
-            l.vram = host.is_empty();
+            l.vram = host.is_empty() && l.cold.is_none();
             if !host.is_empty() {
                 let b = Buffer::new(&ctx, host.len() as u64 * blob, Mem::Upload)?;
                 fill(&b, li, &host);
@@ -880,19 +959,39 @@ impl Engine {
                     table[e] = b.addr + i as u64 * blob;
                     home[e] = Some(table[e]);
                 }
-                let tp = unsafe { keep[0].ptr().add((l.table - base) as usize) } as *mut u64;
                 let fmt = formats.binary_search(&(blob as usize)).unwrap();
                 outer.push(cache::OuterLayer { run: li, fmt, ram: b, blob, home, table: tp });
             }
-            keep[0].write((l.table - base) as usize, &table);
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr(), tp, ne) };
+        }
+        if let Some(ct) = ctables {
+            keep.push(ct);
         }
         eprintln!("  experts   {:.2} GiB in VRAM, {:.2} GiB in host memory", in_vram as f64 / gib(1.0) as f64, in_ram as f64 / gib(1.0) as f64);
+        // the decode passes' predicate (`cold.rs`: an aborted pass skips its rest)
+        let skip = (!cold_layers.is_empty()).then(|| Buffer::new(&ctx, 256, Mem::Rebar).map(Arc::new)).transpose()?;
+        let cold = if cold_layers.is_empty() {
+            None
+        } else {
+            let tier = cold::ColdTier::new(cold_layers, Buffer::new(&ctx, ring, Mem::Upload)?, skip.clone().unwrap(), slot, ne, ff);
+            eprintln!(
+                "  cold      {:.2} GiB of experts left in the mapped file ({:.2} GiB of host memory stages them; {:.2} GiB of VRAM was free)",
+                tier.cold_bytes() as f64 / gib(1.0) as f64,
+                tier.ring_bytes() as f64 / gib(1.0) as f64,
+                free as f64 / gib(1.0) as f64
+            );
+            if in_vram < gib(1.0) {
+                eprintln!("  note      almost no VRAM was free for experts: is another program using the GPU? Decoding will be slow.");
+            }
+            Some(tier)
+        };
         let cache = cache::ExpertCache::new(&ctx, outer, n_layers, free - in_vram, Some(kv), ne, PROFILE)?;
         eprintln!("  cache     {:.2} GiB of host experts cached in VRAM", cache.cached_bytes() as f64 / (1u64 << 30) as f64);
 
         let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 8192)).transpose()?;
         let cmds = (0..NT).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
-        let pcmd = (0..n_layers.div_ceil(LAYERS_PER_CMD) + 1).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
+        // (+ one more per cold layer: its command buffer ends before the layer's routed experts)
+        let pcmd = (0..n_layers.div_ceil(LAYERS_PER_CMD) + 1 + n_cold as usize).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
         let ple_ev = Arc::new(HostEvent::new(&ctx)?);
         let decode_lanes = if sequences > 1 {
             Some(Buffer::new(&ctx, (24 * sequences) as u64, Mem::Rebar)?)
@@ -926,6 +1025,7 @@ impl Engine {
             kvf,
             rows,
             decode_lanes: decode_lanes.as_ref().map_or(0, |b| b.addr),
+            skip,
         };
         let mut labels = (1..=NT).map(|nt| g.record(&cmds[nt - 1], &pipes, prof.as_ref(), nt, &[])).collect::<Result<Vec<_>>>()?;
         labels.push(Vec::new());
@@ -976,6 +1076,7 @@ impl Engine {
             ple_ev,
             _keep: keep,
             cache,
+            cold,
             state,
             snap,
             snap_fixed,
@@ -1021,6 +1122,9 @@ impl Engine {
         // everything but these is in VRAM or pinned host memory now: free its file pages
         let keep: Vec<&[u8]> = [Some(e.w.tok_embd.data), Some(e.w.output.data), e.w.ple_table.as_ref().map(|t| t.data)].into_iter().flatten().collect();
         e.w.gguf.release_except(&keep);
+        if let Some(c) = &e.cold {
+            c.prefetch();
+        }
         e.reset()?;
         Ok(e)
     }
@@ -1206,6 +1310,18 @@ impl Engine {
         self.io.write(256 + 4 * D * self.g.rows + 4 * t * rows.len(), rows);
     }
 
+
+    /// Clears the cold layers' doorbells (once the submission that rang them is done).
+    fn reset_cold(&self) -> Result<()> {
+        self.cold.as_ref().map_or(Ok(()), |c| c.reset())
+    }
+
+    /// Cold-expert routes since load, and how many of them were staged from the mapped file (None: no cold
+    /// experts).
+    pub fn cold_stats(&self) -> Option<(u64, u64)> {
+        self.cold.as_ref().map(|c| (c.uses, c.staged))
+    }
+
     /// Shows the last decode's experts to the cache (which may move experts between VRAM and host memory).
     fn observe(&mut self) -> Result<()> {
         let routes = std::mem::take(&mut self.routes_seen);
@@ -1275,6 +1391,7 @@ impl Engine {
             (false, _) => &batch.subsets[&mask],
         };
         cmd.submit(&[], &[])?;
+        let since = std::time::Instant::now();
         let w = &self.w;
         let row_cache = self.ple_cache.as_ref();
         let ple: Vec<_> = histories.par_iter().zip(tokens).map(|(history, &(_, tok))| Self::ple_rows(w, row_cache, tok, history, &[])).collect();
@@ -1284,8 +1401,24 @@ impl Engine {
             }
         }
         self.ple_ev.set()?;
+        let rows = tokens.len();
+        // the lanes `cmd` was recorded with (for the rest of an aborted step)
+        let lanes: Vec<DecodeLane> = if tokens == [(0, tokens[0].1)] {
+            Vec::new()
+        } else {
+            tokens.iter().map(|&(seq, _)| if seq == 0 { self.g.primary_lane(self.g.io) } else { batch.lanes[seq - 1].address }).collect()
+        };
+        let served = match &mut self.cold {
+            Some(c) => serve_decode(c, &self.g, &self.p, &self.ctx, &self.routes, self.n_layers, rows, &lanes, cmd, since),
+            None => Ok(None),
+        };
         cmd.wait()?;
+        if let Ok(Some(rest)) = &served {
+            rest.wait()?;
+        }
         self.ple_ev.reset()?;
+        self.reset_cold()?;
+        served?;
 
         let batch = self.batch.as_mut().unwrap();
         for &(seq, token) in tokens {
@@ -1488,10 +1621,20 @@ impl Engine {
         let pre = self.upload(toks);
         // the GPU starts on layer 0 while the PLE rows (wanted from layer 1 on) are fetched
         self.cmds[nt - 1].submit(&[], &[])?;
+        let since = std::time::Instant::now();
         self.upload_ple(toks, pre);
         self.ple_ev.set()?;
+        let served = match &mut self.cold {
+            Some(c) => serve_decode(c, &self.g, &self.p, &self.ctx, &self.routes, self.n_layers, nt, &[], &self.cmds[nt - 1], since),
+            None => Ok(None),
+        };
         self.cmds[nt - 1].wait()?;
+        if let Ok(Some(rest)) = &served {
+            rest.wait()?;
+        }
         self.ple_ev.reset()?;
+        self.reset_cold()?;
+        served?;
         self.from = 0;
         self.last_nt = nt;
         self.pos += nt;
@@ -1722,23 +1865,65 @@ impl Engine {
                 continue;
             }
             let pos0 = self.sequence_history(sequence).len();
+            let trace = self.cold.is_some() && std::env::var_os("BANANA_COLD_TRACE").is_some();
+            let t_chunk = std::time::Instant::now();
             self.upload_chunk(sequence, chunk, &prepared);
-            let (labels, parts) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), pos0, self.pio.addr, group, lane, output)?;
+            let t_upload = t_chunk.elapsed();
+            let (labels, parts, gates) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), pos0, self.pio.addr, group, lane, output)?;
             self.labels[NT] = labels;
-            for c in &self.pcmd[..parts] {
+            // the command buffers up to the first cold layer's routed experts go now; each later one once the host
+            // has staged its cold layer's experts (on their own thread, a layer ahead of the GPU, while this one
+            // prepares the next chunk)
+            let first = gates.first().copied().unwrap_or(parts);
+            for c in &self.pcmd[..first] {
                 c.submit(&[], &[])?;
             }
-            let next = chunks.get(ci + 1).copied().unwrap_or(lookahead);
-            let len = next.len() * 2 * D;
-            if ci + 1 < chunks.len() && next.len() > 1 && prepared.try_reserve(len.saturating_sub(prepared.len())).is_ok() {
-                prepared.resize(len, 0.0);
-                self.fill_chunk(sequence, next, &mut prepared);
-            } else if !next.is_empty() {
-                prepared.clear();
-                self.ple_prefetch(self.sequence_history(sequence), next);
-            }
-            for c in &self.pcmd[..parts] {
+            let submitted = std::sync::atomic::AtomicUsize::new(first);
+            let mut cold = self.cold.take();
+            let pcmd = &self.pcmd;
+            let served = std::thread::scope(|sc| {
+                let (gates, submitted) = (&gates, &submitted);
+                let staging = cold.as_mut().map(|c| {
+                    sc.spawn(move || {
+                        c.prefill(|k| {
+                            let end = gates.get(k + 1).copied().unwrap_or(parts);
+                            for (i, cb) in pcmd.iter().enumerate().take(end).skip(gates[k]) {
+                                cb.submit(&[], &[])?;
+                                submitted.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(())
+                        })
+                    })
+                });
+                let t_fill = std::time::Instant::now();
+                let next = chunks.get(ci + 1).copied().unwrap_or(lookahead);
+                let len = next.len() * 2 * D;
+                if ci + 1 < chunks.len() && next.len() > 1 && prepared.try_reserve(len.saturating_sub(prepared.len())).is_ok() {
+                    prepared.resize(len, 0.0);
+                    self.fill_chunk(sequence, next, &mut prepared);
+                } else if !next.is_empty() {
+                    prepared.clear();
+                    self.ple_prefetch(self.sequence_history(sequence), next);
+                }
+                let fill = t_fill.elapsed();
+                (staging.map_or(Ok(()), |h| h.join().expect("cold expert staging panicked")), fill)
+            });
+            let (served, t_fill) = served;
+            self.cold = cold;
+            // (after a staging error the later command buffers were never submitted; none of them waits on the host)
+            for c in &self.pcmd[..submitted.into_inner()] {
                 c.wait()?;
+            }
+            self.reset_cold()?;
+            served?;
+            ensure!(gates.is_empty() || self.cold.is_some(), "cold layers without a cold tier");
+            if trace {
+                eprintln!(
+                    "  chunk     at {pos0}: {:.0} ms (upload {:.0} ms, next chunk's inputs {:.0} ms)",
+                    t_chunk.elapsed().as_secs_f64() * 1e3,
+                    t_upload.as_secs_f64() * 1e3,
+                    t_fill.as_secs_f64() * 1e3
+                );
             }
             if sequence == 0 {
                 self.pos += chunk.len();
@@ -1984,6 +2169,8 @@ struct Graph {
     kvf: u32,
     rows: usize,
     decode_lanes: u64,
+    /// with cold experts: the predicate every decode dispatch is conditional on (`cold.rs`)
+    skip: Option<Arc<Buffer>>,
 }
 
 /// The PLE table rows of `tok` (predecessors `prev`, see `Ple::rows`) into `out` [heads][dim], in parallel (each
@@ -2050,6 +2237,45 @@ const GROWS: u32 = 1;
 /// Threads per q4_moe workgroup (its local_size_x).
 const MOE_WG: usize = 256;
 
+/// Serves a submitted decode step's cold layers (`cold.rs`; `first` was recorded for `rows` tokens with `lanes`,
+/// and submitted at `since`). Should the tier abort the pass at a cold layer, waits for it, has the layer staged
+/// and submits the rest of the step from there (again and again, should a later layer abort too); returns the
+/// last such submission, for the caller to wait for.
+#[allow(clippy::too_many_arguments)]
+fn serve_decode(
+    cold: &mut cold::ColdTier,
+    g: &Graph,
+    p: &Pipes,
+    ctx: &Arc<Context>,
+    routes: &Buffer,
+    n_runs: usize,
+    rows: usize,
+    lanes: &[DecodeLane],
+    first: &Cmd,
+    since: std::time::Instant,
+) -> Result<Option<Cmd>> {
+    let (mut from, mut since, mut last): (usize, _, Option<Cmd>) = (0, since, None);
+    loop {
+        let served = cold.decode(routes, n_runs, rows, from, since);
+        let i = match served {
+            Ok(cold::Served::Done) => return Ok(last),
+            Ok(cold::Served::Abort(i)) => i,
+            Err(e) => {
+                if let Some(c) = &last {
+                    c.wait()?;
+                }
+                return Err(e);
+            }
+        };
+        last.as_ref().unwrap_or(first).wait()?;
+        cold.stage_layer(i, routes, n_runs, rows)?;
+        let rest = Cmd::new(ctx)?;
+        g.record_from(&rest, p, None, rows, lanes, Some(cold.run(i)))?;
+        rest.submit(&[], &[])?;
+        (from, since, last) = (i + 1, std::time::Instant::now(), Some(rest));
+    }
+}
+
 impl Graph {
     /// `set_ablation`: removes the directions from the 4 streams of `rows` tokens at `res`.
     fn ablate(&self, r: &Rec<'_, Pipes>, res: u64, rows: usize) {
@@ -2065,18 +2291,31 @@ impl Graph {
 
     /// Records the decode of nt tokens (position, checkpoint flag and inputs from `io`).
     fn record(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, lanes: &[DecodeLane]) -> Result<Vec<String>> {
+        self.record_from(cmd, p, prof, nt, lanes, None)
+    }
+
+    /// `record`, or with `from` = Some(li) only the rest of a step aborted at trunk layer li's cold doorbell
+    /// (`cold.rs`): from that layer's routed experts on (for one use: `begin(false)`).
+    fn record_from(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, lanes: &[DecodeLane], from: Option<usize>) -> Result<Vec<String>> {
         let cmds = std::slice::from_ref(cmd);
         let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: nt };
-        cmd.begin(true)?;
+        cmd.begin(from.is_none())?;
         if let Some(ts) = prof {
             cmd.reset_timestamps(ts).timestamp(ts, 0);
         }
+        if let Some(skip) = &self.skip {
+            cmd.skip_if_zero(skip, 0);
+        }
         let (s, io) = (&self.s, self.io);
-        // the 4 streams start as the embedding
-        r.go("embed", &p.bat[EMBED], [nt as u32, 1, 1], Push::new().u64(io + 256).u64(s.res).u64(0).u64(0).u64(0).f32(0.0), true);
-        self.ablate(&r, s.res, nt);
-        for (li, l) in self.layers[..self.n_trunk].iter().enumerate() {
-            self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64), lanes, false);
+        if from.is_none() {
+            // the 4 streams start as the embedding
+            r.go("embed", &p.bat[EMBED], [nt as u32, 1, 1], Push::new().u64(io + 256).u64(s.res).u64(0).u64(0).u64(0).f32(0.0), true);
+            self.ablate(&r, s.res, nt);
+        }
+        let start = from.unwrap_or(0);
+        for (li, l) in self.layers[..self.n_trunk].iter().enumerate().skip(start) {
+            let tail = from == Some(li);
+            self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64), lanes, false, tail);
         }
         if self.mtp.is_some() {
             copy(&r, s.res, s.h, nt * HC * D, false);
@@ -2090,6 +2329,9 @@ impl Graph {
             } else {
                 self.mv(&r, nt, "output", OUTPUT | BATCHED, out, s.x, self.logits, [self.amax, s.apart, self.zeros, s.ctr + 4], [0, 0]);
             }
+        }
+        if self.skip.is_some() {
+            cmd.end_skip();
         }
         cmd.host_barrier().end()?;
         Ok(r.labels.into_inner())
@@ -2106,7 +2348,7 @@ impl Graph {
         r.go("mtp_in", &p.bat[MTP_IN], [4 * nt as u32, 1, 1], push.f32(self.cfg.eps), true);
         gemm_rows(&r, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
         self.ablate(&r, s.res, nt);
-        self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, &[], !output);
+        self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, &[], !output, false);
         if output {
             self.hc_mix(&r, nt, &m.head);
             let out = self.dhead.as_ref().unwrap_or(&self.head.as_ref().expect("output head").1);
@@ -2119,144 +2361,146 @@ impl Graph {
 
     /// Decode: one layer over the nt tokens' residual streams s.res (positions from `params`; `routes`: where
     /// topk leaves the experts for the cache, 0 for nowhere; `dbg`: where the last token's streams go).
+    /// `tail`: only what follows the cold doorbell (the routed experts on), resuming an aborted step.
     #[allow(clippy::too_many_arguments)]
-    fn decode_layer(&self, r: &Rec<'_, Pipes>, nt: usize, l: &LayerA, params: u64, routes: u64, dbg: Option<u64>, lanes: &[DecodeLane], state_only: bool) {
+    fn decode_layer(&self, r: &Rec<'_, Pipes>, nt: usize, l: &LayerA, params: u64, routes: u64, dbg: Option<u64>, lanes: &[DecodeLane], state_only: bool, tail: bool) {
         let (p, s, io, eps, n32) = (r.p, &self.s, self.io, self.cfg.eps, nt as u32);
         let top = (self.cfg.idx_top_k / self.cfg.kpool) as u32; // pooled blocks a token attends to
         let ff = self.cfg.n_ff_exp;
         let stride = (self.max_ctx / 4) as u32;
         let sh_act = s.act + (self.rows * 8 * ff * 4) as u64; // the shared expert's activations [nt][ff], after the routed
+        let bat = if nt > 1 { BATCHED } else { 0 };
         // Stateless ops process all rows together. Stateful ops see one contiguous sequence per dispatch.
         let spans = lanes.is_empty().then(|| (self.primary_lane(params), 0, nt)).into_iter()
             .chain(lanes.iter().copied().enumerate().map(|(row, lane)| (lane, row, 1)));
-        if let Some(pl) = &l.ple {
-            r.cmd().wait_host(&self.ple_ev);
-            self.mv(r, nt, "ple_kv", PLAIN, &pl.kv, io + (256 + 4 * D * self.rows) as u64, s.proj, [0; 4], [0, 0]);
-            for (lane, row, count) in spans.clone() {
-                let proj = s.proj + (row * 5 * D * 4) as u64;
-                let res = s.res + (row * HC * D * 4) as u64;
-                let ring = self.ple_ring.wrapping_add(lane.state_offset);
-                let push = Push::new().u64(proj).u64(res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(ring).u64(lane.params);
-                let push = push.u64(0).u64(0).f32(eps).u32(0);
-                for offset in (0..count).step_by(3) {
-                    let group = (count - offset).min(3);
-                    r.go("ple", &p.ple, [HC as u32, group as u32, 1], push.clone().u32(offset as u32), group + offset < count || row + count == nt);
-                }
-            }
-            self.ablate(r, s.res, nt);
-        }
-        self.hc_mix(r, nt, &l.ahc);
-        let inject = s.lo + 256 * 4;
-        let bat = if nt > 1 { BATCHED } else { 0 };
-        match &l.mix {
-            MixA::Delta { proj, conv, dt, a, norm, out, ring, state, ck } => {
-                self.mv(r, nt, "delta_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [0, 0]);
-                if lanes.len() > 1 {
-                    let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
-                    let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a)
-                        .u64(*norm).u64(*state).u64(s.mixo).u64(params).u64(*ck)
-                        .f32(eps).u32(1).u64(self.decode_lanes).u32(mask);
-                    r.go("delta", p.batch_delta.as_ref().expect("batch delta pipeline"), [32, n32, 1], push, true);
-                } else {
-                    for (lane, row, count) in spans {
-                        let proj = s.proj + (row * 12352 * 4) as u64;
-                        let mixo = s.mixo + (row * 4096 * 4) as u64;
-                        let push = Push::new().u64(proj).u64(*conv).u64(ring.wrapping_add(lane.state_offset)).u64(*dt).u64(*a)
-                            .u64(*norm).u64(state.wrapping_add(lane.state_offset)).u64(mixo).u64(lane.params);
-                        r.go("delta", &p.delta, [32, 1, 1], push.u64(ck.wrapping_add(lane.state_offset)).f32(eps).u32(count as u32).u64(0).u32(0), row + count == nt);
+        if !tail {
+            if let Some(pl) = &l.ple {
+                r.cmd().wait_host(&self.ple_ev);
+                self.mv(r, nt, "ple_kv", PLAIN, &pl.kv, io + (256 + 4 * D * self.rows) as u64, s.proj, [0; 4], [0, 0]);
+                for (lane, row, count) in spans.clone() {
+                    let proj = s.proj + (row * 5 * D * 4) as u64;
+                    let res = s.res + (row * HC * D * 4) as u64;
+                    let ring = self.ple_ring.wrapping_add(lane.state_offset);
+                    let push = Push::new().u64(proj).u64(res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(ring).u64(lane.params);
+                    let push = push.u64(0).u64(0).f32(eps).u32(0);
+                    for offset in (0..count).step_by(3) {
+                        let group = (count - offset).min(3);
+                        r.go("ple", &p.ple, [HC as u32, group as u32, 1], push.clone().u32(offset as u32), group + offset < count || row + count == nt);
                     }
                 }
-                if state_only {
-                    return;
-                }
-                self.mv(r, nt, "delta_out", COMBINE | bat, out, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
                 self.ablate(r, s.res, nt);
             }
-            MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
-                self.mv(r, nt, "attn_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [12352, 0]);
-                let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
-                // Record each stage for all active rows before its consumers.
-                let mut stages: [_; 5] = std::array::from_fn(|_| Vec::new());
-                let batch_indexer = lanes.len() > 1 && self.max_ctx <= 1048576;
-                if batch_indexer {
-                    let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
-                    let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(self.decode_lanes)
-                        .u32(top).u32(0).u32(stride).u32(self.pg).u32(mask).u32(self.kvf);
-                    stages[2].push(([stride.div_ceil(256), 1, n32], push));
-                    let push = Push::new().u64(s.scores).u64(s.sel).u64(self.decode_lanes).u32(top).u32(0).u32(stride).u32(mask);
-                    stages[3].push(([1, 1, n32], push));
-                }
-                for (lane, row, count) in spans {
-                    let n = count as u32;
-                    let offset = |addr: u64, width: usize| addr + (4 * row * width) as u64;
-                    let proj = offset(s.proj, 12352);
-                    let qr = offset(s.qr, 4096);
-                    let iqr = offset(s.iqr, 512);
-                    let part = offset(s.part, 16 * SPLITS * 258);
-                    let scores = offset(s.scores, stride as usize);
-                    let sel = offset(s.sel, top as usize);
-                    let kc = kc.wrapping_add(lane.kv_offset);
-                    let vc = vc.wrapping_add(lane.kv_offset);
-                    let pooled = pooled.wrapping_add(lane.kv_offset);
-                    let ikc = ikc.wrapping_add(lane.state_offset);
-                    let params = lane.params;
-                    let push = Push::new().u64(proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(kc).u64(vc).u64(iqr);
-                    let push = push.u64(ikc).u64(pooled).u64(params).u64(lane.rpos).f32(eps).f32(ts);
-                    if count == 1 {
-                        stages[0].push(([23, 1, 1], push.u32(0).u32(self.pg).u32(self.kvf)));
+            self.hc_mix(r, nt, &l.ahc);
+            let inject = s.lo + 256 * 4;
+            match &l.mix {
+                MixA::Delta { proj, conv, dt, a, norm, out, ring, state, ck } => {
+                    self.mv(r, nt, "delta_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [0, 0]);
+                    if lanes.len() > 1 {
+                        let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
+                        let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a)
+                            .u64(*norm).u64(*state).u64(s.mixo).u64(params).u64(*ck)
+                            .f32(eps).u32(1).u64(self.decode_lanes).u32(mask);
+                        r.go("delta", p.batch_delta.as_ref().expect("batch delta pipeline"), [32, n32, 1], push, true);
                     } else {
-                        // Pooling may need a raw key written by another workgroup.
-                        stages[0].push(([23, n, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf)));
-                        stages[1].push(([1, n, 1], push.u32(2).u32(self.pg).u32(self.kvf)));
+                        for (lane, row, count) in spans {
+                            let proj = s.proj + (row * 12352 * 4) as u64;
+                            let mixo = s.mixo + (row * 4096 * 4) as u64;
+                            let push = Push::new().u64(proj).u64(*conv).u64(ring.wrapping_add(lane.state_offset)).u64(*dt).u64(*a)
+                                .u64(*norm).u64(state.wrapping_add(lane.state_offset)).u64(mixo).u64(lane.params);
+                            r.go("delta", &p.delta, [32, 1, 1], push.u64(ck.wrapping_add(lane.state_offset)).f32(eps).u32(count as u32).u64(0).u32(0), row + count == nt);
+                        }
                     }
                     if state_only {
-                        continue;
+                        return;
                     }
-                    if !batch_indexer {
-                        let push = Push::new().u64(iqr).u64(pooled).u64(scores).u64(params).u32(top).u32(0).u32(stride).u32(self.pg).u32(0).u32(self.kvf);
-                        stages[2].push(([stride.div_ceil(SCORE_KEYS), 1, 1], push));
-                        let push = Push::new().u64(scores).u64(sel).u64(params).u32(top).u32(0).u32(stride).u32(0);
-                        stages[3].push(([n, 1, 1], push));
+                    self.mv(r, nt, "delta_out", COMBINE | bat, out, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+                    self.ablate(r, s.res, nt);
+                }
+                MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
+                    self.mv(r, nt, "attn_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [12352, 0]);
+                    let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
+                    // Record each stage for all active rows before its consumers.
+                    let mut stages: [_; 5] = std::array::from_fn(|_| Vec::new());
+                    let batch_indexer = lanes.len() > 1 && self.max_ctx <= 1048576;
+                    if batch_indexer {
+                        let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
+                        let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(self.decode_lanes)
+                            .u32(top).u32(0).u32(stride).u32(self.pg).u32(mask).u32(self.kvf);
+                        stages[2].push(([stride.div_ceil(256), 1, n32], push));
+                        let push = Push::new().u64(s.scores).u64(s.sel).u64(self.decode_lanes).u32(top).u32(0).u32(stride).u32(mask);
+                        stages[3].push(([1, 1, n32], push));
                     }
-                    let push = Push::new().u64(qr).u64(kc).u64(vc).u64(sel).u64(part).u64(params).u32(top).u32(SPLITS as u32).u32(self.pg).u32(self.kvf);
-                    stages[4].push(([16 / ATTN_GROUP, SPLITS as u32, n], push));
-                }
-                let batched = lanes.len() > 1;
-                let score = if batch_indexer {
-                    p.batch_score.as_ref().expect("batch scoring pipeline")
-                } else {
-                    &p.decode_score[if batched { 0 } else { nt - 1 }]
-                };
-                let select = if batch_indexer {
-                    p.batch_select.as_ref().expect("batch selection pipeline")
-                } else if self.max_ctx <= 1048576 {
-                    &p.pselect
-                } else {
-                    &p.select
-                };
-                for ((label, pipeline), dispatches) in [
-                    ("attn_prep", &p.attn_prep),
-                    ("attn_prep", &p.attn_prep),
-                    ("qsa_score", score),
-                    ("qsa_select", select),
-                    ("attn", &p.attn),
-                ].into_iter().zip(stages) {
-                    let last = dispatches.len().saturating_sub(1);
-                    for (i, (groups, push)) in dispatches.into_iter().enumerate() {
-                        r.go(label, pipeline, groups, push, i == last);
+                    for (lane, row, count) in spans {
+                        let n = count as u32;
+                        let offset = |addr: u64, width: usize| addr + (4 * row * width) as u64;
+                        let proj = offset(s.proj, 12352);
+                        let qr = offset(s.qr, 4096);
+                        let iqr = offset(s.iqr, 512);
+                        let part = offset(s.part, 16 * SPLITS * 258);
+                        let scores = offset(s.scores, stride as usize);
+                        let sel = offset(s.sel, top as usize);
+                        let kc = kc.wrapping_add(lane.kv_offset);
+                        let vc = vc.wrapping_add(lane.kv_offset);
+                        let pooled = pooled.wrapping_add(lane.kv_offset);
+                        let ikc = ikc.wrapping_add(lane.state_offset);
+                        let params = lane.params;
+                        let push = Push::new().u64(proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(kc).u64(vc).u64(iqr);
+                        let push = push.u64(ikc).u64(pooled).u64(params).u64(lane.rpos).f32(eps).f32(ts);
+                        if count == 1 {
+                            stages[0].push(([23, 1, 1], push.u32(0).u32(self.pg).u32(self.kvf)));
+                        } else {
+                            // Pooling may need a raw key written by another workgroup.
+                            stages[0].push(([23, n, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf)));
+                            stages[1].push(([1, n, 1], push.u32(2).u32(self.pg).u32(self.kvf)));
+                        }
+                        if state_only {
+                            continue;
+                        }
+                        if !batch_indexer {
+                            let push = Push::new().u64(iqr).u64(pooled).u64(scores).u64(params).u32(top).u32(0).u32(stride).u32(self.pg).u32(0).u32(self.kvf);
+                            stages[2].push(([stride.div_ceil(SCORE_KEYS), 1, 1], push));
+                            let push = Push::new().u64(scores).u64(sel).u64(params).u32(top).u32(0).u32(stride).u32(0);
+                            stages[3].push(([n, 1, 1], push));
+                        }
+                        let push = Push::new().u64(qr).u64(kc).u64(vc).u64(sel).u64(part).u64(params).u32(top).u32(SPLITS as u32).u32(self.pg).u32(self.kvf);
+                        stages[4].push(([16 / ATTN_GROUP, SPLITS as u32, n], push));
                     }
+                    let batched = lanes.len() > 1;
+                    let score = if batch_indexer {
+                        p.batch_score.as_ref().expect("batch scoring pipeline")
+                    } else {
+                        &p.decode_score[if batched { 0 } else { nt - 1 }]
+                    };
+                    let select = if batch_indexer {
+                        p.batch_select.as_ref().expect("batch selection pipeline")
+                    } else if self.max_ctx <= 1048576 {
+                        &p.pselect
+                    } else {
+                        &p.select
+                    };
+                    for ((label, pipeline), dispatches) in [
+                        ("attn_prep", &p.attn_prep),
+                        ("attn_prep", &p.attn_prep),
+                        ("qsa_score", score),
+                        ("qsa_select", select),
+                        ("attn", &p.attn),
+                    ].into_iter().zip(stages) {
+                        let last = dispatches.len().saturating_sub(1);
+                        for (i, (groups, push)) in dispatches.into_iter().enumerate() {
+                            r.go(label, pipeline, groups, push, i == last);
+                        }
+                    }
+                    // A lookup proposal only needs the MTP block's K/V and pooled keys for future drafts.
+                    if state_only {
+                        return;
+                    }
+                    let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0).u32(self.kvf);
+                    r.go("attn_merge", &p.attn_merge, [16, n32, 1], push, true);
+                    self.mv(r, nt, "attn_out", COMBINE | bat, o, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
+                    self.ablate(r, s.res, nt);
                 }
-                // A lookup proposal only needs the MTP block's K/V and pooled keys for future drafts.
-                if state_only {
-                    return;
-                }
-                let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0).u32(self.kvf);
-                r.go("attn_merge", &p.attn_merge, [16, n32, 1], push, true);
-                self.mv(r, nt, "attn_out", COMBINE | bat, o, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
-                self.ablate(r, s.res, nt);
             }
         }
-        self.hc_mix(r, nt, &l.fhc);
         // MoE: the router (+ the shared expert's gate row; its last workgroup picks the top 8) and the shared
         // expert's gate/up; gate/up for the 8 and the shared expert's down (to s.moe); their down, which adds the
         // MoE output to the streams
@@ -2267,9 +2511,29 @@ impl Graph {
             let rows = if mode == 2 { n32 / 2 } else { ne * n32 };
             r.go("moe_gate_up", &p.moe[&(ty, mode)], [ff.div_ceil(rows_wg(D) * GROWS as usize) as u32, rows, 1], push, barrier);
         };
-        self.mv_b(r, nt, "router", ROUTER | bat, &l.router, s.x, s.rl, [s.ids, s.wts, routes, s.ctr], [0, (8 * self.n_trunk) as u32], false);
-        gu(l.sh_ty, if nt % 2 == 0 { 2 } else { 0 }, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
-        self.mv_b(r, nt, "shared_down", PLAIN, &l.sh_down, sh_act, s.moe, [0; 4], [D as u32, 0], false);
+        // cold experts (`cold.rs`): the routes go to the host, which stages the cold experts among them while the
+        // GPU runs the shared expert; the routed experts wait for its answer. The barrier after the router writes
+        // the routes back to memory before the event tells the host to read them (the event alone does not), and
+        // the event wait makes the host's ring and table writes visible (vkprobe --poll checks both directions).
+        let cold = l.cold.as_ref().filter(|_| routes != 0);
+        if !tail {
+            self.hc_mix(r, nt, &l.fhc);
+            self.mv_b(r, nt, "router", ROUTER | bat, &l.router, s.x, s.rl, [s.ids, s.wts, routes, s.ctr], [0, (8 * self.n_trunk) as u32], cold.is_some());
+            if let Some((gpu, _)) = cold {
+                r.cmd().set_host(gpu);
+            }
+            gu(l.sh_ty, if nt % 2 == 0 { 2 } else { 0 }, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
+            self.mv_b(r, nt, "shared_down", PLAIN, &l.sh_down, sh_act, s.moe, [0; 4], [D as u32, 0], false);
+            if let Some((_, cpu)) = cold {
+                r.cmd().wait_host(cpu);
+            }
+        } else {
+            // the aborted pass ran the router; the shared expert (recorded after the doorbell the host saw) may
+            // have been skipped, so it runs again (from s.x, which nothing after the router overwrote)
+            r.cmd().barrier();
+            gu(l.sh_ty, if nt % 2 == 0 { 2 } else { 0 }, self.zero, l.sh_table, sh_act, l.sh_up_off, 1, true);
+            self.mv_b(r, nt, "shared_down", PLAIN, &l.sh_down, sh_act, s.moe, [0; 4], [D as u32, 0], true);
+        }
         gu(l.gu_ty, if nt % 2 == 0 { 3 } else { 0 }, s.ids, l.table, s.act, l.up_off, 8, true);
         let push = Push::new().u64(s.act).u64(s.ids).u64(s.wts).u64(l.table).u64(s.res).u32(0).u32(l.down_off).u32(ff as u32).u32(D as u32).u32(8).u32(DROWS);
         let push = push.u64(s.lo + 256 * 4).u64(s.moe).u32((HC * (self.cfg.hc_rank + 4)) as u32).u64(p.grid.addr);
@@ -2305,8 +2569,9 @@ impl Graph {
         group: usize,
         lane: DecodeLane,
         output: bool,
-    ) -> Result<(Vec<String>, usize)> {
+    ) -> Result<(Vec<String>, usize, Vec<usize>)> {
         let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn };
+        let gates = std::cell::RefCell::new(Vec::new());
         r.cmd().begin(false)?;
         if let Some(ts) = prof {
             r.cmd().reset_timestamps(ts).timestamp(ts, 0);
@@ -2326,7 +2591,7 @@ impl Graph {
                 r.cmd().begin(false)?;
                 r.cmd().barrier();
             }
-            self.chunk_layer(&r, l, Some(li), ps, tn, pos0, pio, group, lane);
+            self.chunk_layer(&r, l, Some(li), ps, tn, pos0, pio, group, lane, &gates)?;
         }
         // logits of the last token, through the decode kernels
         if let Some((h, out)) = self.head.as_ref().filter(|_| output) {
@@ -2341,16 +2606,17 @@ impl Graph {
             copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.h, HC * D, true);
             gemm_rows(&r, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
             self.ablate(&r, ps.res, tn);
-            self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, lane);
+            self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, lane, &gates)?;
         }
         r.cmd().host_barrier().end()?;
-        Ok((r.labels.take(), r.cur.get() + 1))
+        Ok((r.labels.take(), r.cur.get() + 1, gates.into_inner()))
     }
 
     /// Prefill: a trunk layer over the chunk's residual streams, or the MTP layer
-    /// (`li == None`) only through its state updates. No later layer consumes its output.
+    /// (`li == None`) only through its state updates. No later layer consumes its output. A cold layer ends the
+    /// command buffer before its routed experts and appends the next one's index to `gates`.
     #[allow(clippy::too_many_arguments)]
-    fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize, lane: DecodeLane) {
+    fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize, lane: DecodeLane, gates: &std::cell::RefCell<Vec<usize>>) -> Result<()> {
         let (p, eps, t32) = (r.p, self.cfg.eps, tn as u32);
         let top = self.cfg.idx_top_k / self.cfg.kpool;
         let params = pio;
@@ -2388,7 +2654,7 @@ impl Graph {
                 // Four groups per value head, 32 columns per group.
                 r.go("delta_scan", &p.delta_scan, [32 * 4, 1, 1], Push::new().u64(dq).u64(state.wrapping_add(lane.state_offset)).u64(o).u32(t32), true);
                 if li.is_none() {
-                    return; // As in draft_history, the recurrent state is all we need.
+                    return Ok(()); // As in draft_history, the recurrent state is all we need.
                 }
                 bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
                 gemm(r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
@@ -2405,7 +2671,7 @@ impl Graph {
                     // The next draft consumes this layer's K, V, raw and pooled index
                     // keys, all of which are now complete. The logits and the streams
                     // in s.h were produced by the trunk before entering this layer.
-                    return;
+                    return Ok(());
                 }
                 // QSA: only tokens that see more than `top` complete blocks select
                 let first = (4 * top + 3).saturating_sub(pos0).min(tn);
@@ -2433,6 +2699,17 @@ impl Graph {
         r.go("topk", &p.topk, [t32, 1, 1], push, true);
         let push = Push::new().u64(ps.ids).u64(ps.list).u64(ps.tiles).u32(8 * t32).u32(self.cfg.n_expert as u32);
         r.go("group", &p.group, [1, 1, 1], push, true);
+        let cold = l.cold.as_ref().filter(|_| li.is_some());
+        if cold.is_some() {
+            // the layer's cold experts (`cold.rs`): the command buffer ends here, and the host submits the next one
+            // once it has staged them. The GPU never waits on the host inside a submission: the kernel kills a
+            // submission that runs ~2 s (a silent queue reset), and staging from the SSD can take that long.
+            r.cmd().end()?;
+            r.cur.set(r.cur.get() + 1);
+            r.cmd().begin(false)?;
+            r.cmd().barrier();
+            gates.borrow_mut().push(r.cur.get());
+        }
         let ff = self.cfg.n_ff_exp as u32;
         let tiles = (8 * tn / 256 + self.cfg.n_expert) as u32;
         let ex = |a: u64, w: u64, y: u64, n: u32, k: u32, mode: u32, off: u32, listed: bool| {
@@ -2448,6 +2725,9 @@ impl Graph {
         r.go(&format!("gemm moe_down {at}"), &p.gemm[&l.d_ty], [(D / 64) as u32, tiles, 1], push, false);
         gemm(r, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
         bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, ps.wts, big]);
+        if let Some((gpu, _)) = cold {
+            r.cmd().set_host(gpu); // the layer's staging half is free again
+        }
         self.ablate(r, ps.res, tn);
         if let (Some(dbg), Some(li)) = (self.debug, li) {
             copy(r, ps.res + ((tn - 1) * HC * D * 4) as u64, dbg + (li * HC * D * 4) as u64, HC * D, true);
@@ -2458,6 +2738,7 @@ impl Graph {
                 copy(r, ps.ids, pr + ((li * PROUTES + pos0) * 32) as u64, 8 * tn.min(PROUTES - pos0), true);
             }
         }
+        Ok(())
     }
 
     /// Prefill: x16 = the hyper-connection mix of every token's streams (inject logits at lo [t][256..260]).

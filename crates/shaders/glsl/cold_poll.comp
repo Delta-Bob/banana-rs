@@ -1,0 +1,48 @@
+#version 460
+#pragma use_vulkan_memory_model
+// GPU <-> CPU handshake inside a running pass, without events (vkprobe --poll; the cold expert tier's design).
+// mode 0: write `value` to req[0] (host memory), then spin until the host writes `value` to ack[0]; req[1] = the
+//         spins it took (spin_max: the host never answered, or its write never became visible), req[2] = the
+//         last ack value it read.
+// mode 1: copy data[0] (host memory, written by the host before its ack) to out[0]: a later dispatch reading
+//         what the host wrote mid-pass, after an ordinary barrier.
+// atomics 0: volatile loads and stores; 1: device-scope atomics (release store, acquire loads).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile buffer VolU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer AtU32 { uint v[]; };
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P {
+    uint64_t req; uint64_t ack; uint64_t data; uint64_t out_; uint value; uint spin_max; uint mode; uint atomics;
+} p;
+
+const int SC = gl_ScopeQueueFamily;
+const int SEM = gl_StorageSemanticsBuffer;
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    if (p.mode == 0u) {
+        uint n = 0u, seen = 0u;
+        if (p.atomics == 0u) {
+            VolU32 req = VolU32(p.req);
+            VolU32 ack = VolU32(p.ack);
+            req.v[0] = p.value;
+            do { seen = ack.v[0]; n++; } while (seen != p.value && n < p.spin_max);
+            req.v[1] = n;
+            req.v[2] = seen;
+        } else {
+            AtU32 req = AtU32(p.req);
+            AtU32 ack = AtU32(p.ack);
+            atomicStore(req.v[0], p.value, SC, SEM, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            do {
+                seen = atomicLoad(ack.v[0], SC, SEM, gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+                n++;
+            } while (seen != p.value && n < p.spin_max);
+            atomicStore(req.v[1], n, SC, SEM, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            atomicStore(req.v[2], seen, SC, SEM, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+    } else {
+        RwU32(p.out_).v[0] = RwU32(p.data).v[0];
+    }
+}
