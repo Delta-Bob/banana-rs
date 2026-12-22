@@ -1,16 +1,18 @@
 # banana-rs
-fast Qwen4-35B-A3B and Muse Glimmer 1.5-30B on rdna4. rust + vulkan.
+fast qwen4-35b-a3b and muse-glimmer-1.5-30b on rdna4. rust + vulkan.
 
 **~165 tok/s**, **~3,600 tok/s** prefill on with unsloth UD-Q4_K_M on a 9070 (16GB) + 32GB ram, at the full 262k context.
 
+**~110 tok/s**, **~2,180 tok/s** prefill with muse Q4_K on the same setup (30k and 8k prompts).
+
 - built for rdna4 only, so the kernels don't compromise
-- speculative decoding (mtp for Qwen4, dflash-2 for Muse), vision (both models), q4r kv cache
-- `--ablate` removes refusals without touching the weights (Qwen4)
+- speculative decoding (mtp for qwen4, dflash-2 for muse), vision, q4r kv cache
+- `--ablate` removes refusals without touching the weights (qwen4)
 
 ```bash
 cargo build --release
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
-# or Muse Glimmer 1.5 30B (INT4 Q4_K + drafter + vision projector)
+# or
 ./target/release/banana serve -m muse:Q4_K
 ```
 
@@ -22,13 +24,20 @@ same `unsloth:UD-Q4_K_M` weights
 | 131k | 3,756 tok/s | 806 tok/s | 178 tok/s | 41 tok/s |
 | 262k | 3,573 tok/s | 711 tok/s | 179 tok/s | 36 tok/s |
 
+## Muse speed
+`muse:Q4_K` at the full 262k context, not compared with llama.cpp yet
+| prompt | prefill | decode (dflash-2) | decode (`--spec-off`) |
+|---:|---:|---:|---:|
+| short/8k | 2,180 tok/s | 100-150 tok/s | 35 tok/s |
+| 30k | - | 110 tok/s | 34 tok/s |
+| 255k | 1,180 tok/s | 50 tok/s | 28 tok/s |
+
 ## Requirements
 - linux with a recent mesa (radv vulkan driver) and an rdna4 gpu
 - `glslangValidator` for the shaders (`glslang` package)
 - minimum of 32GB of combined ram/vram for the unsloth quant at default settings, recommended 16GB vram + 32GB ram for best experience (~180 tok/s on my setup of said specs)
 - disk: 35 GB for `unsloth:UD-Q4_K_M`, 37 GB for `gsq:IQ3_XXS` (+0.9 GB vision), 18.1 GB for `muse:Q4_K`
-- Muse Glimmer on a 9070 with the full 262k context allocated: prefill ~2,180 tok/s over the first 8k, ~1,180 on average over a 255k-token prompt. decode depends on how much of the draft is accepted: ~100-150 tok/s in short chats, ~110 after a 30k-token document, ~50 after a 255k-token one (~35, ~34 and ~28 without drafting).
-- Muse Glimmer drafts with Meta's official DFlash-2 model and needs Meta's INT4 GGUF (other Q4_K quants are refused). It supports one slot (`--parallel 1`). Its vision encoder takes the main model's scratch memory (fits on 16 GB with q4r KV at the default context); image inputs only (no video) and images are capped at 1024 merged tokens by default, matching llama.cpp.
+- muse needs 16GB vram and meta's own INT4 GGUF (`muse:Q4_K` downloads it)
 
 ## Build
 ```bash
@@ -39,6 +48,8 @@ cargo build --release
 ```bash
 # creates a server at 127.0.0.1:8080 with a default context of 262,144 tokens at q4_r kv quantisation.
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
+# same for muse
+./target/release/banana serve -m muse:Q4_K
 ```
 
 ## Other cli options:
@@ -47,7 +58,7 @@ cargo build --release
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | context per slot in tokens |
-| `--parallel <n>` (also `-np`) | `1` | requests served at once: 1, 2 or 4. with more than 1, decode is no MTP, unoptimised (not recommended) |
+| `--parallel <n>` (also `-np`) | `1` | requests served at once: 1, 2 or 4. with more than 1, decode is no MTP, unoptimised (not recommended). muse only does 1 |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q4r16` |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
@@ -58,11 +69,11 @@ cargo build --release
 `banana models` lists the models banana runs and which are downloaded.
 
 ## Models
-- `unsloth:UD-Q4_K_M` - Qwen4-35B-A3B (Unsloth dynamic 4-bit + n-gram table)
-- `gsq:IQ3_XXS` - Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO 3-bit)
-- `muse:Q4_K` - Muse Glimmer 1.5 30B dense multimodal (INT4 Q4_K + DFlash-2 drafter + `muse-glimmer-1.5` vision projector)
+- `unsloth:UD-Q4_K_M` - qwen4-35b-a3b, unsloth's 4-bit
+- `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
+- `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
 
-Both architectures speak the same OpenAI/Anthropic APIs. Muse Glimmer supports chat, streaming, reasoning (`to=self`), commentary, tool calling (ATEM markup) and image inputs; its output parser stops on `<|eot|>`/`<|end_of_text|>` and extracts tool calls from `to=<tool>` messages. For coding harnesses, its prompt cache keeps several conversations (side requests don't evict the main one; up to about 5 GB of host memory) and goes back to the last snapshot before a change in an earlier message.
+all of them do chat, reasoning, tools and images over openai/anthropic apis.
 
 ## Coding harnesses
 With `banana serve -m muse:Q4_K` running. Tested with opencode 2.5.1 and pi 1.11.0.
