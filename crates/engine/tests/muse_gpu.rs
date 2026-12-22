@@ -354,7 +354,8 @@ fn muse_vision_smoke() -> anyhow::Result<()> {
 }
 
 /// MUSE_BENCH=1 (or a comma list of positions): one 262k-context allocation (q4r unless MUSE_KV), prefilled up to
-/// 8k, 131k and ~262k positions; after each, 32 timed greedy decode steps. Muse is dense, so synthetic tokens time like text.
+/// 8k, 131k and ~262k positions; after each, 32 timed greedy decode steps, and with MUSE_DFLASH=<drafter gguf> 32 rounds
+/// of a draft and a 16-token verify. Muse is dense, so synthetic tokens time like text.
 #[test]
 fn muse_bench() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
@@ -363,7 +364,7 @@ fn muse_bench() -> anyhow::Result<()> {
         marks.split(',').map(|m| m.parse()).collect::<Result<_, _>>()?
     };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 262_144, None, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv)?;
     let tok = |i: usize| 100 + ((i * 37) % 10_000) as u32;
     let mut pos = 0usize;
     for target in marks {
@@ -380,6 +381,18 @@ fn muse_bench() -> anyhow::Result<()> {
         let dt = t.elapsed().as_secs_f64();
         eprintln!("decode at {pos}: {:.1} tok/s ({:.1} ms/token)", 32.0 / dt, dt * 1e3 / 32.0);
         pos += 32;
+        if e.has_drafter() {
+            let mut t = [0.0; 2];
+            for _ in 0..32 {
+                let t0 = std::time::Instant::now();
+                e.draft(100)?;
+                t[0] += t0.elapsed().as_secs_f64() * 1e3 / 32.0;
+                e.verify(&[100; 16])?;
+                t[1] += t0.elapsed().as_secs_f64() * 1e3 / 32.0;
+                e.rewind(16);
+            }
+            eprintln!("round at {pos}: draft {:.1} ms, verify {:.1} ms", t[0], t[1] - t[0]);
+        }
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use model::quant::bf16_to_f32;
 use vk::{Buffer, Context, Push};
 
 use super::pack::{Lin, Packer};
-use super::{D, Engine, HQ, KV_F16, NHEAD, NT, RING, WAVE, softcap};
+use super::{D, Engine, HQ, KV_F16, NT, RING};
 
 const HD: usize = super::HD;
 const NKV: usize = 8;
@@ -180,12 +180,8 @@ impl Engine {
         let r = self.run_draft(&d, last);
         if r.is_ok() {
             use rayon::prelude::*;
-            let c = &self.w.cfg;
             let rows = unsafe { std::slice::from_raw_parts(self.logits.ptr() as *const f32, NT * self.head.n) };
-            d.cands = rows.par_chunks(self.head.n).skip(1).map(|r| {
-                let (ids, v) = top(&r[..self.vocab]);
-                (ids, v.map(|v| softcap(c, v)))
-            }).collect();
+            d.cands = rows.par_chunks(self.head.n).skip(1).map(|r| top(&r[..self.vocab])).collect();
         }
         self.draft = Some(d);
         r
@@ -196,10 +192,10 @@ impl Engine {
         block[0] = last;
         self.prepare_embed_rows(&block)?;
         let s = &self.s;
-        let (a8, dy) = ((s.a8, s.as8), s.feat);
+        let a8 = (s.a8, s.as8);
         self.cmd.begin(false)?;
         self.cmd.host_write_barrier();
-        self.embed_gpu(NT, s.x, std::env::var_os("DFLASH_NORM").is_none());
+        self.embed_gpu(NT, s.x, true);
         for (i, l) in d.layers.iter().enumerate() {
             self.conv_in(d, l.attn_norm, &l.conv[0]);
             self.gemm(&l.qkv, a8, s.y, QKV, NT, 0);
@@ -218,7 +214,6 @@ impl Engine {
         self.norm(NT, NT, s.x, Some((d.output_norm, d.eps)), a8);
         self.gemm(&self.head, a8, self.logits.addr, self.head.n, NT, 0);
         self.gemm(&d.sel, a8, self.logits.addr + (4 * NT * self.head.n) as u64, RANK, NT, 0);
-        let _ = (dy, NHEAD, WAVE);
         self.cmd.host_barrier().end()?;
         self.cmd.submit_wait()
     }
@@ -237,7 +232,7 @@ impl Engine {
         self.cmd.dispatch(&self.p.conv, [NT as u32, 1, 1], &push.0).barrier();
     }
 
-    /// Candidates for the `i`th drafted token and their scores (logits), given the token `prev` before it.
+    /// Candidates for the `i`th drafted token and their scores (logits, without the target's scale and cap), given the token `prev` before it.
     pub fn draft_scores(&self, i: usize, prev: u32) -> ([u32; TOP], [f32; TOP]) {
         let d = self.draft.as_ref().expect("no drafter");
         let (ids, mut scores) = d.cands[i];

@@ -97,8 +97,9 @@ struct Pipes {
     /// The vision encoder's, by weight type.
     gemm: HashMap<u32, Arc<Pipeline>>,
     muse_gemm: Pipeline,
-    /// For 4-bit and 8-bit weights.
-    vgemm: [Pipeline; 2],
+    /// For 4-bit weights, by log2 of its k splits; for 8-bit weights.
+    vgemm: [Pipeline; 3],
+    vgemm8: Pipeline,
     embed: Pipeline,
     norm: Pipeline,
     act: Pipeline,
@@ -125,10 +126,12 @@ fn build_pipes(ctx: &Arc<Context>) -> Result<Pipes> {
         let ty = ty_id(ty)?;
         gemm.insert(ty, Arc::new(pipe("q4_gemm_dense", shaders::Q4_GEMM_DENSE, &[ty, 0, 0, 0, 0, 0, 0, WAVE])?));
     }
+    let vgemm = |bits, split| pipe("muse_vgemm", shaders::MUSE_VGEMM, &[bits, split]);
     Ok(Pipes {
         gemm,
         muse_gemm: pipe("muse_gemm", shaders::MUSE_GEMM, &[])?,
-        vgemm: [pipe("muse_vgemm", shaders::MUSE_VGEMM, &[4])?, pipe("muse_vgemm8", shaders::MUSE_VGEMM, &[8])?],
+        vgemm: [vgemm(4, 1)?, vgemm(4, 2)?, vgemm(4, 4)?],
+        vgemm8: vgemm(8, 1)?,
         embed: pipe("muse_embed", shaders::MUSE_EMBED, &[])?,
         norm: pipe("muse_norm", shaders::MUSE_NORM, &[])?,
         act: pipe("muse_act", shaders::MUSE_ACT, &[])?,
@@ -581,7 +584,14 @@ impl Engine {
         let push = Push::new().u64(a).u64(scales).u64(lin.w).u64(lin.h).u64(y)
             .u32(lin.n as u32).u32(lin.k as u32).u32(ldy as u32).u32(mp as u32).u32(flags);
         if mp == NT {
-            self.cmd.dispatch(&self.p.vgemm[lin.wide as usize], [lin.n.div_ceil(256) as u32, 1, 1], &push.0).barrier();
+            // the two narrow and deep shapes, `o` and `down`, need more workgroups to keep the memory busy
+            let split = match lin.k {
+                HQ => 2,
+                NFF => 1,
+                _ => 0,
+            };
+            let p = if lin.wide { &self.p.vgemm8 } else { &self.p.vgemm[split] };
+            self.cmd.dispatch(p, [(lin.n.div_ceil(256) << split) as u32, 1, 1], &push.0).barrier();
         } else {
             assert!(!lin.wide);
             self.cmd.dispatch(&self.p.muse_gemm, [lin.n.div_ceil(128) as u32, (mp / 256) as u32, 1], &push.0).barrier();
