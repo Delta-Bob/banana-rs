@@ -1,21 +1,22 @@
 #version 460
-// Qwen4 QSA indexer scores in prefill, as q4_score but on cooperative matrices (f16 x f16 -> f32): for tokens
-// t0 + 32 y + i (i < 32, t < t0 + g; pos = params[0] + t) and blocks b of workgroup x's 256, scores [t - t0][stride]
+// Qwen4 QSA indexer scores in prefill, as q4_score but on cooperative matrices: for tokens
+// t0 + 32 y + i (i < 32, t < t0 + g; pos = params[0] + t) and blocks b of workgroup x's 256, f16 scores [t - t0][stride]
 // [b] = sum over the 4 indexer heads h of relu(q_th · pooled[b]) / sqrt(128), for b < nv = (pos + 1) / 4. Q rows
-// (token, head) = iqr [t][4][128]; subgroup s holds rows 16 s .. (tokens 4 s .. 4 s + 3) as 8 fragments for the
-// whole block range; the pooled keys are read in tiles of 64 blocks.
+// (token, head) = iqr [t][4][128]; a wave holds 64 of them (16 tokens) in registers, so that a key is read twice per
+// 32 tokens. RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint KVF = 0u;
 // Q4R already stores pooled keys as contiguous f16 matrix rows.
 const bool DIRECT = KVF == 2u;
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; } p;
-shared uvec4 As[128 * 16], Bs[DIRECT ? 1 : 64 * 16];
-shared float Cs[8 * 256];
+shared uvec4 As[128 * 16], Bs[DIRECT ? 1 : 16 * 16];
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 void main() {
     uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -23,56 +24,44 @@ void main() {
     uint nvmax = (pos0 + nt) / 4u, b0 = 256u * gl_WorkGroupID.x;
     if (b0 >= nvmax) return;
     // Q rows (clamped to the last token) as f16
-    [[unroll]] for (uint r = 0u; r < 8u; r++) {
-        uint u = tid + 256u * r, row = min(u >> 4, 4u * nt - 1u), part = u & 15u;
+    [[unroll]] for (uint u = tid; u < 2048u; u += 64u) {
+        uint row = min(u >> 4, 4u * nt - 1u), part = u & 15u;
         V4 q = V4(p.iqr + (uint64_t(p.t0 + tb) * 512ul + uint64_t(row) * 128ul + 8ul * part) * 4ul);
         vec4 a = q.v[0], b = q.v[1];
         As[u] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
     }
     barrier();
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[8];
-    [[unroll]] for (uint k = 0u; k < 8u; k++) coopMatLoad(ma[k], As, 16u * 16u * sg + 2u * k, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    for (uint bt = b0; bt < min(b0 + 256u, nvmax); bt += 64u) {
-        // A 64-key tile never crosses a 256-key page. Only the f32 formats need to
-        // round and stage the pooled rows before the cooperative matrix load.
-        uint64_t page = p.pooled + uint64_t(bt >> 8) * (uint64_t(p.pg) << 16);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[32];   // [16 rows][16 of the 128 columns]
+    [[unroll]] for (uint k = 0u; k < 32u; k++) coopMatLoad(ma[k], As, 1024u * sg + 256u * (k >> 3) + 2u * (k & 7u), 16u, gl_CooperativeMatrixLayoutRowMajor);
+    // 16 keys at a time, all of one 256-key page
+    uint64_t page = p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 16);
+    for (uint bt = 0u; bt < min(256u, nvmax - b0); bt += 16u) {
         if (!DIRECT) {
             barrier();
-            [[unroll]] for (uint r = 0u; r < 4u; r++) {
-                uint u = tid + 256u * r, b = bt + (u >> 4), part = u & 15u;
-                V4 k = V4(page + uint64_t(b & 255u) * 512ul + 32ul * part);
+            [[unroll]] for (uint u = tid; u < 256u; u += 64u) {
+                V4 k = V4(page + uint64_t(bt + (u >> 4)) * 512ul + 32ul * (u & 15u));
                 vec4 x = k.v[0], y = k.v[1];
                 Bs[u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
             }
             barrier();
         }
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[4];
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
-        [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        ACC c[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = ACC(0.0);
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                uint offset = 16u * 16u * j + 2u * k;
-                if (DIRECT) {
-                    uint64_t addr = page + uint64_t(bt & 255u) * 256ul;
-                    coopMatLoad(mb, RoVec4(addr).v, offset, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-                } else {
-                    coopMatLoad(mb, Bs, offset, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-                }
-                c[j] = coopMatMulAdd(ma[k], mb, c[j]);
-            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+            if (DIRECT) coopMatLoad(mb, RoVec4(page + uint64_t(bt) * 256ul).v, 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            else coopMatLoad(mb, Bs, 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = coopMatMulAdd(ma[8u * j + k], mb, c[j]);
         }
-        // per 16 blocks: Cs rows 4 tl + h, columns blocks; lane does (token tl, block) pairs lane, lane + 32
-        [[unroll]] for (uint j = 0u; j < 4u; j++) {
-            coopMatStore(c[j], Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            [[unroll]] for (uint e = 0u; e < 2u; e++) {
-                uint x = lane + 32u * e, tl = x >> 4, cc = x & 15u, ti = 4u * sg + tl, b = bt + 16u * j + cc;
-                float s = 0.0;
-                [[unroll]] for (uint h = 0u; h < 4u; h++) s += max(Cs[sg * 256u + (4u * tl + h) * 16u + cc], 0.0) * inversesqrt(128.0);
-                if (ti < nt && b < (pos0 + ti + 1u) / 4u) F32(p.scores).v[(tb + ti) * p.stride + b] = s;
-            }
-            subgroupBarrier();
+        // rows 4 token + head: a lane has all 4 heads of 2 tokens for its key
+        uint b = b0 + bt + (lane & 15u);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint e = 0u; e < 2u; e++) {
+            uint ti = 16u * sg + 4u * j + 2u * (lane >> 4) + e;
+            float s = 0.0;
+            [[unroll]] for (uint h = 0u; h < 4u; h++) s += max(c[j][4u * e + h], 0.0) * inversesqrt(128.0);
+            // two keys to a word (one past the token's last may be written, within the row: stride is even)
+            float n = subgroupShuffleXor(s, 1u);
+            if ((lane & 1u) == 0u && ti < nt && b < (pos0 + ti + 1u) / 4u) RwU32(p.scores).v[((tb + ti) * p.stride + b) >> 1] = pack16(s, n);
         }
     }
 }

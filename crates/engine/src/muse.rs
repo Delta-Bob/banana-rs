@@ -2,7 +2,7 @@
 //!
 //! Dense 52-layer GQA transformer. The weights are repacked from Q4_K to the INT4 scheme they were trained in (see
 //! `pack`; token embeddings stay on the host). Linears are int8 GEMMs: `muse_vgemm` for up to 16 tokens (decode, and
-//! verifying the drafts of `draft`), `muse_gemm` for prefill. The 39 local layers keep a ring KV cache of the 2048
+//! verifying the drafts of `draft`), `gemm8` for prefill. The 39 local layers keep a ring KV cache of the 2048
 //! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16, q8 (per-32 f32
 //! scale) or q4 (per-32 f16 scale/offset). The math is `cpu_ref::muse`'s.
 
@@ -20,6 +20,7 @@ use model::ggml::{GgmlType, row};
 use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
+use super::ty_id;
 use cache::{Parked, Snap};
 use draft::Draft;
 use pack::{Lin, Packer};
@@ -61,27 +62,6 @@ fn head_bytes(fmt: u32) -> usize {
     }
 }
 
-fn ty_id(t: GgmlType) -> Result<u32> {
-    Ok(match t {
-        GgmlType::F32 => 0,
-        GgmlType::F16 => 1,
-        GgmlType::BF16 => 2,
-        GgmlType::Q8_0 => 3,
-        GgmlType::Q4K => 4,
-        GgmlType::Q5K => 5,
-        GgmlType::Q6K => 6,
-        GgmlType::IQ4XS => 7,
-        GgmlType::IQ2XXS => 8,
-        GgmlType::IQ2XS => 9,
-        GgmlType::IQ2S => 10,
-        GgmlType::IQ3XXS => 11,
-        GgmlType::IQ3S => 12,
-        GgmlType::IQ1M => 13,
-        GgmlType::Q4_1 => 14,
-        GgmlType::IQ4NL => bail!("IQ4_NL matrices are not supported on the GPU"),
-    })
-}
-
 struct LayerA {
     attn_norm: u64,
     attn_post_norm: u64,
@@ -100,7 +80,7 @@ struct LayerA {
 struct Pipes {
     /// The vision encoder's, by weight type.
     gemm: HashMap<u32, Arc<Pipeline>>,
-    muse_gemm: Pipeline,
+    gemm8: Pipeline,
     /// For 4-bit weights, by log2 of its k splits; for 8-bit weights.
     vgemm: [Pipeline; 3],
     vgemm8: Pipeline,
@@ -133,7 +113,7 @@ fn build_pipes(ctx: &Arc<Context>) -> Result<Pipes> {
     let vgemm = |bits, split| pipe("muse_vgemm", shaders::MUSE_VGEMM, &[bits, split]);
     Ok(Pipes {
         gemm,
-        muse_gemm: pipe("muse_gemm", shaders::MUSE_GEMM, &[])?,
+        gemm8: pipe("gemm8", shaders::GEMM8, &[])?,
         vgemm: [vgemm(4, 1)?, vgemm(4, 2)?, vgemm(4, 4)?],
         vgemm8: vgemm(8, 1)?,
         embed: pipe("muse_embed", shaders::MUSE_EMBED, &[])?,
@@ -147,7 +127,7 @@ fn build_pipes(ctx: &Arc<Context>) -> Result<Pipes> {
         conv: pipe("muse_conv", shaders::MUSE_CONV, &[])?,
         copy: pipe("copy", shaders::COPY, &[])?,
         vit: pipe("muse_vit", shaders::MUSE_VIT, &[])?,
-        vit_attn: pipe("muse_vit_attn", shaders::MUSE_VIT_ATTN, &[])?,
+        vit_attn: pipe("vit_attn", shaders::VIT_ATTN, &[96, 96])?,
     })
 }
 
@@ -563,7 +543,7 @@ impl Engine {
     /// `mp` rows of int8 input `a` with its scales, times `lin`, to `y` (f32, or f16 with `HALF`; `ADD`: added to it).
     fn gemm(&self, lin: &Lin, (a, scales): (u64, u64), y: u64, ldy: usize, mp: usize, flags: u32) {
         let push = Push::new().u64(a).u64(scales).u64(lin.w).u64(lin.h).u64(y)
-            .u32(lin.n as u32).u32(lin.k as u32).u32(ldy as u32).u32(mp as u32).u32(flags);
+            .u32(lin.n as u32).u32(lin.k as u32).u32(ldy as u32).u32(mp as u32).u32(flags).u32(lin.k as u32);
         if mp == NT {
             // the two narrow and deep shapes, `o` and `down`, need more workgroups to keep the memory busy
             let split = match lin.k {
@@ -575,7 +555,7 @@ impl Engine {
             self.cmd.dispatch(p, [(lin.n.div_ceil(256) << split) as u32, 1, 1], &push.0).barrier();
         } else {
             assert!(!lin.wide);
-            self.cmd.dispatch(&self.p.muse_gemm, [lin.n.div_ceil(128) as u32, (mp / 256) as u32, 1], &push.0).barrier();
+            self.cmd.dispatch(&self.p.gemm8, [lin.n.div_ceil(128) as u32, (mp / 256) as u32, 1], &push.0).barrier();
         }
     }
 

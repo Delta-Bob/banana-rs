@@ -32,10 +32,17 @@ void main() {
             vec4 v = V4(p.dq + uint64_t((t0 + tt) * 8256u + (idx < 32u ? kh * 128u : 2048u + kh * 128u - 128u)) * 4ul).v[idx];
             [[unroll]] for (uint i = 0u; i < 4u; i++) qk[tt][4u * idx + i] = v[i];
         }
+        // (all loads of the block at once: one wait for memory, not one per token)
+        float vs[NB], betas[NB], decays[NB];
+        [[unroll]] for (uint tt = 0u; tt < NB; tt++) {
+            uint row = min(t0 + tt, p.tn - 1u) * 8256u;
+            vs[tt] = dq.v[row + 4096u + h * 128u + j]; betas[tt] = dq.v[row + 8192u + h]; decays[tt] = dq.v[row + 8224u + h];
+        }
         barrier();
-        for (uint tt = 0u; tt < nb; tt++) {
-            uint t = t0 + tt, row = t * 8256u;
-            float v = dq.v[row + 4096u + h * 128u + j], beta = dq.v[row + 8192u + h], decay = dq.v[row + 8224u + h];
+        [[unroll]] for (uint tt = 0u; tt < NB; tt++) {
+            if (tt >= nb) break;
+            uint t = t0 + tt;
+            float v = vs[tt], beta = betas[tt], decay = decays[tt];
             float sk = 0.0;
             [[unroll]] for (uint i = 0u; i < 32u; i++) {
                 float k = qk[tt][128u + 4u * i + c];

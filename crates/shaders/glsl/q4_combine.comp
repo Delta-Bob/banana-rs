@@ -1,0 +1,58 @@
+#version 460
+// Qwen4 prefill between two sublayers, a workgroup per token t: q4_bat's combine (the sublayer output y back into the
+// 4 residual streams), and of the streams it wrote the next hyper-connection's norm (q4_bat mode 1) as int8 GEMM
+// input: a8 [t][8192], a scale per 256 columns as8 [32][padrows], rinv = 1 / rms [t][4]. The streams are read once.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t y; uint64_t res; uint64_t lo; uint64_t wts; uint64_t parts;   // wts != 0: the MoE's (parts f16 [8 t + s][2048])
+    uint64_t g; uint64_t a8; uint64_t as8; uint64_t rinv; float eps; uint padrows;
+} p;
+const uint D = 2048u;
+shared float mx[8][8];
+
+void main() {
+    uint tok = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    V4 y = V4(p.y + uint64_t(tok * D) * 4ul), res = V4(p.res + uint64_t(tok * 4u * D) * 4ul);
+    F32 lo = F32(p.lo + uint64_t(tok * 260u) * 4ul), w = F32(p.wts + uint64_t(tok * 9u) * 4ul);
+    float inj[4], ss[4] = float[](0.0, 0.0, 0.0, 0.0);
+    [[unroll]] for (uint s = 0u; s < 4u; s++) inj[s] = 2.0 * sigmoid(lo.v[256u + s]);
+    vec4 x[8];   // [stream][half of its 512 vec4]
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint c = tid + 256u * i;
+        vec4 v = y.v[c];
+        if (p.wts != 0ul) {
+            v *= w.v[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                RwU32 h = RwU32(p.parts + uint64_t(((tok * 8u + e) * D + 4u * c) * 2ul));
+                v += w.v[e] * vec4(unpackHalf2x16(h.v[0]), unpackHalf2x16(h.v[1]));
+            }
+        }
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            vec4 r = res.v[512u * s + c] + inj[s] * v;
+            res.v[512u * s + c] = r;
+            ss[s] += dot(r, r);
+            x[2u * s + i] = r;
+        }
+    }
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        float r = inversesqrt(wg_sum(ss[s]) / float(D) + p.eps);
+        if (tid == 0u) F32(p.rinv).v[tok * 4u + s] = r;
+        [[unroll]] for (uint i = 0u; i < 2u; i++) x[2u * s + i] *= r * V4(p.g).v[512u * s + tid + 256u * i];
+    }
+    // 256 columns are 64 threads
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        vec4 a = abs(x[j]);
+        float m = subgroupMax(max(max(a.x, a.y), max(a.z, a.w)));
+        if (gl_SubgroupInvocationID == 0u) mx[gl_SubgroupID][j] = m;
+    }
+    barrier();
+    uint q = tid >> 6;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        float m = max(max(mx[2u * q][j], mx[2u * q + 1u][j]), 1e-18);
+        if ((tid & 63u) == 0u) F32(p.as8).v[(4u * j + q) * p.padrows + tok] = m / 127.0;
+        RwU32(p.a8 + uint64_t(tok * 4u * D + 1024u * j + 4u * tid)).v[0] = packSnorm4x8(x[j] / m);
+    }
+}

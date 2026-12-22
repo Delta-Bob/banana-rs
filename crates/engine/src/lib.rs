@@ -17,6 +17,33 @@ pub fn set_ablation(rows: Option<Vec<u8>>) {
     *ABLATION.lock().unwrap() = rows;
 }
 
+/// Whether Qwen4 engines loaded from now on read their whole n-gram table (10.7 GiB) into RAM, with the experts
+/// that then no longer fit there kept in VRAM: for an SSD whose random reads stall.
+pub static NGRAM_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The `q4.glsl` type id of a ggml type.
+fn ty_id(t: model::ggml::GgmlType) -> anyhow::Result<u32> {
+    use model::ggml::GgmlType;
+    Ok(match t {
+        GgmlType::F32 => 0,
+        GgmlType::F16 => 1,
+        GgmlType::BF16 => 2,
+        GgmlType::Q8_0 => 3,
+        GgmlType::Q4K => 4,
+        GgmlType::Q5K => 5,
+        GgmlType::Q6K => 6,
+        GgmlType::IQ4XS => 7,
+        GgmlType::IQ2XXS => 8,
+        GgmlType::IQ2XS => 9,
+        GgmlType::IQ2S => 10,
+        GgmlType::IQ3XXS => 11,
+        GgmlType::IQ3S => 12,
+        GgmlType::IQ1M => 13,
+        GgmlType::Q4_1 => 14,
+        GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
+    })
+}
+
 /// Bump allocator over one byte buffer, 256-byte aligned.
 #[derive(Default)]
 struct Pack(Vec<u8>);

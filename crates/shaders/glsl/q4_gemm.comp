@@ -8,7 +8,7 @@
 //                         row 512 + n0 / 2 + c - 32; y = act f16 [.][N / 2] = silu(g) u. With a tile list (`tiles`
 //                         != 0): the expert's blob is table[e], rows are assignments a = token * 8 + slot from
 //                         `list`, A row = a / 8, act row = a; without: W = w, rows are tokens.
-//  mode 2 (expert down):  tile list; W = table[e] + off; A row = act row = a; y f32 [a][ldy].
+//  mode 2 (expert down):  tile list; W = table[e] + off; A row = act row = a; y f16 [a][ldy].
 // kl != 0: only the first kl of the k columns (split-K: the caller offsets a and w to the split's start).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
@@ -126,7 +126,10 @@ void main() {
             subgroupBarrier();
             for (uint x = lane; x < 256u; x += 32u) {
                 uint rr = x >> 4, cc = x & 15u;
-                if (r0 + rr < rows && n0 + c0 + cc < p.n) F32(p.y).v[rowa[r0 + rr] * p.ldy + n0 + c0 + cc] = result_at(sg, x);
+                if (r0 + rr >= rows || n0 + c0 + cc >= p.n) continue;
+                uint at = rowa[r0 + rr] * p.ldy + n0 + c0 + cc;
+                if (p.mode == 2u) H16(p.y).v[at] = float16_t(rne16(result_at(sg, x)));
+                else F32(p.y).v[at] = result_at(sg, x);
             }
             subgroupBarrier();
         }

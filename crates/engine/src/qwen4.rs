@@ -18,7 +18,7 @@ use model::gguf::Tensor;
 use model::qwen4::{Config, Hc, Layer, Mixer, Ple, Weights, row};
 use vk::{Buffer, Cmd, Context, HostEvent, Mem, Pipeline, PipelineOptions, Push, Timestamps};
 
-use super::{Arena, Pack, Rec, cache};
+use super::{Arena, Pack, Rec, cache, ty_id};
 
 mod cold;
 mod ple_cache;
@@ -40,7 +40,7 @@ const PLE_RING: usize = 16;
 /// while a prompt runs.
 const CHUNK: usize = 4096;
 /// The default with q4r KV: a larger tile amortizes expert padding and per-chunk uploads.
-const SINGLE_CHUNK: usize = CHUNK * 2;
+const SINGLE_CHUNK: usize = 15872; // whole GEMM tiles, under IK_RING
 /// The expert usage profile (cache.rs), in ~/.cache/banana
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
@@ -66,26 +66,11 @@ const D: usize = 2048;
 const PROUTES: usize = 512;
 const HC: usize = 4;
 
-/// The `q4.glsl` type id of a ggml type.
-fn ty_id(t: GgmlType) -> Result<u32> {
-    Ok(match t {
-        GgmlType::F32 => 0,
-        GgmlType::F16 => 1,
-        GgmlType::BF16 => 2,
-        GgmlType::Q8_0 => 3,
-        GgmlType::Q4K => 4,
-        GgmlType::Q5K => 5,
-        GgmlType::Q6K => 6,
-        GgmlType::IQ4XS => 7,
-        GgmlType::IQ2XXS => 8,
-        GgmlType::IQ2XS => 9,
-        GgmlType::IQ2S => 10,
-        GgmlType::IQ3XXS => 11,
-        GgmlType::IQ3S => 12,
-        GgmlType::IQ1M => 13,
-        GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
-        GgmlType::Q4_1 => anyhow::bail!("Q4_1 matrices are not supported on the GPU"),
-    })
+/// Bytes of RAM programs can still take (the page cache included).
+fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(kb.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
 }
 
 /// The ggml type of a `q4.glsl` type id.
@@ -211,6 +196,10 @@ pub struct Pipes {
     gemm: HashMap<u32, Pipeline>,
     hc_gemm_q8: Option<Pipeline>,
     dense: HashMap<u32, Pipeline>,
+    /// for Q8_0 weights, and its input
+    gemm8: Pipeline,
+    to_i8: Pipeline,
+    combine: Pipeline,
     /// the IQ codebooks (q4.glsl's q4_grid)
     grid: Buffer,
     bat: Vec<Pipeline>,
@@ -225,6 +214,8 @@ pub struct Pipes {
     iscore: Pipeline,
     pattn: Pipeline,
     pselect: Pipeline,
+    /// `pselect` of f16 scores
+    pselect16: Pipeline,
     vit: Pipeline,
     vit_attn: Pipeline,
     select: Pipeline,
@@ -276,9 +267,10 @@ struct Scratch {
 }
 
 /// Prefill scratch for `tn` tokens. `big` is shared by phases that never overlap: the hyper-connection gates
-/// [tn][8192]; the mixer's proj [tn][12352] (+ delta net: dq [tn][8256] and o [tn][4096]; attention: qr
-/// [tn][4096] and the attention partials [tn][16][258]); the experts' outputs [tn x 8][2048]; PLE kv [tn][10240]
-/// and its conv inputs [tn][8192].
+/// [tn][8192]; the mixer's proj [tn][12352] (+ delta net: dq [tn][8256]; attention: qr [tn][4096] and the attention
+/// partials [tn][16][258]); the experts' outputs [tn x 8][2048]; PLE kv [tn][10240] and its conv inputs [tn][8192].
+/// What else is never live together shares memory too, since prefill caches as many experts as this leaves room for:
+/// m16 lies over dq and qr; act16, y and the delta net's o over xn16.
 struct PScratch {
     res: u64,
     xn16: u64,
@@ -300,6 +292,9 @@ struct PScratch {
     act16: u64,
     sact16: u64,
     gates: u64,
+    /// an int8 GEMM input of up to 8192 columns, and its scales [k / 256][rows]
+    a8: u64,
+    as8: u64,
     big: u64,
 }
 
@@ -307,29 +302,35 @@ impl PScratch {
     /// Layout from `base`; also returns the size in bytes, and the token group of a score pass.
     fn new(base: u64, tn: usize, max_ctx: usize, top: usize) -> (Self, u64, usize) {
         let mut a = Arena { base, off: 0 };
+        let tn = tn.next_multiple_of(256); // the int8 GEMMs write whole tiles
         let group = (SCORE_BYTES / max_ctx).clamp(1, tn);
+        let res = a.f32s(tn * HC * D);
+        let xn16 = a.f32s(tn * HC * D / 2);
+        let big = a.f32s(tn * (12352 + 8256));
         let s = Self {
-            res: a.f32s(tn * HC * D),
-            xn16: a.f32s(tn * HC * D / 2),
+            res,
+            xn16,
             rinv: a.f32s(tn * 4),
             lo: a.f32s(HC_KS * tn * 260),
             l16: a.f32s(tn * 128),
             x16: a.f32s(tn * D / 2),
-            m16: a.f32s(tn * 2048),
-            y: a.f32s(tn * D),
+            m16: big + (4 * tn * 12352) as u64,
+            y: xn16 + (4 * tn * 2048) as u64,
             e16: a.f32s(tn * D / 2),
             iqr: a.f32s(tn * 512),
-            scores: a.f32s(group * max_ctx / 4),
+            scores: a.f32s(group * (max_ctx / 4).div_ceil(2)),
             sel: a.f32s(tn * top),
             rl: a.f32s(tn * 257),
             ids: a.f32s(tn * 8),
             wts: a.f32s(tn * 9),
             list: a.f32s(tn * 8),
             tiles: a.f32s(4 + 4 * (8 * tn / 256 + 256)),
-            act16: a.f32s(tn * 8 * 256),
+            act16: xn16,
             sact16: a.f32s(tn * 256),
             gates: a.f32s(tn * 4),
-            big: a.f32s(tn * (12352 + 8256 + 4096)),
+            a8: a.f32s(tn * HC * D / 4),
+            as8: a.f32s(tn * HC * D / 256),
+            big,
         };
         (s, a.off, group)
     }
@@ -767,6 +768,10 @@ impl Engine {
         let margin = 256u64 << 20;
         let room_for = |chunk: usize| free.saturating_sub(mtp_vram + margin).saturating_sub(PScratch::new(0, chunk, max_ctx, top).1);
         let room = room_for(chunk);
+        // room in RAM for the n-gram table (`PleCache::fill`) and 3 GiB to spare, as far as VRAM takes the experts instead
+        let ngram_ram = w.ple_table.as_ref().filter(|_| crate::NGRAM_RAM.load(std::sync::atomic::Ordering::Relaxed)).map(|t| t.data.len() as u64);
+        let ram = ngram_ram.zip(mem_available()).map_or(u64::MAX, |(t, m)| m.saturating_sub(t + gib(3.0)));
+        let host_cap = host_cap.min(ram.max(in_ram.saturating_sub(room)));
         let (mut ring, mut slot) = (0u64, 0u64);
         if in_ram.saturating_sub(host_cap) <= room_for(256) {
             for &(li, e) in &order {
@@ -1016,6 +1021,9 @@ impl Engine {
         // everything but these is in VRAM or pinned host memory now: free its file pages
         let keep: Vec<&[u8]> = [Some(e.w.tok_embd.data), Some(e.w.output.data), e.w.ple_table.as_ref().map(|t| t.data)].into_iter().flatten().collect();
         e.w.gguf.release_except(&keep);
+        if let (Some(c), Some(t), Some(_)) = (&e.ple_cache, &e.w.ple_table, ngram_ram) {
+            c.fill(t);
+        }
         if let Some(c) = &e.cold {
             c.prefetch();
         }
@@ -1430,7 +1438,7 @@ impl Engine {
                 continue;
             }
             let pos0 = self.tokens.len();
-            let trace = self.cold.is_some() && std::env::var_os("BANANA_COLD_TRACE").is_some();
+            let trace = std::env::var_os("BANANA_COLD_TRACE").is_some();
             let t_chunk = std::time::Instant::now();
             self.upload_chunk(chunk, &prepared);
             let t_upload = t_chunk.elapsed();
@@ -1629,7 +1637,7 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
     let dense = tys.into_iter().map(|ty| {
         Ok((ty, Pipeline::new(ctx, "q4_gemm_dense", shaders::Q4_GEMM_DENSE, &opts(ty, 0))?))
     }).collect::<Result<_>>()?;
-    let bat = (0..9).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
+    let bat = (0..10).map(|m| Pipeline::new(ctx, "q4_bat", shaders::Q4_BAT, &opts(0, m))).collect::<Result<_>>()?;
     let grid = Buffer::new(ctx, model::ggml::IQ_GRIDS.len() as u64, Mem::Rebar)?;
     grid.write(0, &model::ggml::IQ_GRIDS[..]);
     Ok(Pipes {
@@ -1641,6 +1649,9 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
         hc_gemm_q8: (ctx.props.limits.max_compute_shared_memory_size >= 36 * 1024)
             .then(|| Pipeline::new(ctx, "q4_hc_gemm", shaders::Q4_GEMM, &opts(ty_id(GgmlType::Q8_0)?, 1))).transpose()?,
         dense,
+        gemm8: Pipeline::new(ctx, "gemm8", shaders::GEMM8, &PipelineOptions { spec: vec![1], subgroup_size: Some(WAVE_SIZE) })?,
+        to_i8: p("to_i8", shaders::TO_I8)?,
+        combine: p("q4_combine", shaders::Q4_COMBINE)?,
         bat,
         delta_prep: p("q4_delta_prep", shaders::Q4_DELTA_PREP)?,
         delta_scan: p("q4_delta_scan", shaders::Q4_DELTA_SCAN)?,
@@ -1656,10 +1667,11 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
             Pipeline::new(ctx, "q4_score_decode", shaders::Q4_SCORE, &options)
         }).collect::<Result<_>>()?,
         iscore: Pipeline::new(ctx, "q4_iscore", shaders::Q4_ISCORE, &opts(kvf, 0))?,
-        pattn: Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))?,
+        pattn: if kvf == KV_Q4R { p("q4_fattn", shaders::Q4_FATTN)? } else { Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))? },
         pselect: p("q4_pselect", shaders::Q4_PSELECT)?,
+        pselect16: Pipeline::new(ctx, "q4_pselect", shaders::Q4_PSELECT, &opts(1, 0))?,
         vit: p("vit", shaders::VIT)?,
-        vit_attn: p("vit_attn", shaders::VIT_ATTN)?,
+        vit_attn: Pipeline::new(ctx, "vit_attn", shaders::VIT_ATTN, &PipelineOptions { spec: vec![72, 80], subgroup_size: Some(WAVE_SIZE) })?,
         select: p("q4_select", shaders::Q4_SELECT)?,
         attn: Pipeline::new(ctx, "q4_attn", shaders::Q4_ATTN, &opts(ATTN_GROUP, 0))?,
         attn_merge: p("q4_attn_merge", shaders::Q4_ATTN_MERGE)?,
@@ -1726,16 +1738,42 @@ const COMBINE_B: usize = 5;
 const TO_F16: usize = 6;
 const MTP_IN: usize = 7;
 const ABLATE: usize = 8;
+/// HC_MIXB with f16 gates
+const HC_MIX16: usize = 9;
 
-/// Y[tn][ldy] (from column `col`) = A W^T for A f16 [tn][k], one q4_gemm per part of `lin`.
-fn gemm(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize) {
-    gemm_rows(r, label, lin, a, y, ldy, col, r.tn);
+/// Y[tn][ldy] (from column `col`) = A W^T for A f16 [tn][k], a dispatch per part of `lin`.
+#[allow(clippy::too_many_arguments)]
+fn gemm(r: &Rec<'_, Pipes>, ps: &PScratch, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize) {
+    if lin.k % 256 == 0 && lin.parts.iter().any(|p| ty_of(p.0) == GgmlType::Q8_0) {
+        to_i8(r, ps, a, lin.k);
+    }
+    gemm_rows(r, Some(ps), label, lin, a, y, ldy, col, r.tn);
 }
 
-/// `gemm` for m rows of A.
+
+/// The int8 GEMM input of f16 rows `a` [tn][k], at `ps.a8`.
+fn to_i8(r: &Rec<'_, Pipes>, ps: &PScratch, a: u64, k: usize) {
+    let push = Push::new().u64(a).u64(ps.a8).u64(ps.as8).u32(k as u32).u32(r.tn.next_multiple_of(256) as u32);
+    r.go("to_i8", &r.p.to_i8, [(k / 256) as u32, r.tn as u32, 1], push, true);
+}
+
+/// Y [rows][ldy] = columns `k0 .. k0 + k` of the input at `ps.a8` (`ka` columns), times Q8_0 weights at w (their row 0, column k0).
 #[allow(clippy::too_many_arguments)]
-fn gemm_rows(r: &Rec<'_, Pipes>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize, m: usize) {
+fn gemm8(r: &Rec<'_, Pipes>, ps: &PScratch, label: &str, w: u64, n: usize, (k0, k, ka): (usize, usize, usize), y: u64, ldy: usize, flags: u32, barrier: bool) {
+    let m = r.tn.next_multiple_of(256);
+    let push = Push::new().u64(ps.a8 + k0 as u64).u64(ps.as8 + (4 * (k0 / 256) * m) as u64).u64(w).u64(0).u64(y);
+    let push = push.u32(n as u32).u32(k as u32).u32(ldy as u32).u32(m as u32).u32(flags).u32(ka as u32);
+    r.go(label, &r.p.gemm8, [n.div_ceil(128) as u32, (m / 256) as u32, 1], push, barrier);
+}
+
+/// `gemm` for m rows of A. Q8_0 parts take the int8 input in `i8`, if there is one.
+#[allow(clippy::too_many_arguments)]
+fn gemm_rows(r: &Rec<'_, Pipes>, i8: Option<&PScratch>, label: &str, lin: &Lin, a: u64, y: u64, ldy: usize, col: usize, m: usize) {
     for &(ty, w, n, r0) in &lin.parts {
+        if let Some(ps) = i8.filter(|_| ty_of(ty) == GgmlType::Q8_0 && lin.k % 256 == 0) {
+            gemm8(r, ps, label, w, n, (0, lin.k, lin.k), y + 4 * (col + r0) as u64, ldy, 0, true);
+            continue;
+        }
         let push = Push::new().u64(a).u64(w).u64(y + 4 * (col + r0) as u64).u64(0).u64(0).u64(0);
         let push = push.u32(m as u32).u32(n as u32).u32(lin.k as u32).u32(0).u32(ldy as u32).u32(0).u32(0).u64(r.p.grid.addr);
         // Full rows and aligned 16-column fragments can load and store directly. The
@@ -1868,7 +1906,7 @@ impl Graph {
         cmd.begin(true)?;
         let push = Push::new().u64(io + (256 + 8 * D * NT) as u64).u64(s.proj).u64(s.h).u64(m.norms).u64(s.h + (HC * D * 4) as u64);
         r.go("mtp_in", &p.bat[MTP_IN], [4 * nt as u32, 1, 1], push.f32(self.cfg.eps), true);
-        gemm_rows(&r, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
+        gemm_rows(&r, None, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
         self.ablate(&r, s.res, nt);
         self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, !output, false);
         if output {
@@ -2040,7 +2078,7 @@ impl Graph {
         if let Some(m) = &self.mtp {
             bat("mtp_in", MTP_IN, [4 * t32, 1, 1], [pio + 256, ps.big, self.s.h, m.norms, ps.res]);
             copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.h, HC * D, true);
-            gemm_rows(&r, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
+            gemm_rows(&r, None, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
             self.ablate(&r, ps.res, tn);
             self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, &gates)?;
         }
@@ -2062,10 +2100,10 @@ impl Graph {
             r.go(label, &p.bat[mode], groups, push, true);
         };
         let big = ps.big;
-        let f = |n: usize| 4 * (n * tn) as u64; // byte offset of n floats per token
+        let f = |n: usize| 4 * (n * tn.next_multiple_of(256)) as u64; // byte offset of n floats per token, as in PScratch
         if let Some(pl) = &l.ple {
             let (kv, nb) = (big, big + f(10240));
-            gemm(r, "gemm ple_kv", &pl.kv, ps.e16, kv, 10240, 0);
+            gemm(r, ps, "gemm ple_kv", &pl.kv, ps.e16, kv, 10240, 0);
             let push = Push::new().u64(kv).u64(ps.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(ple_ring).u64(params);
             let push = push.u64(nb).u64(ps.gates).f32(eps);
             r.go("ple", &p.ple, [HC as u32, t32, 1], push.clone().u32(1).u32(0), true);
@@ -2076,11 +2114,11 @@ impl Graph {
             }
             self.ablate(r, ps.res, tn);
         }
-        self.hc_mix_chunk(r, &l.ahc, ps, tn);
+        self.hc_mix_chunk(r, &l.ahc, ps, tn, li.is_some_and(|li| li > 0) && l.ple.is_none());
         match &l.mix {
             MixA::Delta { proj, conv, dt, a, norm, out, ring, state, .. } => {
-                let (dq, o) = (big + f(12352), big + f(12352 + 8256));
-                gemm(r, "gemm delta_proj", proj, ps.x16, big, 12352, 0);
+                let (dq, o) = (big + f(12352), ps.xn16);
+                gemm(r, ps, "gemm delta_proj", proj, ps.x16, big, 12352, 0);
                 let push = Push::new().u64(big).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(dq).u64(params).f32(eps);
                 r.go("delta_prep", &p.delta_prep, [64, t32, 1], push, true);
                 // the conv ring of decode: the chunk's last 4 rows of q, k, v
@@ -2093,11 +2131,11 @@ impl Graph {
                     return Ok(()); // As in draft_history, the recurrent state is all we need.
                 }
                 bat("gnorm", GNORM, [16, t32, 1], [o, ps.m16, 0, *norm, big]);
-                gemm(r, "gemm delta_out", out, ps.m16, ps.y, D, 0);
+                gemm(r, ps, "gemm delta_out", out, ps.m16, ps.y, D, 0);
             }
             MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
                 let (qr, part) = (big + f(12352), big + f(12352 + 4096));
-                gemm(r, "gemm attn_proj", proj, ps.x16, big, 12352, 0);
+                gemm(r, ps, "gemm attn_proj", proj, ps.x16, big, 12352, 0);
                 let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
                 let push = Push::new().u64(big).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(*kc).u64(*vc).u64(ps.iqr);
                 let push = push.u64(*ikc).u64(*pooled).u64(params).u64(self.rpos).f32(eps).f32(ts);
@@ -2111,26 +2149,26 @@ impl Graph {
                 }
                 // QSA: only tokens that see more than `top` complete blocks select
                 let first = (4 * top + 3).saturating_sub(pos0).min(tn);
-                let stride = self.max_ctx / 4;
+                let stride = (self.max_ctx / 4).next_multiple_of(2);
                 for t0 in (first..tn).step_by(group) {
                     let g = group.min(tn - t0) as u32;
                     let push = Push::new().u64(ps.iqr).u64(*pooled).u64(ps.scores).u64(params).u32(t0 as u32).u32(g).u32(stride as u32).u32(self.pg).u32(self.kvf);
                     r.go("qsa_score", &p.iscore, [stride.div_ceil(256) as u32, g.div_ceil(32), 1], push, true);
                     let push = Push::new().u64(ps.scores).u64(ps.sel).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
-                    r.go("qsa_select", &p.pselect, [g, 1, 1], push, true);
+                    r.go("qsa_select", &p.pselect16, [g, 1, 1], push, true);
                 }
                 let push = Push::new().u64(qr).u64(*kc).u64(*vc).u64(ps.sel).u64(part).u64(params).u32(top as u32).u32(1).u32(self.pg).u32(self.kvf);
                 r.go("attn", &p.pattn, [2, 1, t32], push, true);
                 let push = Push::new().u64(part).u64(big).u64(ps.m16).u32(1).u32(1).u32(self.kvf);
                 r.go("attn_merge", &p.attn_merge, [16, t32, 1], push, true);
-                gemm(r, "gemm attn_out", o, ps.m16, ps.y, D, 0);
+                gemm(r, ps, "gemm attn_out", o, ps.m16, ps.y, D, 0);
             }
         }
-        bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, 0, 0]);
+        self.combine_chunk(r, ps, tn, [0, 0], Some(&l.fhc));
         self.ablate(r, ps.res, tn);
-        self.hc_mix_chunk(r, &l.fhc, ps, tn);
+        self.hc_mix_chunk(r, &l.fhc, ps, tn, true);
         // MoE: router, top 8, grouping by expert, gate/up (routed by tile list, shared on all rows), down
-        gemm(r, "gemm router", &l.router, ps.x16, ps.rl, 257, 0);
+        gemm(r, ps, "gemm router", &l.router, ps.x16, ps.rl, 257, 0);
         let push = Push::new().u64(ps.rl).u64(ps.ids).u64(ps.wts).u64(0).u32(0);
         r.go("topk", &p.topk, [t32, 1, 1], push, true);
         let push = Push::new().u64(ps.ids).u64(ps.list).u64(ps.tiles).u32(8 * t32).u32(self.cfg.n_expert as u32);
@@ -2159,8 +2197,9 @@ impl Graph {
         r.go("gemm shared_gate_up", &p.gemm[&l.sh_ty], [2 * ff / 64, tn.div_ceil(256) as u32, 1], push, true);
         let push = ex(ps.act16, 0, big, D as u32, ff, 2, l.down_off, true);
         r.go(&format!("gemm moe_down {at}"), &p.gemm[&l.d_ty], [(D / 64) as u32, tiles, 1], push, false);
-        gemm(r, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
-        bat("combine", COMBINE_B, [(D / 256) as u32, t32, 1], [ps.y, ps.res, ps.lo, ps.wts, big]);
+        gemm(r, ps, "gemm shared_down", &l.sh_down, ps.sact16, ps.y, D, 0);
+        let next = li.map(|li| &self.layers[li + 1..self.n_trunk]).and_then(|n| n.first()).filter(|n| n.ple.is_none());
+        self.combine_chunk(r, ps, tn, [ps.wts, big], next.map(|n| &n.ahc));
         if let Some((gpu, _)) = cold {
             r.cmd().set_host(gpu); // the layer's staging half is free again
         }
@@ -2177,26 +2216,66 @@ impl Graph {
         Ok(())
     }
 
+    /// Whether `combine_chunk` also prepares the int8 input of `h`.
+    fn fuses(&self, h: &HcA) -> bool {
+        self.ablate.is_none() && ty_of(h.down.parts[0].0) == GgmlType::Q8_0
+    }
+
+    /// Prefill: a sublayer's output y back into the streams (the MoE's with its [weights, expert outputs]); `next`: the
+    /// hyper-connection that reads them next.
+    fn combine_chunk(&self, r: &Rec<'_, Pipes>, ps: &PScratch, tn: usize, moe: [u64; 2], next: Option<&HcA>) {
+        let push = Push::new().u64(ps.y).u64(ps.res).u64(ps.lo).u64(moe[0]).u64(moe[1]);
+        if let Some(h) = next.filter(|h| self.fuses(h)) {
+            let push = push.u64(h.norm).u64(ps.a8).u64(ps.as8).u64(ps.rinv).f32(self.cfg.eps).u32(tn.next_multiple_of(256) as u32);
+            r.go("combine", &r.p.combine, [tn as u32, 1, 1], push, true);
+        } else {
+            r.go("combine", &r.p.bat[COMBINE_B], [(D / 256) as u32, tn as u32, 1], push.f32(self.cfg.eps), true);
+        }
+    }
+
     /// Prefill: x16 = the hyper-connection mix of every token's streams (inject logits at lo [t][256..260]).
-    fn hc_mix_chunk(&self, r: &Rec<'_, Pipes>, h: &HcA, ps: &PScratch, tn: usize) {
+    /// `after`: a `combine_chunk` came right before.
+    fn hc_mix_chunk(&self, r: &Rec<'_, Pipes>, h: &HcA, ps: &PScratch, tn: usize, after: bool) {
         let (t32, eps) = (tn as u32, self.cfg.eps);
         let bat = |label: &str, mode: usize, a: [u64; 5]| {
             let push = Push::new().u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]).u64(a[4]).f32(eps);
             r.go(label, &r.p.bat[mode], [t32, 1, 1], push, true);
         };
-        bat("hc_norm", HC_NORM, [ps.res, ps.xn16, ps.rinv, h.norm, 0]);
+        let ready = after && self.fuses(h);
+        if !ready {
+            bat("hc_norm", HC_NORM, [ps.res, ps.xn16, ps.rinv, h.norm, 0]);
+        }
         let (k, kl) = (HC * D, HC * D / HC_KS);
+        let &[(ty, w, n, 0)] = &h.down.parts[..] else { unreachable!() };
+        let i8 = ty_of(ty) == GgmlType::Q8_0;
+        if i8 && !ready {
+            to_i8(r, ps, ps.xn16, k);
+        }
+        let lot = tn.next_multiple_of(256) * 260; // floats per partial
         for s in 0..HC_KS {
-            let &[(ty, w, n, 0)] = &h.down.parts[..] else { unreachable!() };
             let w = w + (s * gpu_row_bytes(ty_of(ty), kl)) as u64; // kl columns are whole blocks in every format
-            let push = Push::new().u64(ps.xn16 + (2 * s * kl) as u64).u64(w).u64(ps.lo + (4 * s * tn * 260) as u64).u64(0).u64(0).u64(0);
+            if i8 {
+                gemm8(r, ps, "gemm hc_down", w, n, (s * kl, kl, k), ps.lo + (4 * s * lot) as u64, 260, 0, s + 1 == HC_KS);
+                continue;
+            }
+            let push = Push::new().u64(ps.xn16 + (2 * s * kl) as u64).u64(w).u64(ps.lo + (4 * s * lot) as u64).u64(0).u64(0).u64(0);
             let push = push.u32(tn as u32).u32(n as u32).u32(k as u32).u32(0).u32(260).u32(0).u32(kl as u32).u64(r.p.grid.addr);
             let kernel = r.p.hc_gemm_q8.as_ref().filter(|_| ty_of(ty) == GgmlType::Q8_0).unwrap_or(&r.p.gemm[&ty]);
             r.go("gemm hc_down", kernel, [n.div_ceil(64) as u32, tn.div_ceil(256) as u32, 1], push, s + 1 == HC_KS);
         }
-        bat("hc_lo", HC_LO, [ps.lo, ps.l16, HC_KS as u64, (tn * 260) as u64, 0]);
-        gemm(r, "gemm hc_up", &h.up, ps.l16, ps.big, HC * D, 0);
-        bat("hc_mix", HC_MIXB, [ps.res, ps.x16, ps.rinv, h.norm, ps.big]);
+        bat("hc_lo", HC_LO, [ps.lo, ps.l16, HC_KS as u64, lot as u64, 0]);
+        let half = match h.up.parts[..] {
+            [(ty, w, n, 0)] if ty_of(ty) == GgmlType::Q8_0 => {
+                to_i8(r, ps, ps.l16, h.up.k);
+                gemm8(r, ps, "gemm hc_up", w, n, (0, h.up.k, h.up.k), ps.big, HC * D, 1, true);
+                true
+            }
+            _ => {
+                gemm(r, ps, "gemm hc_up", &h.up, ps.l16, ps.big, HC * D, 0);
+                false
+            }
+        };
+        bat("hc_mix", if half { HC_MIX16 } else { HC_MIXB }, [ps.res, ps.x16, ps.rinv, h.norm, ps.big]);
     }
 
     /// x = the hyper-connection mix of the residual streams of nt tokens (also leaves the inject logits at
@@ -2258,8 +2337,8 @@ impl Graph {
 }
 
 /// Test hook: Y [m][n] = X W[r0 .. r0 + n]^T for a GGUF matrix and X f32 [m][k], on the prefill GEMM (X is
-/// rounded to f16 on the way, as in prefill).
-pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>> {
+/// rounded to f16 on the way, as in prefill; `i8`: on to int8, for Q8_0 weights).
+pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32], i8: bool) -> Result<Vec<f32>> {
     let ctx = Arc::new(Context::new(false)?);
     let p = pipelines(&ctx, KV_F16)?;
     let (k, m) = (t.cols(), x.len() / t.cols());
@@ -2270,14 +2349,19 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>>
     let xb = Buffer::new(&ctx, 4 * x.len() as u64, Mem::Upload)?;
     xb.write(0, x);
     let x16 = Buffer::new(&ctx, 2 * x.len() as u64, Mem::Device)?;
-    let yb = Buffer::new(&ctx, (4 * m * n) as u64, Mem::Readback)?;
+    let yb = Buffer::new(&ctx, (4 * m.next_multiple_of(256) * n) as u64, Mem::Readback)?;
+    let sb = Buffer::new(&ctx, PScratch::new(0, m, 256, 1).1, Mem::Device)?;
+    let ps = PScratch::new(sb.addr, m, 256, 1).0;
     let cmd = Cmd::new(&ctx)?;
     cmd.begin(false)?;
     let r = Rec { cmds: std::slice::from_ref(&cmd), cur: Default::default(), p: &p, prof: None, labels: Default::default(), tn: m };
     let push = Push::new().u64(xb.addr).u64(x16.addr).u64(0).u64(0).u64(0).f32(0.0);
     assert!(m * k % D == 0);
     r.go("to_f16", &p.bat[TO_F16], [(m * k / D) as u32, 1, 1], push, true);
-    gemm(&r, "gemm", &Lin { k, parts: vec![(ty_id(t.ty)?, wb.addr, n, 0)] }, x16.addr, yb.addr, n, 0);
+    if i8 {
+        to_i8(&r, &ps, x16.addr, k);
+    }
+    gemm_rows(&r, i8.then_some(&ps), "gemm", &Lin { k, parts: vec![(ty_id(t.ty)?, wb.addr, n, 0)] }, x16.addr, yb.addr, n, 0, m);
     cmd.host_barrier().end()?;
     cmd.submit_wait()?;
     Ok(yb.read(0, m * n))
