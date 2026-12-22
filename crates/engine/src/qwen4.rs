@@ -39,21 +39,19 @@ const PLE_RING: usize = 16;
 /// Prefill chunk (tokens per recording; QWEN4_CHUNK overrides it). Its scratch is borrowed from the expert cache
 /// while a prompt runs.
 const CHUNK: usize = 4096;
-/// A larger single-sequence tile amortizes expert padding and per-chunk uploads.
-/// Keep the serving scheduler's existing quantum and all explicit overrides.
+/// The default with q4r KV: a larger tile amortizes expert padding and per-chunk uploads.
 const SINGLE_CHUNK: usize = CHUNK * 2;
 /// The expert usage profile (cache.rs), in ~/.cache/banana
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
-/// [KV_PAGE][2 heads] records of 512 bytes (f16), 272 (q8_0), 144 (q4r) or 160 (q4r16), then the pooled keys (512
+/// [KV_PAGE][2 heads] records of 512 bytes (f16), 272 (q8_0) or 144 (q4r), then the pooled keys (512
 /// bytes per block of 4).
 const KV_PAGE: usize = 1024;
 /// KV formats (QWEN4_KV): f16, q8_0 (the default: 8 f16 scales, one per 32 values, then 256 int8 per head), or
-/// 4-bit Gaussian levels with an f16 scale per 32 (q4r) or 16 (q4r16) values; all but f16 Hadamard-rotated
+/// 4-bit Gaussian levels with an f16 scale per 32 values (q4r); all but f16 Hadamard-rotated
 const KV_F16: u32 = 0;
 const KV_Q8: u32 = 1;
 const KV_Q4R: u32 = 2;
-const KV_Q4R16: u32 = 3;
 /// Positions in the ring of raw indexer keys (q4_attn_prep: a block's pooling reads its 4; a chunk writes all of
 /// its own first).
 const IK_RING: usize = 16384;
@@ -222,11 +220,8 @@ pub struct Pipes {
     copy: Pipeline,
     topk: Pipeline,
     delta: Pipeline,
-    batch_delta: Option<Pipeline>,
     attn_prep: Pipeline,
     decode_score: Vec<Pipeline>,
-    batch_score: Option<Pipeline>,
-    batch_select: Option<Pipeline>,
     iscore: Pipeline,
     pattn: Pipeline,
     pselect: Pipeline,
@@ -340,41 +335,6 @@ impl PScratch {
     }
 }
 
-struct BatchDecode {
-    cmd: Cmd,
-    lanes: Vec<BatchLane>,
-    subsets: HashMap<u8, Cmd>,
-    _decode_lanes: Buffer,
-}
-
-struct BatchLane {
-    cmd: Cmd,
-    address: DecodeLane,
-    state: Buffer,
-    _kv: Buffer,
-    params: Buffer,
-    rpos: Buffer,
-    tokens: Vec<u32>,
-    images: Vec<Image>,
-    snapshot: Option<Buffer>,
-    saved: Option<usize>,
-}
-
-struct BatchScratch {
-    base: u64,
-    bytes: u64,
-    own: Option<Buffer>,
-}
-
-#[derive(Clone, Copy)]
-struct DecodeLane {
-    index: u32,
-    params: u64,
-    rpos: u64,
-    state_offset: u64,
-    kv_offset: u64,
-}
-
 pub struct Engine {
     ctx: Arc<Context>,
     ple_ev: Arc<HostEvent>,
@@ -387,7 +347,6 @@ pub struct Engine {
     snap: Buffer,
     snap_fixed: Vec<(u64, u64, u64)>, // (live offset, snapshot offset, bytes)
     snap_keys: Vec<(u64, u64, usize)>, // (live ring offset, snapshot offset, tail rows)
-    recurrent: u64, // full live-state prefix for batch forks, independent of snapshot size
     snap_at: Option<usize>,
     /// bytes of one KV page (KV_PAGE positions of every attention layer; the buffer is the cache's)
     kv_page: u64,
@@ -408,15 +367,13 @@ pub struct Engine {
     cmds: Vec<Cmd>,
     mcmds: Vec<Cmd>,
     mrows: Vec<Cmd>,
-    batch: Option<BatchDecode>,
-    batch_scratch: Option<BatchScratch>,
     dlogits: Buffer,
     /// prefill command buffers (a chunk is split over them, LAYERS_PER_CMD layers each)
     pcmd: Vec<Cmd>,
     prof: Option<Timestamps>,
-    /// Profile labels for serial decode, prefill and optional batched decode.
-    /// `last_nt` counts tokens in the last serial decode, or is zero after a batch.
+    /// profile labels: decode of nt tokens at nt - 1, then prefill
     labels: Vec<Vec<String>>,
+    /// tokens in the last decode
     last_nt: usize,
     /// q4_delta's params[1] for the next step: a verify was cut short, the delta-net states are in checkpoint slot
     /// from - 1
@@ -440,7 +397,7 @@ pub struct Engine {
 }
 
 /// A load that failed because the experts the GPU's host-memory limit (GTT) forces into VRAM do not fit beside the
-/// KV cache; `fit`: the largest context per slot (a multiple of 64k) that leaves them room.
+/// KV cache; `fit`: the largest context (a multiple of 64k) that leaves them room.
 #[derive(Debug)]
 pub struct NoFit {
     pub need: u64,
@@ -462,30 +419,23 @@ impl std::fmt::Display for NoFit {
 impl std::error::Error for NoFit {}
 
 impl Engine {
-    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q8, q4r or q4r16), with or
+    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q8 or q4r), with or
     /// without the MTP block (`draft`; without it, plain decoding leaves its experts' and KV's VRAM to the expert
     /// cache, and prefill skips it). QWEN4_LAYERS=n keeps only the first n layers (and no output head: for checking
     /// layer outputs against the CPU reference on small machines); QWEN4_DEBUG=1 (or QWEN4_LAYERS) keeps every
     /// layer's residual of the last token (`layer_res`).
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        Self::load_inner(path, None, max_ctx, mtp, 1, kv)
+        Self::load_inner(path, None, max_ctx, mtp, kv)
     }
 
     /// `load_with` with MTP, its block taken from the GGUF at `draft`: another quant of the same model, whose
     /// better-kept block drafts more tokens that verify (drafts change the speed of speculative decoding, never
     /// what it samples).
     pub fn load_drafting(path: impl AsRef<Path>, draft: &Path, max_ctx: usize, kv: &str) -> Result<Self> {
-        Self::load_inner(path, Some(draft), max_ctx, true, 1, kv)
+        Self::load_inner(path, Some(draft), max_ctx, true, kv)
     }
 
-    /// Allocate a fixed batch of two or four text sequences, with a context limit per sequence.
-    pub fn load_batch_with(path: impl AsRef<Path>, max_ctx: usize, sequences: usize, kv: &str) -> Result<Self> {
-        ensure!([2, 4].contains(&sequences), "batch size must be 2 or 4");
-        Self::load_inner(path, None, max_ctx, false, sequences, kv)
-    }
-
-    fn load_inner(path: impl AsRef<Path>, draft: Option<&Path>, max_ctx: usize, mtp: bool, sequences: usize, kv: &str) -> Result<Self> {
-        let rows = sequences.max(NT);
+    fn load_inner(path: impl AsRef<Path>, draft: Option<&Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
         let mut w = Weights::load(path)?;
         if let Some(d) = draft {
             w.mtp = Weights::load(d)?.mtp;
@@ -505,10 +455,9 @@ impl Engine {
             "f16" => KV_F16,
             "q8" => KV_Q8,
             "q4r" => KV_Q4R,
-            "q4r16" => KV_Q4R16,
-            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q4r16"),
+            v => anyhow::bail!("KV format {v}: f16, q8 or q4r"),
         };
-        let pipes = pipelines(&ctx, sequences > 1, kvf)?;
+        let pipes = pipelines(&ctx, kvf)?;
 
         // the trunk's layers, then the MTP block's (not with QWEN4_LAYERS)
         let wl: Vec<&Layer> = w.layers[..n_layers].iter().chain(w.mtp.as_ref().filter(|_| partial.is_none() && mtp).map(|m| &m.layer)).collect();
@@ -704,32 +653,31 @@ impl Engine {
         }
         let ple_ring = st.f32s(PLE_RING * HC * D);
         snap_fixed.push((ple_ring, saved.f32s(PLE_RING * HC * D), st.off - ple_ring));
-        let recurrent = st.off;
         let mut a = st;
         let mut s = Scratch {
-                res: a.f32s(rows * HC * D),
-                h: a.f32s(rows * HC * D),
-                lo: a.f32s(rows * 4 * 260),
-                rinv: a.f32s(rows * 4),
-                x: a.f32s(rows * D),
-                proj: a.f32s(rows * 12352),
-                mixo: a.f32s(rows * 4096),
-                qr: a.f32s(rows * 4096),
-                iqr: a.f32s(rows * 512),
-                part: a.f32s(rows * 16 * SPLITS * 258),
-                scores: a.f32s(rows * max_ctx / 4),
-                sel: a.f32s(rows * cfg.idx_top_k / 4),
-                rl: a.f32s(rows * 257),
-                ids: a.f32s(rows * 8),
-                wts: a.f32s(rows * 9),
-                act: a.f32s(rows * 9 * ff),
-                moe: a.f32s(rows * D),
+                res: a.f32s(NT * HC * D),
+                h: a.f32s(NT * HC * D),
+                lo: a.f32s(NT * 4 * 260),
+                rinv: a.f32s(NT * 4),
+                x: a.f32s(NT * D),
+                proj: a.f32s(NT * 12352),
+                mixo: a.f32s(NT * 4096),
+                qr: a.f32s(NT * 4096),
+                iqr: a.f32s(NT * 512),
+                part: a.f32s(NT * 16 * SPLITS * 258),
+                scores: a.f32s(NT * max_ctx / 4),
+                sel: a.f32s(NT * cfg.idx_top_k / 4),
+                rl: a.f32s(NT * 257),
+                ids: a.f32s(NT * 8),
+                wts: a.f32s(NT * 9),
+                act: a.f32s(NT * 9 * ff),
+                moe: a.f32s(NT * D),
                 ctr: a.f32s(64),
-                apart: a.f32s(rows * 2 * w.output.rows().div_ceil(8)),
+                apart: a.f32s(NT * 2 * w.output.rows().div_ceil(8)),
         };
         let state = Buffer::new(&ctx, a.off, Mem::Device)?;
         // Multi-token verifies may leave several trunk rows for the next MTP update.
-        snap_fixed.push((s.h, saved.f32s(rows * HC * D), (rows * HC * D * 4) as u64));
+        snap_fixed.push((s.h, saved.f32s(NT * HC * D), (NT * HC * D * 4) as u64));
         let snap = Buffer::new(&ctx, saved.off, Mem::Device)?;
         let sb = state.addr;
         for x in [
@@ -753,13 +701,12 @@ impl Engine {
         // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (QWEN4_KV format) and
         // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 otherwise); the pages past the context in use
         // lend their VRAM to the expert cache. Never cleared: every position is written before it is read.
-        let rec = [512, 272, 144, 160][kvf as usize];
-        let key_bytes = if kvf >= KV_Q4R { 256 } else { 512 };
+        let rec = [512, 272, 144][kvf as usize];
+        let key_bytes = if kvf == KV_Q4R { 256 } else { 512 };
         let kv_layer = KV_PAGE * 4 * rec + KV_PAGE / 4 * key_bytes;
         let n_attn = layers.iter().filter(|l| matches!(l.mix, MixA::Attn { .. })).count();
         let kv_page = (n_attn * kv_layer) as u64;
         let kv = Buffer::new(&ctx, kv_page * max_ctx.div_ceil(KV_PAGE) as u64, Mem::Device)?;
-        let kv_base = kv.addr;
         let mut ai = 0;
         for l in layers.iter_mut() {
             if let MixA::Attn { kc, vc, pooled, .. } = &mut l.mix {
@@ -773,29 +720,20 @@ impl Engine {
         // host io: [pos u32, checkpoint slot + 1 or 0 (see q4_delta); at 128: the MTP rows' first pos | at 256:
         // embeddings f32 [NT][D] | at 256 + 4 NT D: PLE rows f32 [NT][16 x 128] | at 256 + 8 NT D: the MTP rows'
         // embeddings f32 [NT][D]]
-        let io = Buffer::new(&ctx, (256 + 12 * D * rows) as u64, Mem::Upload)?;
-        let default_chunk = if sequences == 1 && kvf == KV_Q4R { SINGLE_CHUNK } else { CHUNK };
+        let io = Buffer::new(&ctx, (256 + 12 * D * NT) as u64, Mem::Upload)?;
+        let default_chunk = if kvf == KV_Q4R { SINGLE_CHUNK } else { CHUNK };
         let requested_chunk = std::env::var("QWEN4_CHUNK").ok().map(|v| v.parse::<usize>()).transpose()?;
         let chunk = requested_chunk.unwrap_or(default_chunk);
         ensure!(chunk + 3 <= IK_RING, "prefill chunk over {} tokens", IK_RING - 3);
         let pio = Buffer::new(&ctx, (256 + 8 * D * chunk) as u64, Mem::Upload)?;
         let rpos = Buffer::new(&ctx, 16 * (max_ctx + 1) as u64, Mem::Upload)?;
         let vocab = w.output.rows();
-        let logits = Buffer::new(&ctx, (4 * vocab * rows) as u64, Mem::Readback)?;
+        let logits = Buffer::new(&ctx, (4 * vocab * NT) as u64, Mem::Readback)?;
         let amax = Buffer::new(&ctx, (4 * NT + 4) as u64, Mem::Readback)?; // + the draft's
         let dlogits = Buffer::new(&ctx, (4 * vocab) as u64, Mem::Readback)?;
         let dvocab = mtp.is_some().then(|| DraftVocab::new(&ctx, &w.output)).transpose()?;
-        let routes = Buffer::new(&ctx, (32 * n_layers * rows) as u64, Mem::Readback)?;
-        let debug = debug.then(|| Buffer::new(&ctx, (4 * HC * D * n_layers * sequences) as u64, Mem::Readback)).transpose()?;
-        // Reserve the other lanes before sizing the shared expert cache.
-        let lane_buffers = (1..sequences).map(|_| -> Result<_> {
-            Ok((
-                Buffer::new(&ctx, recurrent, Mem::Device)?,
-                Buffer::new(&ctx, kv.size, Mem::Device)?,
-                Buffer::new(&ctx, 8, Mem::Upload)?,
-                Buffer::new(&ctx, rpos.size, Mem::Upload)?,
-            ))
-        }).collect::<Result<Vec<_>>>()?;
+        let routes = Buffer::new(&ctx, (32 * n_layers * NT) as u64, Mem::Readback)?;
+        let debug = debug.then(|| Buffer::new(&ctx, (4 * HC * D * n_layers) as u64, Mem::Readback)).transpose()?;
         let proutes = debug.is_some().then(|| Buffer::new(&ctx, (32 * n_layers * PROUTES) as u64, Mem::Readback)).transpose()?;
 
         // experts: in host memory, read over PCIe through the expert cache, except the MTP block's (not cached) and
@@ -872,9 +810,9 @@ impl Engine {
             chunk /= 2;
         }
         if in_vram > free {
-            // the context whose KV leaves room for them and full prefill chunks (each slot has its own KV)
+            // the context whose KV leaves room for them and full prefill chunks
             let short = in_vram + PScratch::new(0, CHUNK, max_ctx, top).1 - free;
-            let per_token = kv_page / KV_PAGE as u64 * sequences as u64;
+            let per_token = kv_page / KV_PAGE as u64;
             let fit = max_ctx.saturating_sub(short.div_ceil(per_token) as usize) / 65536 * 65536;
             return Err(NoFit { need: in_vram, free, fit }.into());
         }
@@ -984,11 +922,6 @@ impl Engine {
         // (+ one more per cold layer: its command buffer ends before the layer's routed experts)
         let pcmd = (0..n_layers.div_ceil(LAYERS_PER_CMD) + 1 + n_cold as usize).map(|_| Cmd::new(&ctx)).collect::<Result<Vec<_>>>()?;
         let ple_ev = Arc::new(HostEvent::new(&ctx)?);
-        let decode_lanes = if sequences > 1 {
-            Some(Buffer::new(&ctx, (24 * sequences) as u64, Mem::Rebar)?)
-        } else {
-            None
-        };
         let g = Graph {
             cfg: cfg.clone(),
             ple_ev: ple_ev.clone(),
@@ -1014,11 +947,9 @@ impl Engine {
             max_ctx,
             pg: (kv_page / 65536) as u32,
             kvf,
-            rows,
-            decode_lanes: decode_lanes.as_ref().map_or(0, |b| b.addr),
             skip,
         };
-        let mut labels = (1..=NT).map(|nt| g.record(&cmds[nt - 1], &pipes, prof.as_ref(), nt, &[])).collect::<Result<Vec<_>>>()?;
+        let mut labels = (1..=NT).map(|nt| g.record(&cmds[nt - 1], &pipes, prof.as_ref(), nt)).collect::<Result<Vec<_>>>()?;
         labels.push(Vec::new());
         let mcmds = match g.mtp {
             Some(_) => (1..=NT).map(|nt| -> Result<Cmd> {
@@ -1037,31 +968,6 @@ impl Engine {
                 Ok(c)
             }).collect::<Result<Vec<_>>>()?
         };
-        let batch = if sequences > 1 {
-            let mut addresses = vec![g.primary_lane(g.io)];
-            let mut lanes = Vec::with_capacity(sequences - 1);
-            for (i, (lane_state, lane_kv, params, lane_rpos)) in lane_buffers.into_iter().enumerate() {
-                let address = DecodeLane {
-                    index: (i + 1) as u32,
-                    params: params.addr,
-                    rpos: lane_rpos.addr,
-                    state_offset: lane_state.addr.wrapping_sub(state.addr),
-                    kv_offset: lane_kv.addr.wrapping_sub(kv_base),
-                };
-                let cmd = Cmd::new(&ctx)?;
-                g.record(&cmd, &pipes, None, 1, &[address])?;
-                addresses.push(address);
-                lanes.push(BatchLane { cmd, address, state: lane_state, _kv: lane_kv, params, rpos: lane_rpos, tokens: Vec::new(), images: Vec::new(), snapshot: None, saved: None });
-            }
-            let decode_lanes = decode_lanes.expect("batch descriptors");
-            let descriptors: Vec<_> = addresses.iter().flat_map(|lane| [lane.params, lane.state_offset, lane.kv_offset]).collect();
-            decode_lanes.write(0, &descriptors);
-            let cmd = Cmd::new(&ctx)?;
-            labels.push(g.record(&cmd, &pipes, prof.as_ref(), sequences, &addresses)?);
-            Some(BatchDecode { cmd, lanes, subsets: HashMap::new(), _decode_lanes: decode_lanes })
-        } else {
-            None
-        };
         let mut e = Self {
             ctx,
             ple_ev,
@@ -1072,7 +978,6 @@ impl Engine {
             snap,
             snap_fixed,
             snap_keys,
-            recurrent,
             snap_at: None,
             kv_page,
             io,
@@ -1087,8 +992,6 @@ impl Engine {
             cmds,
             mcmds,
             mrows,
-            batch,
-            batch_scratch: None,
             dlogits,
             pcmd,
             prof,
@@ -1121,28 +1024,15 @@ impl Engine {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.release_serving_scratch()?;
         let c = Cmd::new(&self.ctx)?;
         c.begin(false)?;
         c.fill(&self.state, 0, self.state.size, 0);
-        if let Some(batch) = &self.batch {
-            for lane in &batch.lanes {
-                c.fill(&lane.state, 0, lane.state.size, 0);
-            }
-        }
         c.end()?;
         c.submit_wait()?;
         self.pos = 0;
         self.last_nt = 1;
         self.from = 0;
         self.tokens.clear();
-        if let Some(batch) = &mut self.batch {
-            for lane in &mut batch.lanes {
-                lane.tokens.clear();
-                lane.images.clear();
-                lane.saved = None;
-            }
-        }
         self.imgs.clear();
         self.snap_at = None;
         self.routes_seen.clear();
@@ -1268,49 +1158,30 @@ impl Engine {
 
     /// Writes the RoPE positions of slots s .. s + n.
     fn put_rpos(&self, s: usize, n: usize) {
-        Self::write_rpos(&self.imgs, &self.rpos, s, n.min((self.max_ctx + 1).saturating_sub(s)));
-    }
-
-    fn write_rpos(images: &[Image], buffer: &Buffer, start: usize, count: usize) {
-        let positions: Vec<_> = (start..start + count).flat_map(|pos| {
-            let [t, h, w] = Self::rope_pos(images, pos);
+        let n = n.min((self.max_ctx + 1).saturating_sub(s));
+        let positions: Vec<_> = (s..s + n).flat_map(|pos| {
+            let [t, h, w] = Self::rope_pos(&self.imgs, pos);
             [t, h, w, 0]
         }).collect();
-        buffer.write(16 * start, &positions);
+        self.rpos.write(16 * s, &positions);
     }
 
     /// Slot t's PLE table rows (in parallel: each is a random read of the mmapped table, almost always a page
     /// fault to disk).
     fn ple_slot(&self, t: usize, tok: u32, before: &[u32]) {
-        if let Some(rows) = Self::ple_rows(&self.w, self.ple_cache.as_ref(), tok, &self.tokens, before) {
-            self.write_ple_slot(t, &rows);
-        }
-    }
-
-    fn ple_rows(w: &Weights, cache: Option<&PleCache>, tok: u32, history: &[u32], before: &[u32]) -> Option<Vec<f32>> {
-        let (Some(p), Some(table)) = (&w.cfg.ple, &w.ple_table) else { return None };
+        let (Some(p), Some(table)) = (&self.w.cfg.ple, &self.w.ple_table) else { return };
+        let history = &self.tokens;
         let n = history.len() + before.len();
         let at = |q: usize| if q < history.len() { history[q] } else { before[q - history.len()] };
         let prev: Vec<Option<u32>> = (1..p.ngram).map(|s| n.checked_sub(s).map(at)).collect();
-        let mut e = vec![0f32; p.n_heads() * p.dim];
-        ple_fill(p, table, cache, tok, &prev, &mut e);
-        Some(e)
+        let mut rows = vec![0f32; p.n_heads() * p.dim];
+        ple_fill(p, table, self.ple_cache.as_ref(), tok, &prev, &mut rows);
+        self.io.write(256 + 4 * D * NT + 4 * t * rows.len(), &rows);
     }
-
-    fn write_ple_slot(&self, t: usize, rows: &[f32]) {
-        self.io.write(256 + 4 * D * self.g.rows + 4 * t * rows.len(), rows);
-    }
-
 
     /// Clears the cold layers' doorbells (once the submission that rang them is done).
     fn reset_cold(&self) -> Result<()> {
         self.cold.as_ref().map_or(Ok(()), |c| c.reset())
-    }
-
-    /// Cold-expert routes since load, and how many of them were staged from the mapped file (None: no cold
-    /// experts).
-    pub fn cold_stats(&self) -> Option<(u64, u64)> {
-        self.cold.as_ref().map(|c| (c.uses, c.staged))
     }
 
     /// Shows the last decode's experts to the cache (which may move experts between VRAM and host memory).
@@ -1322,247 +1193,6 @@ impl Engine {
     /// Runs one token at the current position; returns the logits (empty with QWEN4_LAYERS).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.verify(&[token])
-    }
-
-    /// Advance an individual sequence while keeping the other histories resident.
-    pub fn step_sequence(&mut self, sequence: usize, token: u32) -> Result<Vec<f32>> {
-        if sequence == 0 {
-            return self.step(token);
-        }
-        Ok(self.step_active(&[(sequence, token)])?.pop().expect("one logit row"))
-    }
-
-    /// Advance the selected slots, in increasing slot order, returning the corresponding logits.
-    pub fn step_active(&mut self, tokens: &[(usize, u32)]) -> Result<Vec<Vec<f32>>> {
-        use rayon::prelude::*;
-        let batch = self.batch.as_ref().ok_or_else(|| anyhow::anyhow!("load with Engine::load_batch_with"))?;
-        let count = batch.lanes.len() + 1;
-        ensure!(!tokens.is_empty() && tokens.windows(2).all(|p| p[0].0 < p[1].0), "batch slots must be in increasing order");
-        for &(seq, tok) in tokens {
-            ensure!(seq < count && (tok as usize) < self.vocab, "invalid batch slot or token");
-            ensure!(self.sequence_history(seq).len() < self.max_ctx, "batch context full");
-        }
-        let all = tokens.len() == count;
-        let mask = tokens.iter().fold(0u8, |mask, &(seq, _)| mask | (1 << seq));
-        if tokens.len() > 1 && !all && !batch.subsets.contains_key(&mask) {
-            let addresses: Vec<_> = tokens.iter().map(|&(seq, _)| {
-                if seq == 0 { self.g.primary_lane(self.g.io) } else { batch.lanes[seq - 1].address }
-            }).collect();
-            let cmd = Cmd::new(&self.ctx)?;
-            self.g.record(&cmd, &self.p, None, tokens.len(), &addresses)?;
-            self.batch.as_mut().unwrap().subsets.insert(mask, cmd);
-        }
-        self.observe()?;
-        if tokens[0].0 == 0 {
-            self.cache.set_kv(self.kv_bytes(self.pos + 1))?;
-        }
-
-        let batch = self.batch.as_ref().unwrap();
-        let mut histories = Vec::with_capacity(tokens.len());
-        for (row, &(seq, tok)) in tokens.iter().enumerate() {
-            if seq == 0 {
-                self.io.write(0, &[self.pos as u32, self.from]);
-                self.embed_slot(row, tok);
-                histories.push(&self.tokens);
-            } else {
-                let lane = &batch.lanes[seq - 1];
-                let pos = lane.tokens.len();
-                lane.params.write(0, &[pos as u32, 0]);
-                Self::write_rpos(&lane.images, &lane.rpos, pos, 1);
-                let mut x = vec![0f32; D];
-                embed(&lane.images, &self.w.tok_embd, pos, tok, &mut x);
-                self.io.write(256 + 4 * D * row, &x);
-                histories.push(&lane.tokens);
-            }
-        }
-        let cmd = match (all, tokens) {
-            (true, _) => &batch.cmd,
-            (false, [(0, _)]) => &self.cmds[0],
-            (false, [(seq, _)]) => &batch.lanes[seq - 1].cmd,
-            (false, _) => &batch.subsets[&mask],
-        };
-        cmd.submit(&[], &[])?;
-        let since = std::time::Instant::now();
-        let w = &self.w;
-        let row_cache = self.ple_cache.as_ref();
-        let ple: Vec<_> = histories.par_iter().zip(tokens).map(|(history, &(_, tok))| Self::ple_rows(w, row_cache, tok, history, &[])).collect();
-        for (row, rows) in ple.into_iter().enumerate() {
-            if let Some(rows) = rows {
-                self.write_ple_slot(row, &rows);
-            }
-        }
-        self.ple_ev.set()?;
-        let rows = tokens.len();
-        // the lanes `cmd` was recorded with (for the rest of an aborted step)
-        let lanes: Vec<DecodeLane> = if tokens == [(0, tokens[0].1)] {
-            Vec::new()
-        } else {
-            tokens.iter().map(|&(seq, _)| if seq == 0 { self.g.primary_lane(self.g.io) } else { batch.lanes[seq - 1].address }).collect()
-        };
-        let served = match &mut self.cold {
-            Some(c) => serve_decode(c, &self.g, &self.p, &self.ctx, &self.routes, self.n_layers, rows, &lanes, cmd, since),
-            None => Ok(None),
-        };
-        cmd.wait()?;
-        if let Ok(Some(rest)) = &served {
-            rest.wait()?;
-        }
-        self.ple_ev.reset()?;
-        self.reset_cold()?;
-        served?;
-
-        let batch = self.batch.as_mut().unwrap();
-        for &(seq, token) in tokens {
-            if seq == 0 {
-                self.tokens.push(token);
-                self.pos += 1;
-                self.from = 0;
-                self.pre = None;
-            } else {
-                batch.lanes[seq - 1].tokens.push(token);
-            }
-        }
-        self.last_nt = if all { 0 } else { 1 };
-        self.routes_seen = self.routes.read(0, 8 * self.n_layers * tokens.len());
-        Ok((0..tokens.len()).map(|row| self.read_logits(row)).collect())
-    }
-
-    /// Clear one slot for a new prompt. KV entries are replaced when that slot is next used.
-    pub fn reset_sequence(&mut self, sequence: usize) -> Result<()> {
-        let (state, used) = if sequence == 0 {
-            (&self.state, self.state.size)
-        } else {
-            let state = &self.batch.as_ref().and_then(|batch| batch.lanes.get(sequence - 1))
-                .ok_or_else(|| anyhow::anyhow!("invalid batch sequence"))?.state;
-            (state, state.size)
-        };
-        let cmd = Cmd::new(&self.ctx)?;
-        cmd.begin(false)?.fill(state, 0, used, 0).end()?;
-        cmd.submit_wait()?;
-        if sequence == 0 {
-            self.pos = 0;
-            self.from = 0;
-            self.pre = None;
-            self.snap_at = None;
-            self.tokens.clear();
-            self.imgs.clear();
-        } else {
-            let lane = &mut self.batch.as_mut().unwrap().lanes[sequence - 1];
-            lane.tokens.clear();
-            lane.images.clear();
-            lane.saved = None;
-        }
-        Ok(())
-    }
-
-    /// Copy a text prefix at its current frontier into another batch slot.
-    pub fn fork_sequence(&mut self, source: usize, target: usize) -> Result<usize> {
-        let batch = self.batch.as_ref().ok_or_else(|| anyhow::anyhow!("fork needs batch slots"))?;
-        ensure!(source != target && source <= batch.lanes.len() && target <= batch.lanes.len(), "invalid fork slots");
-        let can_fork = if source == 0 {
-            self.imgs.is_empty() && self.from == 0
-        } else {
-            batch.lanes[source - 1].images.is_empty()
-        };
-        ensure!(can_fork, "only settled text sequences can fork");
-        let tokens = self.sequence_history(source).to_vec();
-        ensure!(!tokens.is_empty(), "cannot fork an empty prefix");
-
-        let kv_bytes = self.kv_bytes(tokens.len());
-        if target == 0 {
-            self.cache.set_kv(kv_bytes)?;
-        }
-        let batch = self.batch.as_ref().unwrap();
-        let buffers = |slot: usize| {
-            if slot == 0 {
-                (&self.state, self.cache.kv_buffer(), &self.rpos)
-            } else {
-                let lane = &batch.lanes[slot - 1];
-                (&lane.state, &lane._kv, &lane.rpos)
-            }
-        };
-        let (source_state, source_kv, source_rpos) = buffers(source);
-        let (target_state, target_kv, target_rpos) = buffers(target);
-        let recurrent = self.recurrent;
-        let cmd = Cmd::new(&self.ctx)?;
-        // The indexer can still pool keys using earlier RoPE positions after the fork.
-        cmd.begin(false)?.transfer_barrier().copy(source_state, 0, target_state, 0, recurrent)
-            .copy(source_rpos, 0, target_rpos, 0, 16 * tokens.len() as u64);
-        if kv_bytes != 0 {
-            cmd.copy(source_kv, 0, target_kv, 0, kv_bytes);
-        }
-        cmd.transfer_barrier().end()?;
-        cmd.submit_wait()?;
-
-        let pos = tokens.len();
-        if target == 0 {
-            self.pos = pos;
-            self.tokens = tokens;
-            self.imgs.clear();
-            self.from = 0;
-            self.pre = None;
-            self.snap_at = None;
-        } else {
-            let lane = &mut self.batch.as_mut().unwrap().lanes[target - 1];
-            lane.tokens = tokens;
-            lane.images.clear();
-            lane.saved = None;
-        }
-        Ok(pos)
-    }
-
-    pub fn save_sequence(&mut self, sequence: usize) -> Result<()> {
-        if sequence == 0 {
-            return self.save();
-        }
-        let lane = &mut self.batch.as_mut().unwrap().lanes[sequence - 1];
-        if lane.snapshot.is_none() {
-            lane.snapshot = Some(Buffer::new(&self.ctx, lane.state.size, Mem::Upload)?);
-        }
-        let cmd = Cmd::new(&self.ctx)?;
-        cmd.begin(false)?.transfer_barrier()
-            .copy(&lane.state, 0, lane.snapshot.as_ref().unwrap(), 0, lane.state.size)
-            .transfer_barrier().end()?;
-        cmd.submit_wait()?;
-        lane.saved = Some(lane.tokens.len());
-        Ok(())
-    }
-
-    pub fn saved_sequence(&self, sequence: usize) -> Option<usize> {
-        if sequence == 0 {
-            self.saved()
-        } else {
-            self.batch.as_ref().unwrap().lanes[sequence - 1].saved
-        }
-    }
-
-    pub fn restore_sequence(&mut self, sequence: usize) -> Result<usize> {
-        let at = self.saved_sequence(sequence).ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
-        if sequence == 0 {
-            self.restore()?;
-        } else {
-            let lane = &mut self.batch.as_mut().unwrap().lanes[sequence - 1];
-            let cmd = Cmd::new(&self.ctx)?;
-            cmd.begin(false)?.transfer_barrier()
-                .copy(lane.snapshot.as_ref().unwrap(), 0, &lane.state, 0, lane.state.size)
-                .transfer_barrier().end()?;
-            cmd.submit_wait()?;
-            lane.tokens.truncate(at);
-            lane.images.retain(|image| image.start < at);
-        }
-        Ok(at)
-    }
-
-    pub fn add_sequence_image(&mut self, sequence: usize, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        if sequence == 0 {
-            return self.add_image(start, nx, ny, emb);
-        }
-        let lane = self.batch.as_mut().and_then(|batch| batch.lanes.get_mut(sequence - 1))
-            .ok_or_else(|| anyhow::anyhow!("invalid batch sequence"))?;
-        ensure!(emb.len() == nx * ny * D && start >= lane.tokens.len()
-            && lane.images.last().is_none_or(|image| image.start + image.nx * image.ny <= start), "bad image placement");
-        lane.images.push(Image { start, nx, ny, emb });
-        Ok(())
     }
 
     fn read_logits(&self, row: usize) -> Vec<f32> {
@@ -1611,12 +1241,12 @@ impl Engine {
         self.cache.set_kv(self.kv_bytes(self.pos + nt + 1))?; // + 1: the MTP row a draft may add
         let pre = self.upload(toks);
         // the GPU starts on layer 0 while the PLE rows (wanted from layer 1 on) are fetched
-        self.cmds[nt - 1].submit(&[], &[])?;
+        self.cmds[nt - 1].submit()?;
         let since = std::time::Instant::now();
         self.upload_ple(toks, pre);
         self.ple_ev.set()?;
         let served = match &mut self.cold {
-            Some(c) => serve_decode(c, &self.g, &self.p, &self.ctx, &self.routes, self.n_layers, nt, &[], &self.cmds[nt - 1], since),
+            Some(c) => serve_decode(c, &self.g, &self.p, &self.ctx, &self.routes, self.n_layers, nt, &self.cmds[nt - 1], since),
             None => Ok(None),
         };
         self.cmds[nt - 1].wait()?;
@@ -1691,7 +1321,7 @@ impl Engine {
         }
         self.io.write(256 + 8 * D * NT, &x);
         let cmd = if output { &self.mcmds[nt - 1] } else { &self.mrows[nt - 1] };
-        cmd.submit(&[], &[])?;
+        cmd.submit()?;
         // while the GPU drafts (the MTP block reads its own experts and inputs): the next verify's first token
         // (the last one here, at pos)
         let next = *toks.last().unwrap();
@@ -1754,62 +1384,12 @@ impl Engine {
 
     /// `prefill`, calling `progress` with the tokens done after each chunk.
     pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        self.prefill_sequence(0, tokens, progress)
-    }
-
-    /// Prefill a selected sequence and keep all other histories resident.
-    pub fn prefill_sequence(&mut self, sequence: usize, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        self.release_serving_scratch()?;
-        self.prefill_sequence_inner(sequence, tokens, progress, true, &[])
-    }
-
-    /// Process one serving chunk without reading logits, keeping the scratch between chunks.
-    pub fn prefill_serving(&mut self, sequence: usize, tokens: &[u32], next: &[u32]) -> Result<()> {
-        self.prefill_sequence_inner(sequence, tokens, &mut |_| {}, false, next)?;
-        Ok(())
-    }
-
-    pub fn release_serving_scratch(&mut self) -> Result<()> {
-        if let Some(scratch) = self.batch_scratch.take() {
-            if scratch.own.is_none() {
-                self.cache.give_back(self.kv_bytes(self.pos + 1))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn serving_scratch(&mut self, bytes: u64) -> Result<u64> {
-        if let Some(scratch) = &self.batch_scratch {
-            if bytes <= scratch.bytes && scratch.bytes <= bytes.saturating_mul(4) {
-                return Ok(scratch.base);
-            }
-        }
-        self.release_serving_scratch()?;
-        let scratch = if let Some(base) = self.cache.borrow_own(bytes)? {
-            BatchScratch { base, bytes, own: None }
-        } else {
-            let own = Buffer::new(&self.ctx, bytes, Mem::Device)?;
-            BatchScratch { base: own.addr, bytes, own: Some(own) }
-        };
-        let base = scratch.base;
-        self.batch_scratch = Some(scratch);
-        Ok(base)
-    }
-
-    fn prefill_sequence_inner(&mut self, sequence: usize, tokens: &[u32], progress: &mut dyn FnMut(usize), output: bool, lookahead: &[u32]) -> Result<Vec<f32>> {
-        let lane = if sequence == 0 {
-            self.g.primary_lane(self.pio.addr)
-        } else {
-            self.batch.as_ref().and_then(|b| b.lanes.get(sequence - 1))
-                .ok_or_else(|| anyhow::anyhow!("invalid batch sequence"))?.address
-        };
-        let pos = self.sequence_history(sequence).len();
-        ensure!(tokens.len() <= self.max_ctx - pos, "context full ({} tokens)", self.max_ctx);
+        ensure!(tokens.len() <= self.max_ctx - self.tokens.len(), "context full ({} tokens)", self.max_ctx);
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
         if tokens.len() == 1 {
-            return self.step_sequence(sequence, tokens[0]);
+            return self.step(tokens[0]);
         }
         self.settle()?;
         self.observe()?;
@@ -1817,21 +1397,15 @@ impl Engine {
         let top = self.g.cfg.idx_top_k / self.g.cfg.kpool;
         let tn = tokens.len().min(self.chunk);
         let bytes = PScratch::new(0, tn, self.max_ctx, top).1;
-        let used = self.kv_bytes(self.pos + if sequence == 0 { tokens.len() } else { 0 } + 1);
+        let used = self.kv_bytes(self.pos + tokens.len() + 1);
         let mut own = None;
         let mut borrowed = false;
-        let base = if output {
-            if let Some(base) = self.cache.borrow(bytes, used)? {
-                borrowed = true;
-                base
-            } else {
-                self.cache.set_kv(used)?;
-                own.insert(Buffer::new(&self.ctx, bytes, Mem::Device)?).addr
-            }
-        } else {
-            let base = self.serving_scratch(bytes)?;
-            self.cache.set_kv(used)?;
+        let base = if let Some(base) = self.cache.borrow(bytes, used)? {
+            borrowed = true;
             base
+        } else {
+            self.cache.set_kv(used)?;
+            own.insert(Buffer::new(&self.ctx, bytes, Mem::Device)?).addr
         };
         let (ps, _, group) = PScratch::new(base, tn, self.max_ctx, top);
         let mut logits = Vec::new();
@@ -1846,28 +1420,28 @@ impl Engine {
         }
         // Fill the next chunk once during GPU execution. Reusing the decoded rows also
         // avoids a second SSD read if two PLE rows collide in the cache. Do not retain
-        // inputs across calls: sequences and image placements may change in between.
+        // inputs across calls: image placements may change in between.
         let mut prepared = Vec::new();
         for (ci, &chunk) in chunks.iter().enumerate() {
             done += chunk.len();
             if chunk.len() == 1 {
-                logits = self.step_sequence(sequence, chunk[0])?;
+                logits = self.step(chunk[0])?;
                 progress(done);
                 continue;
             }
-            let pos0 = self.sequence_history(sequence).len();
+            let pos0 = self.tokens.len();
             let trace = self.cold.is_some() && std::env::var_os("BANANA_COLD_TRACE").is_some();
             let t_chunk = std::time::Instant::now();
-            self.upload_chunk(sequence, chunk, &prepared);
+            self.upload_chunk(chunk, &prepared);
             let t_upload = t_chunk.elapsed();
-            let (labels, parts, gates) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), pos0, self.pio.addr, group, lane, output)?;
+            let (labels, parts, gates) = self.g.record_chunk(&self.pcmd, &self.p, self.prof.as_ref(), &ps, chunk.len(), pos0, self.pio.addr, group)?;
             self.labels[NT] = labels;
             // the command buffers up to the first cold layer's routed experts go now; each later one once the host
             // has staged its cold layer's experts (on their own thread, a layer ahead of the GPU, while this one
             // prepares the next chunk)
             let first = gates.first().copied().unwrap_or(parts);
             for c in &self.pcmd[..first] {
-                c.submit(&[], &[])?;
+                c.submit()?;
             }
             let submitted = std::sync::atomic::AtomicUsize::new(first);
             let mut cold = self.cold.take();
@@ -1879,7 +1453,7 @@ impl Engine {
                         c.prefill(|k| {
                             let end = gates.get(k + 1).copied().unwrap_or(parts);
                             for (i, cb) in pcmd.iter().enumerate().take(end).skip(gates[k]) {
-                                cb.submit(&[], &[])?;
+                                cb.submit()?;
                                 submitted.store(i + 1, std::sync::atomic::Ordering::Relaxed);
                             }
                             Ok(())
@@ -1887,14 +1461,14 @@ impl Engine {
                     })
                 });
                 let t_fill = std::time::Instant::now();
-                let next = chunks.get(ci + 1).copied().unwrap_or(lookahead);
+                let next = chunks.get(ci + 1).copied().unwrap_or(&[]);
                 let len = next.len() * 2 * D;
                 if ci + 1 < chunks.len() && next.len() > 1 && prepared.try_reserve(len.saturating_sub(prepared.len())).is_ok() {
                     prepared.resize(len, 0.0);
-                    self.fill_chunk(sequence, next, &mut prepared);
+                    self.fill_chunk(next, &mut prepared);
                 } else if !next.is_empty() {
                     prepared.clear();
-                    self.ple_prefetch(self.sequence_history(sequence), next);
+                    self.ple_prefetch(&self.tokens, next);
                 }
                 let fill = t_fill.elapsed();
                 (staging.map_or(Ok(()), |h| h.join().expect("cold expert staging panicked")), fill)
@@ -1916,12 +1490,8 @@ impl Engine {
                     t_fill.as_secs_f64() * 1e3
                 );
             }
-            if sequence == 0 {
-                self.pos += chunk.len();
-            }
-            if output {
-                logits = self.read_logits(0);
-            }
+            self.pos += chunk.len();
+            logits = self.read_logits(0);
             progress(done);
         }
         if borrowed {
@@ -1953,48 +1523,34 @@ impl Engine {
         });
     }
 
-    pub fn sequence_history(&self, sequence: usize) -> &[u32] {
-        if sequence == 0 {
-            &self.tokens
-        } else {
-            &self.batch.as_ref().unwrap().lanes[sequence - 1].tokens
-        }
-    }
-
     /// Write the chunk's start and embeddings followed by its PLE rows. The
     /// preceding GPU command has finished using the upload buffer by this point.
-    fn upload_chunk(&mut self, sequence: usize, tokens: &[u32], prepared: &[f32]) {
-        let pos0 = self.sequence_history(sequence).len();
+    fn upload_chunk(&mut self, tokens: &[u32], prepared: &[f32]) {
+        let pos0 = self.tokens.len();
         let n = tokens.len();
         self.pio.write(0, &[pos0 as u32]);
         if prepared.is_empty() {
             // SAFETY: pio has 2 * D floats per token beyond the header and no
             // submitted command is reading this region until upload completes.
             let buf = unsafe { std::slice::from_raw_parts_mut(self.pio.ptr().add(256) as *mut f32, 2 * n * D) };
-            self.fill_chunk(sequence, tokens, buf);
+            self.fill_chunk(tokens, buf);
         } else {
             debug_assert_eq!(prepared.len(), 2 * n * D);
             self.pio.write(256, prepared);
         }
-        if sequence == 0 {
-            self.tokens.extend_from_slice(tokens);
-            self.put_rpos(pos0, n);
-        } else {
-            let lane = &mut self.batch.as_mut().unwrap().lanes[sequence - 1];
-            lane.tokens.extend_from_slice(tokens);
-            Self::write_rpos(&lane.images, &lane.rpos, pos0, n);
-        }
+        self.tokens.extend_from_slice(tokens);
+        self.put_rpos(pos0, n);
     }
 
     /// Prepare inputs against the history immediately before this chunk, without
-    /// advancing the sequence or modifying anything the GPU may still be using.
-    fn fill_chunk(&self, sequence: usize, tokens: &[u32], buf: &mut [f32]) {
+    /// advancing the context or modifying anything the GPU may still be using.
+    fn fill_chunk(&self, tokens: &[u32], buf: &mut [f32]) {
         use rayon::prelude::*;
         let w = &self.w;
-        let old = self.sequence_history(sequence);
+        let old = &self.tokens;
         let pos0 = old.len();
         let (emb, rows) = buf.split_at_mut(tokens.len() * D);
-        let imgs = if sequence == 0 { &self.imgs[..] } else { &self.batch.as_ref().unwrap().lanes[sequence - 1].images };
+        let imgs = &self.imgs;
         emb.par_chunks_mut(D).zip(tokens).enumerate().for_each(|(i, (x, &t))| embed(imgs, &w.tok_embd, pos0 + i, t, x));
         if let (Some(p), Some(table)) = (&w.cfg.ple, &w.ple_table) {
             let at = |q: usize| if q < pos0 { old[q] } else { tokens[q - pos0] };
@@ -2014,12 +1570,7 @@ impl Engine {
     /// GPU time per kernel for the last decode step (or prefill chunk), in ms, largest first (BANANA_PROFILE=1).
     pub fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
         let Some(ts) = &self.prof else { return Ok(Vec::new()) };
-        let label_set = match (prefill, self.last_nt) {
-            (true, _) => NT,
-            (false, 0) => NT + 1,
-            (false, nt) => nt - 1,
-        };
-        let labels = &self.labels[label_set];
+        let labels = &self.labels[if prefill { NT } else { self.last_nt - 1 }];
         let t = ts.read_ns(labels.len() as u32 + 1)?;
         let mut acc: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
         for (i, l) in labels.iter().enumerate() {
@@ -2061,7 +1612,7 @@ fn mv_pipeline(ctx: &Arc<Context>, (ty, mode, nt, lds, bat): (u32, u32, u32, u32
     Pipeline::new(ctx, "q4_mv", shaders::Q4_MV, &opts)
 }
 
-fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
+fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
     let opts = |ty: u32, mode: u32| PipelineOptions {
         spec: vec![ty, mode, 0, 0, 0, 0, 0, WAVE_SIZE],
         subgroup_size: Some(WAVE_SIZE),
@@ -2097,7 +1648,6 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
         copy: p("copy", shaders::COPY)?,
         topk: p("q4_topk", shaders::Q4_TOPK)?,
         delta: p("q4_delta", shaders::Q4_DELTA)?,
-        batch_delta: batch.then(|| Pipeline::new(ctx, "q4_delta_batch", shaders::Q4_DELTA, &opts(1, 0))).transpose()?,
         attn_prep: p("q4_attn_prep", shaders::Q4_ATTN_PREP)?,
         decode_score: (1..=NT).map(|count| {
             let mut options = opts(8, 0);
@@ -2105,12 +1655,6 @@ fn pipelines(ctx: &Arc<Context>, batch: bool, kvf: u32) -> Result<Pipes> {
             options.spec[3] = SCORE_KEYS;
             Pipeline::new(ctx, "q4_score_decode", shaders::Q4_SCORE, &options)
         }).collect::<Result<_>>()?,
-        batch_score: batch.then(|| {
-            let mut options = opts(8, 1);
-            options.spec[2] = 1;
-            Pipeline::new(ctx, "q4_score_batch", shaders::Q4_SCORE, &options)
-        }).transpose()?,
-        batch_select: batch.then(|| Pipeline::new(ctx, "q4_pselect_batch", shaders::Q4_PSELECT, &opts(0, 1))).transpose()?,
         iscore: Pipeline::new(ctx, "q4_iscore", shaders::Q4_ISCORE, &opts(kvf, 0))?,
         pattn: Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))?,
         pselect: p("q4_pselect", shaders::Q4_PSELECT)?,
@@ -2156,10 +1700,8 @@ struct Graph {
     max_ctx: usize,
     /// KV page stride (KV_PAGE positions of every attention layer) in 64 KiB units
     pg: u32,
-    /// KV format (KV_F16, KV_Q8, KV_Q4R, KV_Q4R16)
+    /// KV format (KV_F16, KV_Q8, KV_Q4R)
     kvf: u32,
-    rows: usize,
-    decode_lanes: u64,
     /// with cold experts: the predicate every decode dispatch is conditional on (`cold.rs`)
     skip: Option<Arc<Buffer>>,
 }
@@ -2228,8 +1770,8 @@ const GROWS: u32 = 1;
 /// Threads per q4_moe workgroup (its local_size_x).
 const MOE_WG: usize = 256;
 
-/// Serves a submitted decode step's cold layers (`cold.rs`; `first` was recorded for `rows` tokens with `lanes`,
-/// and submitted at `since`). Should the tier abort the pass at a cold layer, waits for it, has the layer staged
+/// Serves a submitted decode step's cold layers (`cold.rs`; `first` was recorded for `rows` tokens and submitted
+/// at `since`). Should the tier abort the pass at a cold layer, waits for it, has the layer staged
 /// and submits the rest of the step from there (again and again, should a later layer abort too); returns the
 /// last such submission, for the caller to wait for.
 #[allow(clippy::too_many_arguments)]
@@ -2241,7 +1783,6 @@ fn serve_decode(
     routes: &Buffer,
     n_runs: usize,
     rows: usize,
-    lanes: &[DecodeLane],
     first: &Cmd,
     since: std::time::Instant,
 ) -> Result<Option<Cmd>> {
@@ -2261,8 +1802,8 @@ fn serve_decode(
         last.as_ref().unwrap_or(first).wait()?;
         cold.stage_layer(i, routes, n_runs, rows)?;
         let rest = Cmd::new(ctx)?;
-        g.record_from(&rest, p, None, rows, lanes, Some(cold.run(i)))?;
-        rest.submit(&[], &[])?;
+        g.record_from(&rest, p, None, rows, Some(cold.run(i)))?;
+        rest.submit()?;
         (from, since, last) = (i + 1, std::time::Instant::now(), Some(rest));
     }
 }
@@ -2276,18 +1817,14 @@ impl Graph {
         }
     }
 
-    fn primary_lane(&self, params: u64) -> DecodeLane {
-        DecodeLane { index: 0, params, rpos: self.rpos, state_offset: 0, kv_offset: 0 }
-    }
-
     /// Records the decode of nt tokens (position, checkpoint flag and inputs from `io`).
-    fn record(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, lanes: &[DecodeLane]) -> Result<Vec<String>> {
-        self.record_from(cmd, p, prof, nt, lanes, None)
+    fn record(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize) -> Result<Vec<String>> {
+        self.record_from(cmd, p, prof, nt, None)
     }
 
     /// `record`, or with `from` = Some(li) only the rest of a step aborted at trunk layer li's cold doorbell
     /// (`cold.rs`): from that layer's routed experts on (for one use: `begin(false)`).
-    fn record_from(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, lanes: &[DecodeLane], from: Option<usize>) -> Result<Vec<String>> {
+    fn record_from(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, from: Option<usize>) -> Result<Vec<String>> {
         let cmds = std::slice::from_ref(cmd);
         let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: nt };
         cmd.begin(from.is_none())?;
@@ -2306,20 +1843,14 @@ impl Graph {
         let start = from.unwrap_or(0);
         for (li, l) in self.layers[..self.n_trunk].iter().enumerate().skip(start) {
             let tail = from == Some(li);
-            self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64), lanes, false, tail);
+            self.decode_layer(&r, nt, l, io, self.routes + 32 * li as u64, self.debug.map(|d| d + (li * HC * D * 4) as u64), false, tail);
         }
         if self.mtp.is_some() {
             copy(&r, s.res, s.h, nt * HC * D, false);
         }
         if let Some((h, out)) = &self.head {
             self.hc_mix(&r, nt, h);
-            if !lanes.is_empty() {
-                // step_batch reads logits, so it does not need the per-workgroup argmax reduction.
-                let mode = if lanes.len() > 1 { PLAIN | BATCHED } else { PLAIN };
-                self.mv(&r, nt, "output", mode, out, s.x, self.logits, [0; 4], [0, 0]);
-            } else {
-                self.mv(&r, nt, "output", OUTPUT | BATCHED, out, s.x, self.logits, [self.amax, s.apart, self.zeros, s.ctr + 4], [0, 0]);
-            }
+            self.mv(&r, nt, "output", OUTPUT | BATCHED, out, s.x, self.logits, [self.amax, s.apart, self.zeros, s.ctr + 4], [0, 0]);
         }
         if self.skip.is_some() {
             cmd.end_skip();
@@ -2339,7 +1870,7 @@ impl Graph {
         r.go("mtp_in", &p.bat[MTP_IN], [4 * nt as u32, 1, 1], push.f32(self.cfg.eps), true);
         gemm_rows(&r, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
         self.ablate(&r, s.res, nt);
-        self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, &[], !output, false);
+        self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, !output, false);
         if output {
             self.hc_mix(&r, nt, &m.head);
             let out = self.dhead.as_ref().unwrap_or(&self.head.as_ref().expect("output head").1);
@@ -2354,30 +1885,21 @@ impl Graph {
     /// topk leaves the experts for the cache, 0 for nowhere; `dbg`: where the last token's streams go).
     /// `tail`: only what follows the cold doorbell (the routed experts on), resuming an aborted step.
     #[allow(clippy::too_many_arguments)]
-    fn decode_layer(&self, r: &Rec<'_, Pipes>, nt: usize, l: &LayerA, params: u64, routes: u64, dbg: Option<u64>, lanes: &[DecodeLane], state_only: bool, tail: bool) {
+    fn decode_layer(&self, r: &Rec<'_, Pipes>, nt: usize, l: &LayerA, params: u64, routes: u64, dbg: Option<u64>, state_only: bool, tail: bool) {
         let (p, s, io, eps, n32) = (r.p, &self.s, self.io, self.cfg.eps, nt as u32);
         let top = (self.cfg.idx_top_k / self.cfg.kpool) as u32; // pooled blocks a token attends to
         let ff = self.cfg.n_ff_exp;
         let stride = (self.max_ctx / 4) as u32;
-        let sh_act = s.act + (self.rows * 8 * ff * 4) as u64; // the shared expert's activations [nt][ff], after the routed
+        let sh_act = s.act + (NT * 8 * ff * 4) as u64; // the shared expert's activations [nt][ff], after the routed
         let bat = if nt > 1 { BATCHED } else { 0 };
-        // Stateless ops process all rows together. Stateful ops see one contiguous sequence per dispatch.
-        let spans = lanes.is_empty().then(|| (self.primary_lane(params), 0, nt)).into_iter()
-            .chain(lanes.iter().copied().enumerate().map(|(row, lane)| (lane, row, 1)));
         if !tail {
             if let Some(pl) = &l.ple {
                 r.cmd().wait_host(&self.ple_ev);
-                self.mv(r, nt, "ple_kv", PLAIN, &pl.kv, io + (256 + 4 * D * self.rows) as u64, s.proj, [0; 4], [0, 0]);
-                for (lane, row, count) in spans.clone() {
-                    let proj = s.proj + (row * 5 * D * 4) as u64;
-                    let res = s.res + (row * HC * D * 4) as u64;
-                    let ring = self.ple_ring.wrapping_add(lane.state_offset);
-                    let push = Push::new().u64(proj).u64(res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(ring).u64(lane.params);
-                    let push = push.u64(0).u64(0).f32(eps).u32(0);
-                    for offset in (0..count).step_by(3) {
-                        let group = (count - offset).min(3);
-                        r.go("ple", &p.ple, [HC as u32, group as u32, 1], push.clone().u32(offset as u32), group + offset < count || row + count == nt);
-                    }
+                self.mv(r, nt, "ple_kv", PLAIN, &pl.kv, io + (256 + 4 * D * NT) as u64, s.proj, [0; 4], [0, 0]);
+                let push = Push::new().u64(s.proj).u64(s.res).u64(pl.gk).u64(pl.gq).u64(pl.gc).u64(pl.conv).u64(self.ple_ring).u64(params);
+                let push = push.u64(0).u64(0).f32(eps).u32(0);
+                for offset in (0..nt).step_by(3) {
+                    r.go("ple", &p.ple, [HC as u32, (nt - offset).min(3) as u32, 1], push.clone().u32(offset as u32), true);
                 }
                 self.ablate(r, s.res, nt);
             }
@@ -2386,21 +1908,8 @@ impl Graph {
             match &l.mix {
                 MixA::Delta { proj, conv, dt, a, norm, out, ring, state, ck } => {
                     self.mv(r, nt, "delta_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [0, 0]);
-                    if lanes.len() > 1 {
-                        let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
-                        let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a)
-                            .u64(*norm).u64(*state).u64(s.mixo).u64(params).u64(*ck)
-                            .f32(eps).u32(1).u64(self.decode_lanes).u32(mask);
-                        r.go("delta", p.batch_delta.as_ref().expect("batch delta pipeline"), [32, n32, 1], push, true);
-                    } else {
-                        for (lane, row, count) in spans {
-                            let proj = s.proj + (row * 12352 * 4) as u64;
-                            let mixo = s.mixo + (row * 4096 * 4) as u64;
-                            let push = Push::new().u64(proj).u64(*conv).u64(ring.wrapping_add(lane.state_offset)).u64(*dt).u64(*a)
-                                .u64(*norm).u64(state.wrapping_add(lane.state_offset)).u64(mixo).u64(lane.params);
-                            r.go("delta", &p.delta, [32, 1, 1], push.u64(ck.wrapping_add(lane.state_offset)).f32(eps).u32(count as u32).u64(0).u32(0), row + count == nt);
-                        }
-                    }
+                    let push = Push::new().u64(s.proj).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(*norm).u64(*state).u64(s.mixo).u64(params);
+                    r.go("delta", &p.delta, [32, 1, 1], push.u64(*ck).f32(eps).u32(n32), true);
                     if state_only {
                         return;
                     }
@@ -2410,81 +1919,26 @@ impl Graph {
                 MixA::Attn { proj, qn, kn, iqn, ikn, o, kc, vc, ikc, pooled } => {
                     self.mv(r, nt, "attn_proj", PLAIN | bat, proj, s.x, s.proj, [0; 4], [12352, 0]);
                     let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
-                    // Record each stage for all active rows before its consumers.
-                    let mut stages: [_; 5] = std::array::from_fn(|_| Vec::new());
-                    let batch_indexer = lanes.len() > 1 && self.max_ctx <= 1048576;
-                    if batch_indexer {
-                        let mask = lanes.iter().fold(0u32, |mask, lane| mask | (1 << lane.index));
-                        let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(self.decode_lanes)
-                            .u32(top).u32(0).u32(stride).u32(self.pg).u32(mask).u32(self.kvf);
-                        stages[2].push(([stride.div_ceil(256), 1, n32], push));
-                        let push = Push::new().u64(s.scores).u64(s.sel).u64(self.decode_lanes).u32(top).u32(0).u32(stride).u32(mask);
-                        stages[3].push(([1, 1, n32], push));
-                    }
-                    for (lane, row, count) in spans {
-                        let n = count as u32;
-                        let offset = |addr: u64, width: usize| addr + (4 * row * width) as u64;
-                        let proj = offset(s.proj, 12352);
-                        let qr = offset(s.qr, 4096);
-                        let iqr = offset(s.iqr, 512);
-                        let part = offset(s.part, 16 * SPLITS * 258);
-                        let scores = offset(s.scores, stride as usize);
-                        let sel = offset(s.sel, top as usize);
-                        let kc = kc.wrapping_add(lane.kv_offset);
-                        let vc = vc.wrapping_add(lane.kv_offset);
-                        let pooled = pooled.wrapping_add(lane.kv_offset);
-                        let ikc = ikc.wrapping_add(lane.state_offset);
-                        let params = lane.params;
-                        let push = Push::new().u64(proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(kc).u64(vc).u64(iqr);
-                        let push = push.u64(ikc).u64(pooled).u64(params).u64(lane.rpos).f32(eps).f32(ts);
-                        if count == 1 {
-                            stages[0].push(([23, 1, 1], push.u32(0).u32(self.pg).u32(self.kvf)));
-                        } else {
-                            // Pooling may need a raw key written by another workgroup.
-                            stages[0].push(([23, n, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf)));
-                            stages[1].push(([1, n, 1], push.u32(2).u32(self.pg).u32(self.kvf)));
-                        }
-                        if state_only {
-                            continue;
-                        }
-                        if !batch_indexer {
-                            let push = Push::new().u64(iqr).u64(pooled).u64(scores).u64(params).u32(top).u32(0).u32(stride).u32(self.pg).u32(0).u32(self.kvf);
-                            stages[2].push(([stride.div_ceil(SCORE_KEYS), 1, 1], push));
-                            let push = Push::new().u64(scores).u64(sel).u64(params).u32(top).u32(0).u32(stride).u32(0);
-                            stages[3].push(([n, 1, 1], push));
-                        }
-                        let push = Push::new().u64(qr).u64(kc).u64(vc).u64(sel).u64(part).u64(params).u32(top).u32(SPLITS as u32).u32(self.pg).u32(self.kvf);
-                        stages[4].push(([16 / ATTN_GROUP, SPLITS as u32, n], push));
-                    }
-                    let batched = lanes.len() > 1;
-                    let score = if batch_indexer {
-                        p.batch_score.as_ref().expect("batch scoring pipeline")
+                    let push = Push::new().u64(s.proj).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(s.qr).u64(*kc).u64(*vc).u64(s.iqr);
+                    let push = push.u64(*ikc).u64(*pooled).u64(params).u64(self.rpos).f32(eps).f32(ts);
+                    if nt == 1 {
+                        r.go("attn_prep", &p.attn_prep, [23, 1, 1], push.u32(0).u32(self.pg).u32(self.kvf), true);
                     } else {
-                        &p.decode_score[if batched { 0 } else { nt - 1 }]
-                    };
-                    let select = if batch_indexer {
-                        p.batch_select.as_ref().expect("batch selection pipeline")
-                    } else if self.max_ctx <= 1048576 {
-                        &p.pselect
-                    } else {
-                        &p.select
-                    };
-                    for ((label, pipeline), dispatches) in [
-                        ("attn_prep", &p.attn_prep),
-                        ("attn_prep", &p.attn_prep),
-                        ("qsa_score", score),
-                        ("qsa_select", select),
-                        ("attn", &p.attn),
-                    ].into_iter().zip(stages) {
-                        let last = dispatches.len().saturating_sub(1);
-                        for (i, (groups, push)) in dispatches.into_iter().enumerate() {
-                            r.go(label, pipeline, groups, push, i == last);
-                        }
+                        // Pooling may need a raw key written by another workgroup.
+                        r.go("attn_prep", &p.attn_prep, [23, n32, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf), true);
+                        r.go("attn_prep", &p.attn_prep, [1, n32, 1], push.u32(2).u32(self.pg).u32(self.kvf), true);
                     }
                     // A lookup proposal only needs the MTP block's K/V and pooled keys for future drafts.
                     if state_only {
                         return;
                     }
+                    let push = Push::new().u64(s.iqr).u64(*pooled).u64(s.scores).u64(params).u32(top).u32(0).u32(stride).u32(self.pg).u32(self.kvf);
+                    r.go("qsa_score", &p.decode_score[nt - 1], [stride.div_ceil(SCORE_KEYS), 1, 1], push, true);
+                    let select = if self.max_ctx <= 1048576 { &p.pselect } else { &p.select };
+                    let push = Push::new().u64(s.scores).u64(s.sel).u64(params).u32(top).u32(0).u32(stride);
+                    r.go("qsa_select", select, [n32, 1, 1], push, true);
+                    let push = Push::new().u64(s.qr).u64(*kc).u64(*vc).u64(s.sel).u64(s.part).u64(params).u32(top).u32(SPLITS as u32).u32(self.pg).u32(self.kvf);
+                    r.go("attn", &p.attn, [16 / ATTN_GROUP, SPLITS as u32, n32], push, true);
                     let push = Push::new().u64(s.part).u64(s.proj).u64(s.mixo).u32(SPLITS as u32).u32(0).u32(self.kvf);
                     r.go("attn_merge", &p.attn_merge, [16, n32, 1], push, true);
                     self.mv(r, nt, "attn_out", COMBINE | bat, o, s.mixo, 0, [s.res, inject, self.zeros, self.one], [0, 0]);
@@ -2505,7 +1959,7 @@ impl Graph {
         // cold experts (`cold.rs`): the routes go to the host, which stages the cold experts among them while the
         // GPU runs the shared expert; the routed experts wait for its answer. The barrier after the router writes
         // the routes back to memory before the event tells the host to read them (the event alone does not), and
-        // the event wait makes the host's ring and table writes visible (vkprobe --poll checks both directions).
+        // the event wait makes the host's ring and table writes visible.
         let cold = l.cold.as_ref().filter(|_| routes != 0);
         if !tail {
             self.hc_mix(r, nt, &l.fhc);
@@ -2531,14 +1985,7 @@ impl Graph {
         r.go("moe_down", &p.moe[&(l.d_ty, 1)], [(D / (MOE_WG / WAVE_SIZE as usize) / DROWS as usize) as u32, n32, 1], push, true);
         self.ablate(r, s.res, nt);
         if let Some(dbg) = dbg {
-            let row_bytes = (HC * D * 4) as u64;
-            if !lanes.is_empty() {
-                for row in 0..nt {
-                    copy(r, s.res + row as u64 * row_bytes, dbg + (row * self.n_trunk) as u64 * row_bytes, HC * D, row + 1 == nt);
-                }
-            } else {
-                copy(r, s.res + (nt - 1) as u64 * row_bytes, dbg, HC * D, true);
-            }
+            copy(r, s.res + ((nt - 1) * HC * D * 4) as u64, dbg, HC * D, true);
         }
     }
 
@@ -2558,8 +2005,6 @@ impl Graph {
         pos0: usize,
         pio: u64,
         group: usize,
-        lane: DecodeLane,
-        output: bool,
     ) -> Result<(Vec<String>, usize, Vec<usize>)> {
         let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn };
         let gates = std::cell::RefCell::new(Vec::new());
@@ -2582,10 +2027,10 @@ impl Graph {
                 r.cmd().begin(false)?;
                 r.cmd().barrier();
             }
-            self.chunk_layer(&r, l, Some(li), ps, tn, pos0, pio, group, lane, &gates)?;
+            self.chunk_layer(&r, l, Some(li), ps, tn, pos0, pio, group, &gates)?;
         }
         // logits of the last token, through the decode kernels
-        if let Some((h, out)) = self.head.as_ref().filter(|_| output) {
+        if let Some((h, out)) = &self.head {
             copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.res, HC * D, true);
             self.hc_mix(&r, 1, h);
             self.mv(&r, 1, "output", PLAIN, out, self.s.x, self.logits, [0; 4], [0, 0]);
@@ -2597,7 +2042,7 @@ impl Graph {
             copy(&r, ps.res + ((tn - 1) * HC * D * 4) as u64, self.s.h, HC * D, true);
             gemm_rows(&r, "gemm eh_proj", &m.eh, ps.big, ps.res, D, 0, 4 * tn);
             self.ablate(&r, ps.res, tn);
-            self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, lane, &gates)?;
+            self.chunk_layer(&r, &self.layers[self.n_trunk], None, ps, tn, pos0, pio, group, &gates)?;
         }
         r.cmd().host_barrier().end()?;
         Ok((r.labels.take(), r.cur.get() + 1, gates.into_inner()))
@@ -2607,11 +2052,11 @@ impl Graph {
     /// (`li == None`) only through its state updates. No later layer consumes its output. A cold layer ends the
     /// command buffer before its routed experts and appends the next one's index to `gates`.
     #[allow(clippy::too_many_arguments)]
-    fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize, lane: DecodeLane, gates: &std::cell::RefCell<Vec<usize>>) -> Result<()> {
+    fn chunk_layer(&self, r: &Rec<'_, Pipes>, l: &LayerA, li: Option<usize>, ps: &PScratch, tn: usize, pos0: usize, pio: u64, group: usize, gates: &std::cell::RefCell<Vec<usize>>) -> Result<()> {
         let (p, eps, t32) = (r.p, self.cfg.eps, tn as u32);
         let top = self.cfg.idx_top_k / self.cfg.kpool;
         let params = pio;
-        let ple_ring = self.ple_ring.wrapping_add(lane.state_offset);
+        let ple_ring = self.ple_ring;
         let bat = |label: &str, mode: usize, groups: [u32; 3], a: [u64; 5]| {
             let push = Push::new().u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]).u64(a[4]).f32(eps);
             r.go(label, &p.bat[mode], groups, push, true);
@@ -2636,14 +2081,14 @@ impl Graph {
             MixA::Delta { proj, conv, dt, a, norm, out, ring, state, .. } => {
                 let (dq, o) = (big + f(12352), big + f(12352 + 8256));
                 gemm(r, "gemm delta_proj", proj, ps.x16, big, 12352, 0);
-                let push = Push::new().u64(big).u64(*conv).u64(ring.wrapping_add(lane.state_offset)).u64(*dt).u64(*a).u64(dq).u64(params).f32(eps);
+                let push = Push::new().u64(big).u64(*conv).u64(*ring).u64(*dt).u64(*a).u64(dq).u64(params).f32(eps);
                 r.go("delta_prep", &p.delta_prep, [64, t32, 1], push, true);
                 // the conv ring of decode: the chunk's last 4 rows of q, k, v
                 for t in tn.saturating_sub(4)..tn {
-                    copy(r, big + (t * 12352 * 4) as u64, ring.wrapping_add(lane.state_offset) + (((pos0 + t) % 8) * 8192 * 4) as u64, 8192, false);
+                    copy(r, big + (t * 12352 * 4) as u64, *ring + (((pos0 + t) % 8) * 8192 * 4) as u64, 8192, false);
                 }
                 // Four groups per value head, 32 columns per group.
-                r.go("delta_scan", &p.delta_scan, [32 * 4, 1, 1], Push::new().u64(dq).u64(state.wrapping_add(lane.state_offset)).u64(o).u32(t32), true);
+                r.go("delta_scan", &p.delta_scan, [32 * 4, 1, 1], Push::new().u64(dq).u64(*state).u64(o).u32(t32), true);
                 if li.is_none() {
                     return Ok(()); // As in draft_history, the recurrent state is all we need.
                 }
@@ -2654,8 +2099,8 @@ impl Graph {
                 let (qr, part) = (big + f(12352), big + f(12352 + 4096));
                 gemm(r, "gemm attn_proj", proj, ps.x16, big, 12352, 0);
                 let ts = self.cfg.rope_base.powf(-2.0 / self.cfg.n_rot as f32);
-                let push = Push::new().u64(big).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(kc.wrapping_add(lane.kv_offset)).u64(vc.wrapping_add(lane.kv_offset)).u64(ps.iqr);
-                let push = push.u64(ikc.wrapping_add(lane.state_offset)).u64(pooled.wrapping_add(lane.kv_offset)).u64(params).u64(lane.rpos).f32(eps).f32(ts);
+                let push = Push::new().u64(big).u64(*qn).u64(*kn).u64(*iqn).u64(*ikn).u64(qr).u64(*kc).u64(*vc).u64(ps.iqr);
+                let push = push.u64(*ikc).u64(*pooled).u64(params).u64(self.rpos).f32(eps).f32(ts);
                 r.go("attn_prep", &p.attn_prep, [23, t32, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf), true);
                 r.go("attn_prep", &p.attn_prep, [1, t32, 1], push.u32(2).u32(self.pg).u32(self.kvf), true);
                 if li.is_none() {
@@ -2669,12 +2114,12 @@ impl Graph {
                 let stride = self.max_ctx / 4;
                 for t0 in (first..tn).step_by(group) {
                     let g = group.min(tn - t0) as u32;
-                    let push = Push::new().u64(ps.iqr).u64(pooled.wrapping_add(lane.kv_offset)).u64(ps.scores).u64(params).u32(t0 as u32).u32(g).u32(stride as u32).u32(self.pg).u32(self.kvf);
+                    let push = Push::new().u64(ps.iqr).u64(*pooled).u64(ps.scores).u64(params).u32(t0 as u32).u32(g).u32(stride as u32).u32(self.pg).u32(self.kvf);
                     r.go("qsa_score", &p.iscore, [stride.div_ceil(256) as u32, g.div_ceil(32), 1], push, true);
-                    let push = Push::new().u64(ps.scores).u64(ps.sel).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32).u32(0);
+                    let push = Push::new().u64(ps.scores).u64(ps.sel).u64(params).u32(top as u32).u32(t0 as u32).u32(stride as u32);
                     r.go("qsa_select", &p.pselect, [g, 1, 1], push, true);
                 }
-                let push = Push::new().u64(qr).u64(kc.wrapping_add(lane.kv_offset)).u64(vc.wrapping_add(lane.kv_offset)).u64(ps.sel).u64(part).u64(params).u32(top as u32).u32(1).u32(self.pg).u32(self.kvf);
+                let push = Push::new().u64(qr).u64(*kc).u64(*vc).u64(ps.sel).u64(part).u64(params).u32(top as u32).u32(1).u32(self.pg).u32(self.kvf);
                 r.go("attn", &p.pattn, [2, 1, t32], push, true);
                 let push = Push::new().u64(part).u64(big).u64(ps.m16).u32(1).u32(1).u32(self.kvf);
                 r.go("attn_merge", &p.attn_merge, [16, t32, 1], push, true);
@@ -2816,7 +2261,7 @@ impl Graph {
 /// rounded to f16 on the way, as in prefill).
 pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32]) -> Result<Vec<f32>> {
     let ctx = Arc::new(Context::new(false)?);
-    let p = pipelines(&ctx, false, KV_F16)?;
+    let p = pipelines(&ctx, KV_F16)?;
     let (k, m) = (t.cols(), x.len() / t.cols());
     let mut b = Vec::new();
     gpu_rows(t, r0, n, &mut b);

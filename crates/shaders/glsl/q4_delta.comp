@@ -15,13 +15,10 @@
 // any read.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-#include "q4_slots.glsl"
 layout(local_size_x = 512) in;
-layout(constant_id = 0) const uint BATCH = 0u;
 layout(push_constant) uniform P {
     uint64_t proj; uint64_t conv_w; uint64_t ring; uint64_t dt_bias; uint64_t a; uint64_t norm; uint64_t state;
     uint64_t dst; uint64_t params; uint64_t ck; float eps; uint nt;
-    uint64_t descriptors; uint mask;
 } p;
 shared float qs[128], ks[128], vs[128], part[4][128];
 shared vec2 qk_norm[4];
@@ -41,24 +38,16 @@ float conv(uint c, uint pos, F32 pr, F32 ring) {
 
 void main() {
     uint t = gl_LocalInvocationID.x, j = t & 127u, qt = t >> 7, h = gl_WorkGroupID.x, kh = h & 15u;
-    uint row = gl_WorkGroupID.y;
-    uint64_t params = p.params, state_offset = 0ul;
-    if (BATCH != 0u) {
-        uint slot = decode_slot(p.mask, row);
-        U64 descriptor = U64(p.descriptors);
-        params = descriptor.v[slot * 3u];
-        state_offset = descriptor.v[slot * 3u + 1u];
-    }
-    uint pos0 = RwU32(params).v[0], from = RwU32(params).v[1];
-    uint64_t hs = uint64_t(h) * 65536ul + state_offset;
+    uint pos0 = RwU32(p.params).v[0], from = RwU32(p.params).v[1];
+    uint64_t hs = uint64_t(h) * 65536ul;
     F32 st = F32(p.state + hs);
-    F32 ring = F32(p.ring + state_offset);
+    F32 ring = F32(p.ring);
     F32 src = from == 0u ? st : F32(p.ck + uint64_t(from - 1u) * 32ul * 65536ul + hs);
     float s[32];
     [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = src.v[(32u * qt + i) * 128u + j];
     for (uint tok = 0u; tok < p.nt; tok++) {
         uint pos = pos0 + tok;
-        F32 pr = F32(p.proj + uint64_t((tok + (BATCH != 0u ? row : 0u)) * 12352u) * 4ul);
+        F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
         barrier();   // the previous token's reads of qs, ks, part are done
         uint groups = 128u / gl_SubgroupSize;
         vec2 qk = vec2(0.0);
@@ -112,7 +101,7 @@ void main() {
             float norm = 0.0;
             for (uint w = 0u; w < groups; w++) norm += out_norm[w];
             float r = inversesqrt(norm / 128.0 + p.eps);
-            F32(p.dst).v[(tok + (BATCH != 0u ? row : 0u)) * 4096u + h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
+            F32(p.dst).v[tok * 4096u + h * 128u + j] = o * r * F32(p.norm).v[j] * sigmoid(pr.v[8192u + h * 128u + j]);
         }
     }
 }

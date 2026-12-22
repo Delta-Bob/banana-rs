@@ -8,7 +8,7 @@ mod hub;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+use std::sync::mpsc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -35,15 +35,11 @@ enum Cmd {
         /// the same flags. Vision loads from an mmproj*.gguf next to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
-        /// Context per slot, in tokens.
+        /// Context, in tokens.
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
-        /// Slots: requests served at once (1, 2 or 4; also -np). With more than one, decode is plain (no MTP).
-        /// Muse Glimmer currently supports one slot only.
-        #[arg(long, default_value_t = 1)]
-        parallel: usize,
         /// KV cache format.
-        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q4r16"])]
+        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r"])]
         kv: String,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -111,7 +107,6 @@ fn base_model(path: &Path) -> Result<String> {
 /// What every model the server loads gets: the serve flags.
 struct Settings {
     ctx: usize,
-    parallel: usize,
     kv: String,
     spec: bool,
     vision: bool,
@@ -175,19 +170,17 @@ impl Router {
             eprintln!("  ablate    {} KiB of directions ({})", r.len() >> 10, s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
         }
         engine::set_ablation(rows);
-        let spec = s.spec && s.parallel == 1;
         let (drafter, draft) = match arch.as_str() {
             "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),
             _ => ("MTP", self.build.and_then(|b| b.draft_from())),
         };
-        let draft = draft.filter(|_| spec);
+        let draft = draft.filter(|_| s.spec);
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let m = chat::Model::load(path, mmproj.as_deref(), draft.as_deref(), s.ctx, s.parallel, &s.kv, spec)?;
+        let m = chat::Model::load(path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec)?;
         let sp = m.sampling;
-        let slots = if s.parallel == 1 { "1 slot".into() } else { format!("{} slots", s.parallel) };
-        eprintln!("  context   {slots} x {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
+        eprintln!("  context   {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
         eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
         Ok(m)
@@ -285,11 +278,9 @@ fn fail(api: Api, req: Option<Request>, out: Out, msg: &str) {
 }
 
 fn main() -> Result<()> {
-    // llama.cpp's -np
-    let args = std::env::args().map(|a| if a == "-np" { "--parallel".into() } else { a });
-    match Cli::parse_from(args).cmd {
-        Cmd::Serve { model, ctx_size, parallel, kv, host, port, spec_off, vision_off, ablate } => {
-            let s = Settings { ctx: ctx_size, parallel, kv, spec: !spec_off, vision: !vision_off, ablate };
+    match Cli::parse().cmd {
+        Cmd::Serve { model, ctx_size, kv, host, port, spec_off, vision_off, ablate } => {
+            let s = Settings { ctx: ctx_size, kv, spec: !spec_off, vision: !vision_off, ablate };
             serve(model, host, port, s)
         }
         Cmd::Models => {
@@ -303,14 +294,13 @@ fn main() -> Result<()> {
 }
 
 fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<()> {
-    anyhow::ensure!([1, 2, 4].contains(&s.parallel), "--parallel must be 1, 2 or 4");
     anyhow::ensure!(s.ctx >= 4 && s.ctx % 4 == 0, "--ctx-size must be a positive multiple of 4");
     // the port first: a bad --host or a port in use fails before the load
     let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{host}:{port}: {e}"))?;
     // -m: serve that model alone, no swapping
     let pinned = model.is_some();
     let (path, build) = resolve_model(model, s.vision)?;
-    let (parallel, vision, ctx) = (s.parallel, s.vision, s.ctx);
+    let (vision, ctx) = (s.vision, s.ctx);
     // Keep the API's advertised local model name, but recognize the cached alias for routing.
     // Otherwise the first request by name unloads and reloads identical weights.
     let loaded = build.or_else(|| hub::BUILDS.iter().find(|b| {
@@ -373,9 +363,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     });
 
     let mut id = 0;
-    let mut next = None;
-    loop {
-        let Some(job) = next.take().or_else(|| rx.recv().ok()) else { return Ok(()) };
+    for job in rx {
         id += 1;
         if !pinned
             && let Some(b) = wants(router.build, &job.body)
@@ -384,7 +372,6 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
             reject(id, job, &e);
             continue;
         }
-        let loaded = router.build;
         let m = match router.model() {
             Ok(m) => m,
             Err(e) => {
@@ -392,17 +379,12 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
                 continue;
             }
         };
-        if parallel > 1 {
-            // until a request for another model (or the end)
-            next = serve_batched(m, &rx, parallel, job, &mut id, &|body| !pinned && wants(loaded, body).is_some())?;
-            if next.is_none() {
-                return Ok(());
-            }
-        } else if let Some((mut reply, g)) = prepare_job(m, id, job) {
+        if let Some((mut reply, g)) = prepare_job(m, id, job) {
             let result = m.generate(&g, &mut |ev| reply.out.ev(ev));
             reply.finish(result);
         }
     }
+    Ok(())
 }
 
 /// A request's reply ends: its connection, or the stream's writer.
@@ -500,204 +482,4 @@ fn prepare_job(m: &chat::Model, id: usize, Job { req, path, body }: Job) -> Opti
     let mode = if req.is_some() { "" } else { ", stream" };
     eprintln!("#{id} {path}{alias}{mode}: {}", what.join(", "));
     Some((JobReply { api, id, req, out }, g))
-}
-
-struct BatchReply {
-    id: usize,
-    events: mpsc::SyncSender<chat::Ev>,
-    result: mpsc::Sender<Result<chat::Done>>,
-    alive: Arc<AtomicBool>,
-}
-
-impl BatchReply {
-    fn new(mut reply: JobReply) -> Self {
-        let id = reply.id;
-        let (events, incoming) = mpsc::sync_channel(256);
-        let (result, finished) = mpsc::channel();
-        let alive = Arc::new(AtomicBool::new(true));
-        let connected = Arc::clone(&alive);
-        // A slow stream must not block decode or the other clients. Heartbeats also
-        // let a disconnect retire a slot before a long prefill finishes.
-        std::thread::spawn(move || {
-            loop {
-                let sent = match incoming.recv_timeout(std::time::Duration::from_secs(10)) {
-                    Ok(ev) => reply.out.ev(ev),
-                    Err(mpsc::RecvTimeoutError::Timeout) => reply.out.ping(),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                if !sent {
-                    connected.store(false, Ordering::Relaxed);
-                    return;
-                }
-            }
-            if let Ok(result) = finished.recv() {
-                reply.finish(result);
-            }
-        });
-        Self { id, events, result, alive }
-    }
-
-    fn ev(&self, ev: chat::Ev) -> bool {
-        self.events.try_send(ev).is_ok()
-    }
-
-    fn connected(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
-    }
-
-    fn finish(self, result: Result<chat::Done>) {
-        let _ = self.result.send(result);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PromptFork {
-    source: usize,
-    request: usize,
-    at: usize,
-}
-
-/// Serves `first` and the requests after it in `parallel` slots, until one for another model (`other`; returned once
-/// the slots are done) or the end (None).
-fn serve_batched(m: &mut chat::Model, rx: &mpsc::Receiver<Job>, parallel: usize, first: Job, id: &mut usize, other: &dyn Fn(&Value) -> bool) -> Result<Option<Job>> {
-    use rayon::prelude::*;
-
-    let mut active: Vec<Option<(BatchReply, chat::BatchGen)>> = (0..parallel).map(|_| None).collect();
-    let mut forks: Vec<Option<PromptFork>> = vec![None; parallel];
-    let (mut first, mut switch) = (Some(first), None);
-    let mut prefill_cursor = 0;
-    let mut next_prefill = std::time::Instant::now();
-    let mut closed = false;
-    loop {
-        for (slot, entry) in active.iter_mut().enumerate() {
-            if entry.as_ref().is_some_and(|(reply, _)| !reply.connected()) {
-                *entry = None;
-                forks[slot] = None;
-            }
-        }
-        let mut free: Vec<_> = active.iter().enumerate().filter_map(|(slot, g)| g.is_none().then_some(slot)).collect();
-        while !closed && switch.is_none() && !free.is_empty() {
-            let fresh = first.is_none();
-            let job = if let Some(job) = first.take() {
-                Ok(job)
-            } else if free.len() == parallel {
-                m.release_prefill_scratch()?;
-                rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
-            } else {
-                rx.try_recv()
-            };
-            let job = match job {
-                Ok(job) => job,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    closed = true;
-                    break;
-                }
-            };
-            if fresh {
-                if other(&job.body) {
-                    switch = Some(job);
-                    break;
-                }
-                *id += 1;
-            }
-            let Some((reply, generation)) = prepare_job(m, *id, job) else { continue };
-            match m.admit(generation, &free) {
-                Ok((slot, generation)) => {
-                    eprintln!("#{} admitted to slot {}", *id, slot + 1);
-                    forks[slot] = active.iter().enumerate().filter_map(|(source, entry)| {
-                        let (reply, src) = entry.as_ref()?;
-                        if forks[source].is_some() { return None; }
-                        let at = m.shared_prompt(slot, &generation, source, src)?;
-                        Some(PromptFork { source, request: reply.id, at })
-                    }).max_by_key(|fork| fork.at);
-                    active[slot] = Some((BatchReply::new(reply), generation));
-                    free.retain(|&available| available != slot);
-                }
-                Err(err) => reply.finish(Err(err)),
-            }
-        }
-        if free.len() == parallel {
-            break;
-        }
-
-        for (slot, fork) in forks.iter_mut().enumerate() {
-            let Some(link) = *fork else { continue };
-            let valid = active[link.source].as_ref().is_some_and(|(reply, _)| reply.id == link.request);
-            let pos = m.prefix_len(link.source);
-            if valid && pos < link.at {
-                continue;
-            }
-            *fork = None;
-            if valid && pos == link.at {
-                let (reply, dst) = active[slot].as_mut().unwrap();
-                m.fork_prompt(link.source, slot, dst)?;
-                eprintln!("#{} reused {} prompt tokens from #{}", reply.id, pos, link.request);
-            }
-        }
-
-        let decoding = active.iter().enumerate().any(|(slot, request)| {
-            forks[slot].is_none() && request.as_ref().is_some_and(|(_, generation)| !m.needs_prefill(slot, generation))
-        });
-        let prefill_slot = (0..parallel).map(|n| (prefill_cursor + n) % parallel).find(|&slot| {
-            forks[slot].is_none() && active[slot].as_ref().is_some_and(|(_, generation)| m.needs_prefill(slot, generation))
-        });
-        if let Some(slot) = prefill_slot.filter(|_| !decoding || std::time::Instant::now() >= next_prefill) {
-            prefill_cursor = (slot + 1) % parallel;
-            let start = std::time::Instant::now();
-            let limit = forks.iter().flatten().filter(|fork| fork.source == slot)
-                .map(|fork| fork.at).min().unwrap_or(usize::MAX);
-            if let Err(err) = m.prefill_batch_chunk(slot, &mut active[slot].as_mut().unwrap().1, decoding, limit) {
-                let (reply, _) = active[slot].take().unwrap();
-                reply.finish(Err(err));
-                m.reset_batch_slot(slot)?;
-            }
-            // Give ongoing generation time to run between chunks from a newly admitted prompt.
-            next_prefill = std::time::Instant::now() + start.elapsed();
-            if limit != usize::MAX && (m.prefix_len(slot) == limit || active[slot].is_none()) {
-                // Resolve forks at this exact frontier before decoding or advancing the source again.
-                continue;
-            }
-        }
-
-        let ready: Vec<_> = active.iter().enumerate().filter_map(|(slot, request)| {
-            let (_, generation) = request.as_ref()?;
-            (forks[slot].is_none() && !m.needs_prefill(slot, generation)).then(|| (slot, generation.token()))
-        }).collect();
-        if ready.is_empty() {
-            continue;
-        }
-        if !active.iter().enumerate().any(|(slot, request)| {
-            request.as_ref().is_some_and(|(_, generation)| m.needs_prefill(slot, generation))
-        }) {
-            m.release_prefill_scratch()?;
-        }
-        for &(slot, _) in &ready {
-            m.save_prompt(slot, &active[slot].as_ref().unwrap().1)?;
-        }
-        let logits = match m.decode_batch(&ready) {
-            Ok(logits) => logits,
-            Err(err) => {
-                for (reply, _) in active.into_iter().flatten() {
-                    reply.finish(Err(anyhow::anyhow!("{err}")));
-                }
-                return Err(err);
-            }
-        };
-        let sampled = if let [(slot, _)] = ready.as_slice() {
-            vec![(*slot, active[*slot].as_mut().unwrap().1.sample(&logits[0]))]
-        } else {
-            active.par_iter_mut().enumerate().filter_map(|(slot, request)| {
-                let row = ready.binary_search_by_key(&slot, |&(slot, _)| slot).ok()?;
-                Some((slot, request.as_mut().unwrap().1.sample(&logits[row])))
-            }).collect::<Vec<_>>()
-        };
-        for (slot, token) in sampled {
-            let (reply, generation) = active[slot].as_mut().unwrap();
-            if let Some(done) = m.accept_batch(slot, generation, token, &mut |ev| reply.ev(ev)) {
-                active[slot].take().unwrap().0.finish(Ok(done));
-            }
-        }
-    }
-    Ok(switch)
 }

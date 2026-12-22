@@ -70,14 +70,6 @@ impl Config {
         ensure!(c.n_rot <= c.head_dim && c.n_rot % 2 == 0, "bad rope dimension");
         Ok(c)
     }
-
-    pub fn n_ff_padded(&self) -> usize {
-        self.n_ff
-    }
-
-    pub fn kv_group(&self) -> usize {
-        self.n_head / self.n_head_kv
-    }
 }
 
 pub struct Layer {

@@ -5,28 +5,24 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-#include "q4_slots.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint KEY_LANES = 1u;
-layout(constant_id = 1) const uint BATCH = 0u;
 layout(constant_id = 2) const uint QUERIES = 1u;
-// Batch scoring keeps a 256-key tile. Serial decode uses a smaller tile to put
-// more workgroups in flight while keeping each key's dot and reduction order.
-layout(constant_id = 3) const uint SERIAL_KEYS = 256u;
-const uint TILE = BATCH != 0u ? 256u : SERIAL_KEYS;
-layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; uint pg; uint mask; uint kvf; } p;
+// Pooled keys per workgroup: a small tile puts more workgroups in flight.
+layout(constant_id = 3) const uint TILE = 256u;
+layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; uint pg; uint kvf; } p;
 shared vec4 q[128 * QUERIES];
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer KeyWords { uvec2 v[]; };
 
-void score_block(uint b, uint lane, uint row, uint64_t pooled, uint pos) {
-    uint64_t key = pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 16) + uint64_t(b & 255u) * (p.kvf >= 2u ? 256ul : 512ul);
+void score_block(uint b, uint lane, uint row, uint pos) {
+    uint64_t key = p.pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 16) + uint64_t(b & 255u) * (p.kvf == 2u ? 256ul : 512ul);
     V4 k = V4(key);
     KeyWords half_key = KeyWords(key);
     vec4 dots[QUERIES];
     [[unroll]] for (uint j = 0u; j < QUERIES; j++) dots[j] = vec4(0.0);
     [[unroll]] for (uint i = lane; i < 32u; i += KEY_LANES) {
         vec4 v;
-        if (p.kvf >= 2u) {
+        if (p.kvf == 2u) {
             uvec2 packed = half_key.v[i];
             v = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
         } else {
@@ -54,14 +50,7 @@ void score_block(uint b, uint lane, uint row, uint64_t pooled, uint pos) {
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint row = gl_WorkGroupID.y * QUERIES, tok = p.t0 + row;
-    uint64_t params = p.params, pooled = p.pooled;
-    if (BATCH != 0u) {
-        row = tok = gl_WorkGroupID.z;
-        uint slot = decode_slot(p.mask, row);
-        params = U64(p.params).v[3u * slot];
-        pooled += U64(p.params).v[3u * slot + 2u];
-    }
-    uint pos = RwU32(params).v[0] + (BATCH != 0u ? 0u : tok);
+    uint pos = RwU32(p.params).v[0] + tok;
     uint nv = (pos + QUERIES) / 4u;
     uint base = gl_WorkGroupID.x * TILE;
     if (nv <= p.top || base >= nv) return;
@@ -71,6 +60,6 @@ void main() {
     uint b = base + tid / KEY_LANES;
     uint lane = tid % KEY_LANES;
     [[unroll]] for (uint i = 0u; i < TILE / (256u / KEY_LANES); i++, b += 256u / KEY_LANES) {
-        if (b < nv) score_block(b, lane, row, pooled, pos);
+        if (b < nv) score_block(b, lane, row, pos);
     }
 }

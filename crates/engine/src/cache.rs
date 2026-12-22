@@ -251,18 +251,6 @@ impl ExpertCache {
         Ok(Some(at))
     }
 
-    /// Lend scratch that remains valid as the primary sequence grows into its KV buffer.
-    pub fn borrow_own(&mut self, bytes: u64) -> Result<Option<u64>> {
-        assert!(self.lent.is_none());
-        let Some(buffer) = self.own.as_ref().filter(|b| b.size >= bytes) else {
-            return Ok(None);
-        };
-        let at = buffer.addr + buffer.size - bytes;
-        self.lent = Some((at, bytes));
-        self.update()?;
-        Ok(Some(at))
-    }
-
     /// Takes the lent region back (the KV now `used` bytes) and refills the free slots.
     pub fn give_back(&mut self, used: u64) -> Result<()> {
         self.lent = None;
@@ -270,15 +258,11 @@ impl ExpertCache {
         self.update()
     }
 
-    pub(crate) fn kv_buffer(&self) -> &Buffer {
-        self.kv.as_ref().expect("Qwen4 KV buffer")
-    }
-
     pub fn cached_bytes(&self) -> u64 {
         self.slots.iter().filter(|s| s.usable).map(|s| self.size[s.fmt]).sum()
     }
 
-    /// Consider every sequence's routes before choosing which experts to swap into VRAM.
+    /// Consider every token's routes before choosing which experts to swap into VRAM.
     pub fn observe_batch(&mut self, ids: &[u32], width: usize) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -370,7 +354,7 @@ impl ExpertCache {
             cmd.dispatch(&self.copy, [l.blob.div_ceil(65536) as u32, 1, 1], &push.0);
         }
         cmd.barrier().end()?;
-        cmd.submit(&[], &[])?;
+        cmd.submit()?;
         self.pending = Some(moves.to_vec());
         Ok(())
     }

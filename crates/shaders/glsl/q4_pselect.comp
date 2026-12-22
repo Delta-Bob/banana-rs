@@ -13,10 +13,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #include "common.glsl"
-#include "q4_slots.glsl"
 layout(local_size_x = 1024) in;
-layout(constant_id = 1) const uint BATCH = 0u;
-layout(push_constant) uniform P { uint64_t scores; uint64_t sel; uint64_t params; uint top; uint t0; uint stride; uint mask; } p;
+layout(push_constant) uniform P { uint64_t scores; uint64_t sel; uint64_t params; uint top; uint t0; uint stride; } p;
 const uint CAP = 2048u;
 shared uint U[8192];            // the histogram, then the bitmask
 shared uint64_t cand[CAP];
@@ -36,12 +34,7 @@ uint scan(uint v, out uint total) {
 
 void main() {
     uint t = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, tok = p.t0 + row;
-    uint64_t params = p.params;
-    if (BATCH != 0u) {
-        row = tok = gl_WorkGroupID.z;
-        params = U64(p.params).v[3u * decode_slot(p.mask, row)];
-    }
-    uint nv = (RwU32(params).v[0] + (BATCH != 0u ? 0u : tok) + 1u) / 4u;
+    uint nv = (RwU32(p.params).v[0] + tok + 1u) / 4u;
     if (nv <= p.top) return;
     RwU32 sc = RwU32(p.scores + uint64_t(row * p.stride) * 4ul);
     uint nw = (nv + 31u) / 32u, P = 0u, M = 0u, want = p.top, cnt = 0u, tot;

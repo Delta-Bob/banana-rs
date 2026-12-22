@@ -11,8 +11,8 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint KVF = 0u;
-// Q4R and Q4R16 already store pooled keys as contiguous f16 matrix rows.
-const bool DIRECT = KVF >= 2u;
+// Q4R already stores pooled keys as contiguous f16 matrix rows.
+const bool DIRECT = KVF == 2u;
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; } p;
 shared uvec4 As[128 * 16], Bs[DIRECT ? 1 : 64 * 16];
 shared float Cs[8 * 256];

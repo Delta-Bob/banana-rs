@@ -56,7 +56,6 @@ const DEVICE_EXTENSIONS: &[&CStr] = &[
     c"VK_KHR_cooperative_matrix",
     c"VK_EXT_shader_float8",
     c"VK_KHR_shader_bfloat16",
-    c"VK_EXT_external_memory_host",
     c"VK_EXT_memory_budget",
     c"VK_EXT_memory_priority",
     c"VK_KHR_shader_clock",
@@ -77,7 +76,6 @@ pub struct Context {
     pub queue_family: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
-    pub ext_host: ash::ext::external_memory_host::Device,
     /// conditional rendering: on a compute queue, a predicate checked before each dispatch (`Cmd::skip_if_zero`)
     pub ext_cond: ash::ext::conditional_rendering::Device,
     /// Nanoseconds per timestamp tick.
@@ -155,7 +153,6 @@ impl Context {
             ("cooperativeMatrix", coop.cooperative_matrix),
             ("shaderDeviceClock", clock.shader_device_clock),
             ("bufferDeviceAddress", v12.buffer_device_address),
-            ("timelineSemaphore", v12.timeline_semaphore),
             ("shaderFloat16", v12.shader_float16),
             ("shaderInt8", v12.shader_int8),
             ("storageBuffer8BitAccess", v12.storage_buffer8_bit_access),
@@ -192,7 +189,6 @@ impl Context {
             .uniform_and_storage_buffer16_bit_access(true);
         let mut v12e = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
-            .timeline_semaphore(true)
             .shader_float16(true)
             .shader_int8(true)
             .storage_buffer8_bit_access(true)
@@ -243,7 +239,6 @@ impl Context {
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let queue2 = unsafe { device.get_device_queue(queue_family, n_queues as u32 - 1) };
-        let ext_host = ash::ext::external_memory_host::Device::new(&instance, &device);
         let ext_cond = ash::ext::conditional_rendering::Device::new(&instance, &device);
 
         let cache_path = std::env::var_os("HOME")
@@ -265,15 +260,10 @@ impl Context {
             queue_family,
             props,
             mem_props,
-            ext_host,
             ext_cond,
             pipeline_cache,
             cache_path,
         })
-    }
-
-    pub fn device_name(&self) -> String {
-        unsafe { CStr::from_ptr(self.props.device_name.as_ptr()) }.to_string_lossy().into_owned()
     }
 
     /// Memory heap budgets and current usage (VK_EXT_memory_budget), per heap: (budget, usage, device_local).
@@ -295,11 +285,6 @@ impl Context {
                 allowed_bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want)
             })
             .with_context(|| format!("no memory type with {want:?}"))
-    }
-
-    pub fn wait_idle(&self) -> Result<()> {
-        unsafe { self.device.queue_wait_idle(self.queue)? };
-        Ok(())
     }
 
     /// Saves the pipeline cache so later runs skip shader compilation.
