@@ -13,13 +13,6 @@ super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4. rust + vulkan.
 
 speeds are the median across the whole context range (8k to 262k), with speculative decoding, on a 9070 (16GB) + 32GB ram.
 
-```bash
-cargo build --release
-./target/release/banana serve -m unsloth:UD-Q4_K_M
-# or
-./target/release/banana serve -m muse:Q4_K
-```
-
 ## Requirements
 - an RDNA4 gpu
 - linux with a vulkan radv driver
