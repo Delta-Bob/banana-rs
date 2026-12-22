@@ -93,6 +93,9 @@ pub struct ColdTier {
     pub aborts: u64,
     /// BANANA_COLD_ABORT (tests): every decode miss aborts the pass
     force_abort: bool,
+    /// staging's own threads: the global pool's block on SSD reads of the next chunk's PLE rows, which would
+    /// hold up the copies the GPU is waiting for
+    pool: rayon::ThreadPool,
 }
 
 /// Bytes of GTT ring the cold experts `counts` (per layer) of at most `slot` bytes each need.
@@ -134,6 +137,7 @@ impl ColdTier {
             passes: 0,
             aborts: 0,
             force_abort: std::env::var_os("BANANA_COLD_ABORT").is_some(),
+            pool: rayon::ThreadPoolBuilder::new().build().expect("cold staging threads"),
         }
     }
 
@@ -276,7 +280,7 @@ impl ColdTier {
         }
         self.staged += moves.len() as u64;
         let me = &*self;
-        moves.par_iter().for_each(|&(e, s)| me.stage(i, e, s));
+        me.pool.install(|| moves.par_iter().for_each(|&(e, s)| me.stage(i, e, s)));
         fence(Ordering::SeqCst); // the write-combined ring and table writes land before the GPU goes on
     }
 
@@ -355,7 +359,7 @@ impl ColdTier {
                 self.give(i, e, s);
             }
             let me = &*self;
-            moves.par_iter().for_each(|&(e, s)| me.stage(i, e, s));
+            me.pool.install(|| moves.par_iter().for_each(|&(e, s)| me.stage(i, e, s)));
             fence(Ordering::SeqCst);
             submit(i)?;
         }
