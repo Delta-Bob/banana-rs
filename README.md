@@ -8,8 +8,8 @@ super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4. rust + vulkan.
 ## Speeds
 | model | banana decode | banana prefill | llama.cpp decode | llama.cpp prefill |
 |---|---:|---:|---:|---:|
-| `Qwen4 35B A3B UD-Q4_K_M` | 179 tok/s | 3,573 tok/s | 41 tok/s | 806 tok/s |
-| `Muse Glimmer 1.5 30B INT4-Q4_K` | 110 tok/s | 1,680 tok/s | - | - |
+| `Qwen4 35B A3B UD-Q4_K_M` | 177 tok/s | 5,039 tok/s | 41 tok/s | 806 tok/s |
+| `Muse Glimmer 1.5 30B INT4-Q4_K` | 110 tok/s | 1,515 tok/s | - | - |
 
 speeds are the median across the whole context range (8k to 262k), with speculative decoding, on a 9070 (16GB) + 32GB ram.
 
