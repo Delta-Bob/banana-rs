@@ -49,7 +49,7 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Decode one token at a time, without MTP speculative decoding.
+        /// Decode one token at a time, without speculative decoding.
         #[arg(long)]
         spec_off: bool,
         /// No vision: the mmproj is neither downloaded nor loaded.

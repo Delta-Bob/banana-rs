@@ -445,7 +445,7 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 8192, None, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 8192, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv)?;
     let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
     let (prefix, other, cont) = (seq(2100, 37), seq(2100, 53), seq(64, 71));
     e.prefill(&prefix)?;
@@ -454,11 +454,19 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
     e.step(123)?;
     e.restore()?;
     assert_eq!(e.tokens(), &prefix[..]);
+    // the drafter's cache is part of it
+    let drafts = |e: &mut engine::muse::Engine| -> anyhow::Result<Vec<_>> {
+        if !e.has_drafter() { return Ok(Vec::new()); }
+        e.draft(100)?;
+        Ok((0..15).map(|i| e.draft_scores(i, 100)).collect())
+    };
     let a = e.prefill(&cont)?;
+    let da = drafts(&mut e)?;
     e.reset()?;
     assert_eq!(e.saved(), None);
     e.prefill(&prefix)?;
     let b = e.prefill(&cont)?;
+    assert!(da == drafts(&mut e)?, "restored drafts differ");
     let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     eprintln!("snapshot restore max logit diff {diff:e}");
     assert!(diff == 0.0, "restored logits differ from a fresh prefill by {diff:e}");

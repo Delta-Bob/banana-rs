@@ -83,6 +83,7 @@ void main() {
         unpack_raw(raw, p.fmt, slot);
         if (tx + 1u < t1) raw = FETCH(tx + 1u);
         barrier();
+        if (first + w >= p.t) continue;   // no token: the wave only loads
         // S = Q K^T: four 16 x 16 fragments
         ACC s[4];
         [[unroll]] for (uint f = 0u; f < 4u; f++) {
