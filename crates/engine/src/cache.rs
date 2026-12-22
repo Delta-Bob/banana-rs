@@ -8,7 +8,7 @@
 //! and from unused KV pages (`set_kv`). As the context grows into a slot, its expert goes back to host memory.
 //! Prefill borrows a contiguous region as scratch (`borrow`, `give_back`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -16,6 +16,7 @@ use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push};
 
 const DECAY: f32 = 0.995;
 const SWAPS_PER_TOKEN: usize = 16;
+const SAVE_EVERY: usize = 512; // tokens between profile saves (a server is usually killed, never dropped)
 const MARGIN: f32 = 0.5; // a swap must win by this much decayed usage (hysteresis)
 
 /// One outer layer: its experts in host memory the GPU reads over PCIe.
@@ -58,6 +59,8 @@ pub struct ExpertCache {
     slots: Vec<Slot>,
     n_experts: usize,
     profile: Option<PathBuf>,
+    /// tokens observed since the profile was last saved
+    unsaved: usize,
     slot_of: Vec<Vec<Option<usize>>>,
     /// decayed usage per layer run (all runs, so the profile survives a change of which layers are outer)
     scores: Vec<Vec<f32>>,
@@ -87,6 +90,13 @@ pub fn load_profile(name: &str, n_runs: usize, n_experts: usize) -> Vec<Vec<f32>
         }
     }
     scores
+}
+
+/// Replaces the profile file whole, so being killed half way leaves the old one.
+fn write_profile(p: &Path, b: &[u8]) {
+    let tmp = p.with_extension("tmp");
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, p));
 }
 
 impl ExpertCache {
@@ -152,6 +162,7 @@ impl ExpertCache {
             slots,
             n_experts,
             profile,
+            unsaved: 0,
             scores,
             run_to_layer,
             hits: 0,
@@ -281,6 +292,14 @@ impl ExpertCache {
         for s in &mut self.scores {
             s.iter_mut().for_each(|v| *v *= decay);
         }
+        self.unsaved += count;
+        if self.unsaved >= SAVE_EVERY
+            && let Some(p) = self.profile.clone()
+        {
+            self.unsaved = 0;
+            let b = self.profile_bytes();
+            std::thread::spawn(move || write_profile(&p, &b)); // (a slow disk must not hold up decode)
+        }
         let mut cand = Vec::new();
         for (token, routes) in ids.chunks_exact(width).enumerate() {
             let weight = DECAY.powi((count - 1 - token) as i32);
@@ -370,9 +389,12 @@ impl ExpertCache {
     }
 
     pub fn save_profile(&self) {
-        let Some(p) = &self.profile else { return };
-        let b: Vec<u8> = self.scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, b);
+        if let Some(p) = &self.profile {
+            write_profile(p, &self.profile_bytes());
+        }
+    }
+
+    fn profile_bytes(&self) -> Vec<u8> {
+        self.scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
     }
 }
