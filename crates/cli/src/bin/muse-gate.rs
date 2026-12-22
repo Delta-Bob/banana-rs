@@ -23,7 +23,7 @@ fn main() -> Result<()> {
     } else {
         Vec::new()
     };
-    let mut e = engine::muse::Engine::load_with(&a[2], 262_144, false, "q4r")?;
+    let mut e = engine::muse::Engine::load_with(&a[2], 262_144, None, "q4r")?;
     let mut out: Vec<u32> = Vec::new();
     let (mut kl, mut klmax, mut agree, mut nll, mut d) = (0f64, 0f64, 0usize, 0f64, Vec::new());
     let mut score = |r: usize, x: &[f32]| {
@@ -62,7 +62,11 @@ fn main() -> Result<()> {
         let t = e.chunk.min(n - steps - pos);
         e.prefill(&corpus[pos..pos + t])?;
         for i in 0..t {
-            score(pos + i, &e.chunk_logits(i)?);
+            let j = i % engine::muse::NT;
+            if j == 0 {
+                e.chunk_logits(i, engine::muse::NT.min(t - i))?;
+            }
+            score(pos + i, e.row(j));
         }
         pos += t;
     }

@@ -681,14 +681,14 @@ impl Engine {
         Ok(self.row(0).to_vec())
     }
 
-    /// Logits of row `i` of the last prefill chunk (its hidden states stay in scratch until the next run).
-    pub fn chunk_logits(&mut self, i: usize) -> Result<Vec<f32>> {
-        ensure!(i < self.last_nt, "no prefill row {i}");
+    /// Computes the logits after tokens `first..first + n` of the last prefill chunk (its hidden states stay in scratch
+    /// until the next run); `row(i)` then has those after token `first + i`.
+    pub fn chunk_logits(&mut self, first: usize, n: usize) -> Result<()> {
+        ensure!(n <= NT && first + n <= self.last_nt, "no prefill rows {first}..{}", first + n);
         self.cmd.begin(false)?;
-        self.head(i, 1);
+        self.head(first, n);
         self.cmd.end()?;
-        self.cmd.submit_wait()?;
-        Ok(self.row(0).to_vec())
+        self.cmd.submit_wait()
     }
 
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {

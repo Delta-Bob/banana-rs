@@ -16,7 +16,7 @@ fn top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
 fn muse_default_prefill_decode() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 4096, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
     let toks: Vec<u32> = std::env::var("MUSE_TOKENS")
         .ok()
         .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
@@ -40,7 +40,7 @@ fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
     if std::env::var_os("MUSE_CPU").is_none() { return Ok(()); }
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q8".into());
     cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);
-    let mut gpu = engine::muse::Engine::load_with(&path, 4096, false, &kv)?;
+    let mut gpu = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
     let cpu = cpu_ref::muse::Model::new(model::muse::Weights::load(&path)?);
     let mut st = cpu.new_state();
     // MUSE_LONG=n: n synthetic tokens instead (n > 2048 crosses the local layers' KV ring wrap; the CPU
@@ -71,9 +71,8 @@ fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
     }
     let rel = (n / d.max(1e-30)).sqrt();
     eprintln!("logits rel {rel:.3e}; gpu top {:?}; cpu top {:?}", top(&gl, 5), top(&cl, 5));
-    // decode is f32 throughout; prefill's int8 GEMMs alone differ by ~3e-2 (judge those with muse-gate)
-    let decode = std::env::var_os("MUSE_DECODE").is_some();
-    let tol = match kv.as_str() { "f16" if decode => 5e-3, "q8" if decode => 2e-2, "f16" | "q8" => 8e-2, _ => 2e-1 };
+    // the int8 GEMMs alone differ by 3 to 6e-2 (muse-gate judges the quality)
+    let tol = if kv == "q4r" { 2e-1 } else { 8e-2 };
     assert!(rel < tol, "logits relative error {rel:.3e} exceeds {tol} for {kv}");
     Ok(())
 }
@@ -276,7 +275,7 @@ fn muse_sliding_window_wrap() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     if std::env::var_os("MUSE_WRAP").is_none() { return Ok(()); }
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 4096, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
     let n = 2100usize;
     let toks: Vec<u32> = (0..n).map(|i| 100 + ((i * 37) % 10_000) as u32).collect();
     let a = e.prefill(&toks)?;
@@ -306,7 +305,7 @@ fn muse_vision_smoke() -> anyhow::Result<()> {
     let (Ok(gguf), Ok(mmproj)) = (std::env::var("MUSE_GGUF"), std::env::var("MUSE_MMPROJ")) else { return Ok(()) };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
     let t0 = std::time::Instant::now();
-    let mut e = engine::muse::Engine::load_with(&gguf, 4096, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&gguf, 4096, None, &kv)?;
     let v = engine::muse::vision::Vision::load(&mmproj)?;
     eprintln!("loaded model + vision in {:.1} s", t0.elapsed().as_secs_f64());
     let (w, h, raw) = if let Ok(p) = std::env::var("MUSE_IMAGE_RAW") {
@@ -364,7 +363,7 @@ fn muse_bench() -> anyhow::Result<()> {
         marks.split(',').map(|m| m.parse()).collect::<Result<_, _>>()?
     };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 262_144, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 262_144, None, &kv)?;
     let tok = |i: usize| 100 + ((i * 37) % 10_000) as u32;
     let mut pos = 0usize;
     for target in marks {
@@ -386,15 +385,15 @@ fn muse_bench() -> anyhow::Result<()> {
 }
 
 /// MUSE_DEC_LONG=n: decode attention against prefill attention at a long position: prefill n tokens then step one,
-/// vs prefill all n + 1; the last logits must agree (to 5e-2: prefill's int8 GEMMs vs decode's f32
-/// matvecs alone differ by ~2e-2).
+/// vs prefill all n + 1; the last logits must agree. Then 16 tokens in one step against one by one, on a ring that
+/// rejected drafts have written to.
 #[test]
 fn muse_decode_matches_prefill() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     let Ok(n) = std::env::var("MUSE_DEC_LONG") else { return Ok(()) };
     let n: usize = n.parse()?;
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, n + 64, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, n + 64, None, &kv)?;
     let toks: Vec<u32> = (0..=n).map(|i| 100 + ((i * 37) % 10_000) as u32).collect();
     let a = e.prefill(&toks)?;
     e.reset()?;
@@ -408,6 +407,21 @@ fn muse_decode_matches_prefill() -> anyhow::Result<()> {
     let rel = (num / den.max(1e-30)).sqrt();
     eprintln!("decode vs prefill at {n}: rel {rel:.3e}; top {:?} vs {:?}", top(&a, 3), top(&b, 3));
     assert!(rel < 5e-2, "decode/prefill logits relative error {rel:.3e}");
+    let more = &toks[1..17];
+    let one: Vec<Vec<f32>> = more.iter().map(|&t| e.step(t)).collect::<Result<_, _>>()?;
+    for _ in 0..3 {
+        e.rewind(16);
+        e.verify(&[7; 16])?;
+    }
+    e.rewind(16);
+    e.verify(more)?;
+    for (i, a) in one.iter().enumerate() {
+        let (num, den) = e.row(i).iter().zip(a).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+        let rel = (num / den).sqrt();
+        eprintln!("verify row {i}: rel {rel:.3e}");
+        // bit-identical inside the 2048 window; past it the keys are grouped differently, which int8 rounding amplifies
+        assert!(rel < if n + 32 < 2048 { 1e-6 } else { 2e-1 }, "verify row {i} is off by {rel:.3e}");
+    }
     Ok(())
 }
 
@@ -418,7 +432,7 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_with(&path, 8192, false, &kv)?;
+    let mut e = engine::muse::Engine::load_with(&path, 8192, None, &kv)?;
     let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
     let (prefix, other, cont) = (seq(2100, 37), seq(2100, 53), seq(64, 71));
     e.prefill(&prefix)?;

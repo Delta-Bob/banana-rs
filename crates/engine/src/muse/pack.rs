@@ -140,7 +140,7 @@ impl<'a> Packer<'a> {
         let buf = Buffer::new(ctx, self.off as u64, Mem::Device)?;
         let stage = Buffer::new(ctx, STAGE as u64, Mem::Upload)?;
         let up = Cmd::new(ctx)?;
-        let mut flush = |off: usize, len: usize| -> Result<()> {
+        let flush = |off: usize, len: usize| -> Result<()> {
             up.begin(false)?;
             up.copy(&stage, 0, &buf, off as u64, len as u64).transfer_barrier().end()?;
             up.submit_wait()

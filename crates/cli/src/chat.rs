@@ -126,8 +126,8 @@ impl Engine {
     fn rewind(&mut self, n: usize) {
         match self { Engine::Qwen4(e) => e.rewind(n), Engine::Muse(e) => e.rewind(n) }
     }
-    fn has_mtp(&self) -> bool {
-        match self { Engine::Qwen4(e) => e.has_mtp(), Engine::Muse(e) => e.has_mtp() }
+    fn can_draft(&self) -> bool {
+        match self { Engine::Qwen4(e) => e.has_mtp(), Engine::Muse(e) => e.has_drafter() }
     }
     fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
         match self { Engine::Qwen4(e) => e.profile(prefill), Engine::Muse(e) => e.profile(prefill) }
@@ -150,9 +150,6 @@ impl Engine {
     fn draft_history(&mut self, tokens: &[u32]) -> Result<()> {
         self.qwen4_mut().draft_history(tokens)
     }
-    fn draft_scores(&self) -> (Vec<f32>, Option<&[u32]>) {
-        match self { Engine::Qwen4(e) => e.draft_scores(), Engine::Muse(_) => (Vec::new(), None) }
-    }
     fn add_image(&mut self, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         match self { Engine::Qwen4(e) => e.add_image(start, nx, ny, emb), Engine::Muse(e) => e.add_image(start, nx, ny, emb) }
     }
@@ -165,9 +162,6 @@ impl Engine {
     }
     fn chunk(&self) -> usize {
         match self { Engine::Qwen4(e) => e.chunk, Engine::Muse(e) => e.chunk }
-    }
-    fn vocab(&self) -> usize {
-        match self { Engine::Qwen4(e) => e.vocab, Engine::Muse(e) => e.vocab_size }
     }
     fn reset_sequence(&mut self, sequence: usize) -> Result<()> {
         match self { Engine::Qwen4(e) => e.reset_sequence(sequence), Engine::Muse(e) => e.reset_sequence(sequence) }
@@ -283,7 +277,8 @@ fn effort_name(arch: Arch, e: &str) -> Option<String> {
 }
 
 impl Model {
-    /// `draft`: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`)
+    /// `draft`: Qwen4: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`);
+    /// Muse: its DFlash-2 drafter
     pub fn load(path: &std::path::Path, mmproj: Option<&std::path::Path>, draft: Option<&std::path::Path>, ctx: usize, parallel: usize, kv: &str, spec: bool) -> Result<Self> {
         let g = model::gguf::Gguf::open(path)?;
         let arch = match g.str("general.architecture")? {
@@ -331,7 +326,7 @@ impl Model {
         let name = name.split("-00001-of-").next().unwrap_or(name).to_string();
         let vision = mmproj.map(|p| Vision::load(arch, p)).transpose()?;
         let e = match arch {
-            Arch::Muse => Engine::Muse(engine::muse::Engine::load_with(path, ctx, false, kv)?),
+            Arch::Muse => Engine::Muse(engine::muse::Engine::load_with(path, ctx, draft.filter(|_| spec), kv)?),
             Arch::Qwen4 if parallel == 1 => {
                 let load = || match draft {
                     Some(d) if spec => engine::qwen4::Engine::load_drafting(path, d, ctx, kv),
@@ -349,7 +344,7 @@ impl Model {
             }
             Arch::Qwen4 => Engine::Qwen4(engine::qwen4::Engine::load_batch_with(path, ctx, parallel, kv)?),
         };
-        let spec = spec && e.has_mtp();
+        let spec = spec && e.can_draft();
         Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, imgs: Vec::new(), batch_images: vec![Vec::new(); parallel] })
     }
 
@@ -482,13 +477,13 @@ impl Model {
             }
         }
         self.e.save()?;
-        if self.spec {
+        if self.spec && self.arch == Arch::Qwen4 {
             // step does not write the MTP row of the token it runs: the draft block's row for the last prompt
             // token (it would read stale memory there, which can hang the GPU)
             self.e.draft_history(&ids[n - 1..])?;
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
-        let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
+        let mut lookahead = (self.spec && self.arch == Arch::Qwen4 && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if !out(Ev::Start { prompt: n, cached: from }) {
             return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
@@ -529,10 +524,15 @@ impl Model {
             } else if !self.spec || self.e.room() < 2 {
                 let logits = self.e.verify_view(&[x])?;
                 vec![sample(logits, &s, &mut rng)]
+            } else if let Engine::Muse(e) = &mut self.e {
+                let (next, offered) = block_step(e, x, max - generated, &s, &self.eos, &mut rng)?;
+                proposals += offered;
+                accepted += next.len() - 1;
+                next
             } else {
                 let start_draft = profile_decode.then(Instant::now);
                 self.e.draft(&next)?;
-                let proposal = Distribution::for_draft(&self.e, &s);
+                let proposal = Distribution::for_draft(self.e.qwen4_mut(), &s);
                 let d = proposal.draw(&mut rng);
                 if let Some(start) = start_draft { draft_time += start.elapsed(); }
                 let start_verify = profile_decode.then(Instant::now);
@@ -737,6 +737,37 @@ impl BatchGen {
     }
 }
 
+/// A round of Muse's block drafts: runs `x` and up to 15 drafts, and returns the accepted ones with the token after
+/// them, at most `limit` tokens in all, and how many drafts were offered.
+fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, eos: &[u32], rng: &mut u64) -> Result<(Vec<u32>, usize)> {
+    // greedy: distributions of one token
+    let s = &if s.temp <= 0.0 { Sampling { temp: 1.0, top_k: 1, ..*s } } else { *s };
+    e.draft(x)?;
+    let n = engine::muse::NT.min(e.room()).min(limit);
+    let (mut run, mut proposals) = (vec![x], Vec::new());
+    while run.len() < n {
+        let (ids, scores) = e.draft_scores(proposals.len(), *run.last().unwrap());
+        let q = Distribution::of_candidates(&ids, &scores, s);
+        run.push(q.draw(rng));
+        proposals.push(q);
+    }
+    e.verify(&run)?;
+    let mut next = Vec::new();
+    for (i, q) in proposals.iter().enumerate() {
+        let target = Distribution::new(e.row(i), s, true);
+        let d = run[i + 1];
+        let (offered, wanted) = (q.probability(d), target.probability(d));
+        let ok = wanted >= offered || uniform(rng) * offered < wanted;
+        next.push(if ok { d } else { target.residual(q).draw(rng) });
+        if !ok || eos.contains(&d) {
+            e.rewind(n - 1 - i);
+            return Ok((next, n - 1));
+        }
+    }
+    next.push(Distribution::new(e.row(n - 1), s, true).draw(rng));
+    Ok((next, n - 1))
+}
+
 fn initial_seed(sampling: Sampling) -> u64 {
     sampling.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)) | 1
@@ -857,10 +888,18 @@ impl Distribution {
         Self::from_ranked(l, s, &ix, |i| i)
     }
 
-    fn for_draft(e: &Engine, s: &Sampling) -> Self {
+    fn for_draft(e: &engine::qwen4::Engine, s: &Sampling) -> Self {
         let (scores, tokens) = e.draft_scores();
         let Some(tokens) = tokens else { return Self::new(&scores, s, true) };
-        Self::with_draft_ids(&scores, tokens, e.vocab(), s)
+        Self::with_draft_ids(&scores, tokens, e.vocab, s)
+    }
+
+    /// From the scores of a few candidates alone.
+    fn of_candidates(ids: &[u32], scores: &[f32], s: &Sampling) -> Self {
+        let mut ix: Vec<u32> = (0..ids.len() as u32).collect();
+        ix.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+        ix.truncate(if s.top_k == 0 { ids.len() } else { s.top_k });
+        Self::from_ranked(scores, s, &ix, |i| ids[i as usize])
     }
 
     fn with_draft_ids(scores: &[f32], tokens: &[u32], vocab: usize, s: &Sampling) -> Self {
