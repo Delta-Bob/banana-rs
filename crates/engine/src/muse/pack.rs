@@ -1,4 +1,4 @@
-//! Repacks weights for the GEMMs (`muse_gemm.glsl`) while uploading them. Muse's INT4 weights have one scale and offset
+//! Repacks weights for the GEMMs (`gemm8.glsl`) while uploading them. Muse's INT4 weights have one scale and offset
 //! per 256 values; Q4_K repeats them in 8 sub-blocks (144 bytes). Here a matrix is a plane of 4-bit codes and a plane of
 //! headers (f16 scale, f16 offset): 132 bytes per 256 values, the same codes.
 

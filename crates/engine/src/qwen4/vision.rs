@@ -253,7 +253,9 @@ impl super::Engine {
                 ln(c, wv + l1w, wv + l1b, a16, n);
                 gemm(c, a16, wv + qw, GgmlType::BF16, y, n, 3 * E, E);
                 vit(c, 3, [15, n as u32, 1], [0, y, wv + qb, 0, qkv, rp], n, 3 * E, 0);
-                let push = Push::new().u64(qkv).u64(a16).u32(n as u32);
+                let part = (HEADS * n * 80 * 2) as u64; // all n patches are one window; q is scaled already
+                let push = Push::new().u64(qkv).u64(qkv + part).u64(qkv + 2 * part).u64(a16);
+                let push = push.u32(n as u32).u32(0).u32(0).u32(0).u32(0).u32(n as u32).u32(1).f32(1.0);
                 c.dispatch(&p.vit_attn, [n.div_ceil(64) as u32, HEADS as u32, 1], &push.0).barrier();
                 gemm(c, a16, wv + ow, GgmlType::BF16, y, n, E, E);
                 vit(c, 1, [rows(E), n as u32, 1], [x, y, wv + ob, 0, 0, 0], n, E, 0);

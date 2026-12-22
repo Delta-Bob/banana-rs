@@ -415,7 +415,7 @@ impl Engine {
                 let push = Push::new()
                     .u64(qb_addr).u64(kb_addr).u64(vb_addr).u64(aattn)
                     .u32(n_pad as u32).u32(gw as u32).u32(gh as u32)
-                    .u32(x0 as u32).u32(y0 as u32).u32(ww as u32).u32(wh as u32).u32(0);
+                    .u32(x0 as u32).u32(y0 as u32).u32(ww as u32).u32(wh as u32).f32(1.0 / 96f32.sqrt());
                 cmd.dispatch(&p.vit_attn, [((ww * wh).div_ceil(64)) as u32, HEADS as u32, 1], &push.0);
             }
             cmd.barrier();

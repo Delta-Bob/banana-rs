@@ -1,6 +1,6 @@
 #version 460
 // Muse Glimmer decode GEMM: y [16][ldy] = a [16][k] * W^T for up to 16 tokens, on int8 matrix units. The weights are
-// read once whatever the token count, and that read is what bounds it. Formats and flags as in muse_gemm; BITS 8:
+// read once whatever the token count, and that read is what bounds it. Formats and flags as in gemm8; BITS 8:
 // W is int8 [n][k] instead of 4-bit codes. Workgroup 16 rows x C columns, a wave per 32 columns of
 // each of SPLIT parts of the k range: a narrow matrix gets more workgroups that way. A step is 64 wide in k;
 // its loads are issued 4 steps ahead (narrow matrices have few waves, so few bytes in flight), and the shared tiles
@@ -14,7 +14,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-#include "muse_gemm.glsl"
+#include "gemm8.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint BITS = 4u;
 layout(constant_id = 1) const uint SPLIT = 1u;   // 1, 2 or 4

@@ -32,7 +32,7 @@ fn argmax(x: &[f32]) -> usize {
 }
 
 fn load(model: &str, kv: &str) -> Result<engine::qwen4::Engine> {
-    engine::qwen4::Engine::load_with(model, ctx(), false, kv)
+    engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)
 }
 
 /// BANANA_PROFILE=1: GPU ms per kernel of the last prefill chunk or decode step (read before the next submission
@@ -41,7 +41,7 @@ fn show_profile(e: &engine::qwen4::Engine, what: &str, prefill: bool) -> Result<
     let p = e.profile(prefill)?;
     if !p.is_empty() {
         eprintln!("  {what}: {:.2} ms", p.iter().map(|x| x.1).sum::<f64>());
-        p.iter().take(14).for_each(|(k, ms, n)| eprintln!("    {ms:8.3} ms  {n:4}x  {k}"));
+        p.iter().take(24).for_each(|(k, ms, n)| eprintln!("    {ms:8.3} ms  {n:4}x  {k}"));
     }
     Ok(())
 }

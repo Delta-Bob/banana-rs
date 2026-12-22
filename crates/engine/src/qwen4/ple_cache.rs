@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Mutex;
 
@@ -58,27 +59,50 @@ struct Pages([u8; 8192]);
 
 /// Keep n-gram rows read during prefill available without retaining an entire file page per row. Rows come
 /// straight from the SSD (O_DIRECT), not through the page cache: the table is 10.7 GiB of random lookups, and
-/// competing for the cache with the pinned experts made every lookup wait on memory reclaim.
+/// competing for the cache with the pinned experts made every lookup wait on memory reclaim. Unless they are in the
+/// page cache already: `fill` (NGRAM_RAM) puts the whole table there, not pinned, so that the kernel can evict it.
 pub(super) struct PleCache {
     shards: Vec<Mutex<Vec<Entry>>>,
     row_bytes: usize,
     ways: usize,
-    /// the table's file, opened O_DIRECT, and the table's offset in it
-    direct: Option<(File, u64)>,
+    /// the table's file, opened buffered and O_DIRECT, and the table's offset in it
+    file: Option<(File, File, u64)>,
+}
+
+/// Reads `buf` at `at` if the page cache holds all of it.
+fn read_cached(f: &File, buf: &mut [u8], at: u64) -> bool {
+    let v = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // SAFETY: one iovec over `buf`
+    unsafe { libc::preadv2(f.as_raw_fd(), &v, 1, at as i64, libc::RWF_NOWAIT) == buf.len() as isize }
 }
 
 impl PleCache {
     pub(super) fn new(gguf: &Gguf, table: &Tensor) -> Option<Self> {
         let row_bytes = table.ty.row_bytes(table.cols());
-        let direct = gguf.locate(table.data).and_then(|(path, off)| {
-            Some((std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?, off))
+        let file = gguf.locate(table.data).and_then(|(path, off)| {
+            let direct = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?;
+            Some((File::open(path).ok()?, direct, off))
         });
         (1..=ROW_BYTES).contains(&row_bytes).then(|| Self {
             row_bytes,
             ways: (SET_BYTES / row_bytes).min(MAX_WAYS),
-            direct,
+            file,
             shards: (0..SHARDS).map(|_| Mutex::new(vec![Entry::empty(); SETS_PER_SHARD])).collect(),
         })
+    }
+
+    /// Reads the table into the page cache, in the background; twice, as loading the model evicts some of it.
+    pub(super) fn fill(&self, table: &Tensor) {
+        let Some((Ok(f), off)) = self.file.as_ref().map(|(f, _, off)| (f.try_clone(), *off)) else { return };
+        let end = off + table.data.len() as u64;
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 8 << 20];
+            for at in (off..end).step_by(buf.len()).chain((off..end).step_by(buf.len())) {
+                if f.read_at(&mut buf, at).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     pub(super) fn row(&self, table: &Tensor, index: u32, out: &mut [f32]) {
@@ -106,8 +130,11 @@ impl PleCache {
         let start = index as usize * self.row_bytes;
         let mut data = [0; ROW_BYTES];
         let row = &mut data[..self.row_bytes];
-        let read = self.direct.as_ref().is_some_and(|(f, off)| {
+        let read = self.file.as_ref().is_some_and(|(cached, f, off)| {
             let at = off + start as u64;
+            if read_cached(cached, row, at) {
+                return true;
+            }
             let page = at / 4096 * 4096;
             let skip = (at - page) as usize;
             let len = (skip + row.len()).next_multiple_of(4096);

@@ -6,9 +6,10 @@
 //  2 hc lo:   lo = W_down xn as the sum of c split-K partials [c][t][260] (a; partial stride d floats): b = f16
 //             silu(lo / 4) [t][256]; partial 0 becomes lo, with lo[256..260] / 4 (the inject logits)
 //  3 hc mix:  b = f16 mean_s xn_s sigmoid(gate_s) [t][2048]   (a = res, c = rinv, d = g, e = gate [t][8192])
+//  9: as 3, but the gate is f16
 //  4 gnorm:   delta-net head h (x, 2 per workgroup): b = f16 rms(o_h) * norm * sigmoid(z_h) [t][4096]
 //             (a = o [t][4096], d = norm, e = proj [t][12352] (z at 8192))
-//  5 combine: v = y [t][2048] (a) (+ the MoE: v = v * wts[t][8] + sum_s wts[t][s] parts[8t + s] with d = wts [t][9],
+//  5 combine: v = y [t][2048] (a) (+ the MoE: v = v * wts[t][8] + sum_s wts[t][s] parts[8t + s] (f16) with d = wts [t][9],
 //             e = parts, when d != 0); res_s += 2 sigmoid(inject_s) v (b = res, c = lo [t][260])
 //  6 to f16:  b = f16 a, rows of 2048
 //  7 mtp in:  the MTP block's eh_proj input for row t, stream s (x = 4t + s): b [t][s] = f16 [rms(e_t) enorm |
@@ -51,13 +52,13 @@ void main() {
             if (i < 256u) H16(p.b).v[tok * 256u + i] = float16_t(rne16(silu(v * 0.25)));
             else lo.v[i] = v * 0.25;
         }
-    } else if (MODE == 3u) {
+    } else if (MODE == 3u || MODE == 9u) {
         uint tok = gl_WorkGroupID.x;
         F32 res = F32(p.a + uint64_t(tok * 4u * D) * 4ul), gate = F32(p.e + uint64_t(tok * 4u * D) * 4ul);
         vec4 r = V4(p.c).v[tok];
         for (uint i = t; i < D; i += 256u) {
             float acc = 0.0;
-            for (uint s = 0u; s < 4u; s++) acc += res.v[s * D + i] * r[s] * F32(p.d).v[s * D + i] * sigmoid(gate.v[s * D + i]);
+            for (uint s = 0u; s < 4u; s++) acc += res.v[s * D + i] * r[s] * F32(p.d).v[s * D + i] * sigmoid(MODE == 9u ? float(H16(p.e).v[(tok * 4u + s) * D + i]) : gate.v[s * D + i]);
             H16(p.b).v[tok * D + i] = float16_t(rne16(acc * 0.25));
         }
     } else if (MODE == 4u) {
@@ -103,7 +104,7 @@ void main() {
         if (p.d != 0ul) {
             F32 w = F32(p.d + uint64_t(tok * 9u) * 4ul);
             v *= w.v[8];
-            for (uint s = 0u; s < 8u; s++) v += w.v[s] * F32(p.e).v[(tok * 8u + s) * D + n];
+            for (uint s = 0u; s < 8u; s++) v += w.v[s] * float(H16(p.e).v[(tok * 8u + s) * D + n]);
         }
         F32 res = F32(p.b + uint64_t(tok * 4u * D) * 4ul), lo = F32(p.c + uint64_t(tok * 260u) * 4ul);
         for (uint s = 0u; s < 4u; s++) res.v[s * D + n] += 2.0 * sigmoid(lo.v[256u + s]) * v;

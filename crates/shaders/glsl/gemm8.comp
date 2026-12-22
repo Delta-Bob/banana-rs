@@ -1,5 +1,6 @@
 #version 460
-// Muse Glimmer prefill GEMM (formats in muse_gemm.glsl) on int8 matrix units.
+// Prefill GEMM (formats in gemm8.glsl) on int8 matrix units, for every model. Q8: W is Q8_0 as in the GGUF (h unused), its
+// 8 scales per 256 values brought to the largest of them while staging.
 // Workgroup 256 rows x 128 columns, 16 waves as 4 (rows) x 4 (cols), each 64 x 32. Per 64-wide k step the loads of the
 // next step are issued before this step's products; the shared tiles are double buffered (one barrier per step).
 // RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
@@ -10,9 +11,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_quad : require
 #include "common.glsl"
-#include "muse_gemm.glsl"
+#include "gemm8.glsl"
 layout(local_size_x = 512) in;
+layout(constant_id = 0) const bool Q8 = false;
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RoV2 { uvec2 v[]; };
 shared uvec2 As[2][256 * ST];
 shared uvec2 Bs[2][128 * ST];
@@ -21,44 +24,76 @@ shared vec2 sas[2][256], sws[2][128];
 // loads at a uniform base + per-thread 32-bit offset
 #define GA(o) RoVec4(p.a + uint64_t(o) + uint64_t(ao)).v[0]
 #define GQ(o) RoV2(p.w + uint64_t(o) + uint64_t(wq)).v[0]
+#define GW(o) RwU32(p.w + uint64_t(o) + uint64_t(wq))
+// the thread's 4-bit codes, or 16 int8 (blocks of 34 bytes: those of an even block start at half a word) of step s
+struct Raw { uvec4 a; uint b; };
+Raw load_w(uint wq, uint s) {
+    if (!Q8) return Raw(uvec4(GQ(32u * s), 0u, 0u), 0u);
+    RwU32 r = GW(68u * s);
+    return Raw(uvec4(r.v[0], r.v[1], r.v[2], r.v[3]), r.v[4]);
+}
+// 256-block b: (scale, offset) as halves, or the scales of 2 of its 8 blocks (the 4 threads of a row have them all)
+vec2 load_h(uint ho, uint hq, uint b) {
+    if (!Q8) return unpackHalf2x16(RwU32(p.h + uint64_t(4u * b) + uint64_t(ho)).v[0]);
+    RwU32 r = RwU32(p.w + uint64_t(272u * b) + uint64_t(hq));
+    return vec2(unpackHalf2x16(r.v[0]).x, unpackHalf2x16(r.v[8]).y);
+}
+uint rescale(uint w, float f) { return packSnorm4x8(unpackSnorm4x8(w) * f); }
 void main() {
     uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     uint n0 = gl_WorkGroupID.x * 128u, m0 = gl_WorkGroupID.y * 256u;
     uint wr = (sg >> 2) * 64u, wc = (sg & 3u) * 32u;
     uint ar = tid >> 1, ah = tid & 1u, br = tid >> 2, bh = tid & 3u;
     uint nb = p.k >> 8, steps = p.k >> 6;
-    uint ao = (m0 + ar) * p.k + 16u * ah, wq = (n0 + br) * (p.k / 2u) + 8u * bh;
-    uint so = (m0 + ar) * 4u, ho = (n0 + br) * nb * 4u;
+    uint wn = min(n0 + br, p.n - 1u), wrow = wn * (p.ka / 32u * 34u);
+    uint ao = (m0 + ar) * p.ka + 16u * ah, wq = Q8 ? wrow + 16u * bh : wn * (p.ka / 2u) + 8u * bh;
+    uint so = (m0 + ar) * 4u, ho = wn * nb * 4u, hq = wrow + 68u * bh;
     ACF f[8];
     [[unroll]] for (uint i = 0u; i < 8u; i++) {
         f[i] = ACF(0.0);
         if ((p.flags & F_ADD) != 0u) coopMatLoad(f[i], F32(p.y).v, (m0 + wr + 16u * (i >> 1)) * p.ldy + n0 + wc + 16u * (i & 1u), p.ldy, gl_CooperativeMatrixLayoutRowMajor);
     }
     uvec4 a0 = GA(0u), a1 = GA(32u);
-    uvec2 q = GQ(0u);
-    uint hdr = RwU32(p.h + uint64_t(ho)).v[0];
+    Raw q = load_w(wq, 0u);
+    vec2 hdr = load_h(ho, hq, 0u);
     float sa = F32(p.as).v[m0 + ar];
     uint buf = 0u;
     for (uint b = 0u; b < nb; b++) {
         uint bb = b & 1u;
-        if (bh == 0u) sws[bb][br] = unpackHalf2x16(hdr);
+        vec2 fit = vec2(1.0);
+        if (Q8) {
+            float mx = max(hdr.x, hdr.y);
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(max(mx, subgroupShuffleXor(mx, 2u)), 1e-20);
+            fit = hdr / mx;
+            hdr = vec2(mx, 0.0);
+        }
+        if (bh == 0u) sws[bb][br] = hdr;
         ACC c[8];
         [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = ACC(0);
         int sum = 0;
         [[unroll]] for (uint j = 0u; j < 4u; j++) {
             uint ai = ar * ST + 2u * ah;
             As[buf][ai] = a0.xy; As[buf][ai + 1u] = a0.zw; As[buf][ai + 4u] = a1.xy; As[buf][ai + 5u] = a1.zw;
-            sum += bytesum(a0) + bytesum(a1);
+            if (!Q8) sum += bytesum(a0) + bytesum(a1);
             if (j == 3u) {
                 int s = sum + subgroupShuffleXor(sum, 1u);
                 if (ah == 0u) sas[bb][ar] = vec2(sa, sa * float(s));
             }
-            Bs[buf][br * ST + bh] = q & 0x0F0F0F0Fu; Bs[buf][br * ST + bh + 4u] = (q >> 4) & 0x0F0F0F0Fu;
+            if (Q8) {
+                vec2 f2 = subgroupQuadBroadcast(fit, j);
+                float f1 = bh < 2u ? f2.x : f2.y;
+                uvec4 w = bh < 2u ? (q.a >> 16) | (uvec4(q.a.yzw, q.b) << 16) : uvec4(q.a.yzw, q.b);
+                Bs[buf][br * ST + 2u * bh] = uvec2(rescale(w.x, f1), rescale(w.y, f1));
+                Bs[buf][br * ST + 2u * bh + 1u] = uvec2(rescale(w.z, f1), rescale(w.w, f1));
+            } else {
+                Bs[buf][br * ST + bh] = q.a.xy & 0x0F0F0F0Fu; Bs[buf][br * ST + bh + 4u] = (q.a.xy >> 4) & 0x0F0F0F0Fu;
+            }
             // the next step's loads
             uint s = 4u * b + j + 1u;
-            if (s < steps) { a0 = GA(64u * s); a1 = GA(64u * s + 32u); q = GQ(32u * s); }
+            if (s < steps) { a0 = GA(64u * s); a1 = GA(64u * s + 32u); q = load_w(wq, s); }
             if (j == 3u && b + 1u < nb) {
-                hdr = RwU32(p.h + uint64_t(4u * b + 4u) + uint64_t(ho)).v[0];
+                hdr = load_h(ho, hq, b + 1u);
                 sa = F32(p.as + uint64_t((b + 1u) * p.m * 4u) + uint64_t(so)).v[0];
             }
             barrier();
@@ -81,5 +116,10 @@ void main() {
                 }
         }
     }
-    [[unroll]] for (uint i = 0u; i < 8u; i++) put(f[i], (m0 + wr + 16u * (i >> 1)) * p.ldy + n0 + wc + 16u * (i & 1u));
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint r = m0 + wr + 16u * (i >> 1), c = n0 + wc + 16u * (i & 1u);
+        if (c + 16u <= p.n) put(f[i], r * p.ldy + c);
+        else if (c + (lane & 15u) < p.n)   // the last columns of a matrix that is no multiple of 16 wide (f32 only)
+            [[unroll]] for (uint e = 0u; e < 8u; e++) F32(p.y).v[(r + (lane >> 4) * 8u + e) * p.ldy + c + (lane & 15u)] = f[i][e];
+    }
 }

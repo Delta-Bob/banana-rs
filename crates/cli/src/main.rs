@@ -51,6 +51,10 @@ enum Cmd {
         /// No vision: the mmproj is neither downloaded nor loaded.
         #[arg(long)]
         vision_off: bool,
+        /// Keep Qwen4's n-gram table (10.7 GiB) in RAM instead of reading it from the SSD: for a drive whose random
+        /// reads stall. Needs about 32 GB of RAM.
+        #[arg(long)]
+        ngram_ram: bool,
         /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32
         /// for Qwen4, or one row of 6656 f32 for Muse (e.g. a refusal subspace, for abliteration without editing the
         /// weights). Bare --ablate: the built-in refusal subspace of Qwen4-35B-A3B (any quant) or Muse Glimmer 1.5.
@@ -279,7 +283,8 @@ fn fail(api: Api, req: Option<Request>, out: Out, msg: &str) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { model, ctx_size, kv, host, port, spec_off, vision_off, ablate } => {
+        Cmd::Serve { model, ctx_size, kv, host, port, spec_off, vision_off, ngram_ram, ablate } => {
+            engine::NGRAM_RAM.store(ngram_ram, std::sync::atomic::Ordering::Relaxed);
             let s = Settings { ctx: ctx_size, kv, spec: !spec_off, vision: !vision_off, ablate };
             serve(model, host, port, s)
         }
