@@ -137,7 +137,9 @@ impl Router {
     /// Makes `b` the model to serve (loaded by `model`): it must be downloaded.
     fn select(&mut self, b: &'static hub::Build) -> Result<()> {
         let path = b.cached(self.s.vision).ok_or_else(|| anyhow::anyhow!("{} is not downloaded (`banana serve -m {}` downloads it)", b.name, b.name))?;
-        eprintln!("banana: switching to {}", b.name);
+        if self.m.is_some() {
+            eprintln!("banana: switching to {}", b.name);
+        }
         self.m = None; // frees its VRAM and pinned memory before the next loads
         (self.path, self.build) = (path, Some(b));
         Ok(())
@@ -312,9 +314,15 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
         b.cached(vision).is_some_and(|cached| same_model_files(&path, &cached, vision))
     }));
     let mut router = Router { s, path, build: loaded, m: None };
-    let first = router.model()?.name.clone();
-    // the models requests can name: the loaded one first, then the other downloaded ones of `banana models`
-    let first = build.map_or(first, |b| b.name.to_string());
+    // the models requests can name: the default first, then the other downloaded ones of `banana models`. Without -m,
+    // the first request loads the one it names
+    let first = match build {
+        Some(b) if !pinned => b.name.to_string(),
+        _ => {
+            let name = router.model()?.name.clone();
+            build.map_or(name, |b| b.name.to_string())
+        }
+    };
     let others = hub::BUILDS.iter().filter(|b| !pinned && b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
     let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
     eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
