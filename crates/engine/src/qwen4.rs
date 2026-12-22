@@ -471,7 +471,8 @@ impl Engine {
             ensure!(l.gate_exps.ty == l.up_exps.ty, "layer {li}: gate and up experts differ in type");
             let gu = gpu_row_bytes(l.gate_exps.ty, D);
             let dn = gpu_row_bytes(l.down_exps.ty, ff);
-            blobs.push((2 * ff * gu + D * dn).next_multiple_of(256));
+            // (+ slack: the codebook formats' aligned loads may read a few bytes past the last block)
+            blobs.push((2 * ff * gu + D * dn + 64).next_multiple_of(256));
             ex.push((ty_id(l.gate_exps.ty)?, ty_id(l.down_exps.ty)?, (ff * gu) as u32, (2 * ff * gu) as u32));
         }
 

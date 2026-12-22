@@ -62,7 +62,7 @@ void main() {
         uint bb = b & 1u;
         vec2 fit = vec2(1.0);
         if (Q8) {
-            float mx = max(hdr.x, hdr.y);
+            float mx = max(abs(hdr.x), abs(hdr.y));   // (scales can be negative)
             mx = max(mx, subgroupShuffleXor(mx, 1u));
             mx = max(max(mx, subgroupShuffleXor(mx, 2u)), 1e-20);
             fit = hdr / mx;
