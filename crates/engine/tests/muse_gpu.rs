@@ -438,6 +438,61 @@ fn muse_decode_matches_prefill() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// MUSE_TREE=n: after n tokens, a path through a draft tree must score like plain steps down it (closer than the same
+/// tokens run as a chain do), also after `accept`, for the drafter too (MUSE_DFLASH). What is off the path must not
+/// change a bit of it.
+#[test]
+fn muse_tree_matches_steps() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(n) = std::env::var("MUSE_TREE") else { return Ok(()) };
+    let n: usize = n.parse()?;
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, n + 64, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv)?;
+    let tok = |i: usize| 100 + ((i * 37) % 10_000) as u32;
+    e.prefill(&(0..n).map(tok).collect::<Vec<_>>())?;
+    let rel = |a: &[f32], b: &[f32]| {
+        let (num, den) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+        (num / den).sqrt()
+    };
+    // two paths whose tokens alternate, from a shared root; the odd one is accepted up to node 13
+    let way: Vec<usize> = std::iter::once(0).chain((0..7).map(|i| 2 * i + 1)).collect();
+    let parents: Vec<usize> = (0..16usize).map(|i| i.saturating_sub(2)).collect();
+    let after = |e: &mut engine::muse::Engine| -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+        let mut drafts = Vec::new();
+        if e.has_drafter() {
+            e.draft(100)?;
+            drafts = (0..15).flat_map(|i| { let (ids, s) = e.draft_scores(i, 100); ids.into_iter().chain(s.map(f32::to_bits)) }).collect();
+        }
+        Ok((drafts, e.step(5)?))
+    };
+    let mut want: Vec<Vec<f32>> = way.iter().map(|&i| e.step(tok(n + 1000 + 91 * i))).collect::<Result<_, _>>()?;
+    want.push(after(&mut e)?.1);
+    e.rewind(way.len() + 1);
+    let mut runs = Vec::new();
+    for other in [1000, 5000] {
+        let toks: Vec<u32> = (0..16).map(|i| tok(n + if way.contains(&i) { 1000 } else { other } + 91 * i)).collect();
+        e.verify(&toks)?;
+        let chain: Vec<f64> = way.iter().zip(&want).map(|(&i, w)| rel(e.row(i), w)).collect();
+        e.rewind(16);
+        e.verify_tree(&toks, &parents)?;
+        let mut got: Vec<Vec<f32>> = way.iter().map(|&i| e.row(i).to_vec()).collect();
+        e.accept(13)?;
+        assert_eq!(&e.tokens()[n..], way.iter().map(|&i| toks[i]).collect::<Vec<_>>());
+        let (drafts, last) = after(&mut e)?;
+        got.push(last);
+        e.rewind(way.len() + 1);
+        let tree: Vec<f64> = got.iter().zip(&want).map(|(a, w)| rel(a, w)).collect();
+        eprintln!("rel to steps: tree {tree:.3?}\n           as a chain {chain:.3?}");
+        runs.push((got, drafts, tree, chain));
+    }
+    assert!(runs[0].0 == runs[1].0, "logits depend on tokens off the path");
+    assert!(runs[0].1 == runs[1].1, "drafts depend on tokens off the path");
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    // at long context the chain's error drowns in rounding
+    assert!(n > 256 || mean(&runs[0].2) < mean(&runs[0].3) / 2.0);
+    Ok(())
+}
+
 /// Prompt-cache snapshot: save after a 2100-token prefix, overwrite the whole local ring with other tokens (and a
 /// decode step), restore, continue; the logits must equal a fresh prefix + continuation with the same chunking.
 #[test]

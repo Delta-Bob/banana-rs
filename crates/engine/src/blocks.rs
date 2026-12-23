@@ -18,6 +18,10 @@ pub const KV_F16: u32 = 0;
 pub const KV_Q8: u32 = 1;
 pub const KV_Q4: u32 = 2;
 
+/// The up to 16 tokens of a decode step form a tree, 4 bits here for each one's parent, an earlier token (the first: 0);
+/// in this one each follows the one before. More tokens are always such a chain.
+pub const CHAIN: u64 = 0xEDCB_A987_6543_2100;
+
 /// Bytes of a cached K or V head.
 pub fn head_bytes(fmt: u32) -> usize {
     match fmt {
@@ -70,6 +74,7 @@ pub struct Blocks {
     fattn: Arc<Pipeline>,
     merge: Arc<Pipeline>,
     kv_copy: Arc<Pipeline>,
+    kv_gather: Arc<Pipeline>,
 }
 
 /// An int8 GEMM input: values and scales.
@@ -98,6 +103,7 @@ impl Blocks {
             fattn: pipe("fattn", shaders::FATTN)?,
             merge: pipe("fattn_merge", shaders::FATTN_MERGE)?,
             kv_copy: pipe("kv_copy", shaders::KV_COPY)?,
+            kv_gather: pipe("kv_gather", shaders::KV_GATHER)?,
             shape: s,
             ctx: ctx.clone(),
             spec,
@@ -140,10 +146,10 @@ impl Blocks {
     }
 
     /// Q (in place in `qkv` [t][qkv]) and K normed by weights `qn`, `kn` and turned by `rope` (base), K/V in format `fmt` to
-    /// `kv`: token i to slot i, or of a ring (its slots, else 0) to that of its position.
+    /// `kv`: token i to slot i, or of a ring (its slots, else 0) to slot pos0 + i. `parents`: the tokens' tree.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize) -> Op {
-        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32);
+    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: u64) -> Op {
+        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents);
         Op { pl: self.rope_kv.clone(), groups: [t as u32, 1, 1], push }
     }
 
@@ -154,11 +160,11 @@ impl Blocks {
     }
 
     /// Causal attention of the t tokens at `pos0`, a workgroup per (KV head, tokens that share 16 waves, split of the key
-    /// range): partial outputs at `part`, for `merge`.
-    pub fn attend(&self, qkv: u64, k: &Keys, part: u64, splits: usize, pos0: usize, t: usize) -> Op {
+    /// range): partial outputs at `part`, for `merge`. `parents`: the tokens' tree.
+    pub fn attend(&self, qkv: u64, k: &Keys, part: u64, splits: usize, pos0: usize, t: usize, parents: u64) -> Op {
         let s = &self.shape;
         let push = Push::new().u64(qkv).u64(k.new).u64(k.ring).u64(part).u64(self.parts(part, splits, t).0)
-            .u32(pos0 as u32).u32(k.window.is_some() as u32).u32(k.fmt).u32(k.window.unwrap_or(0) as u32).u32(t as u32).u32(splits as u32);
+            .u32(pos0 as u32).u32(k.window.is_some() as u32).u32(k.fmt).u32(k.window.unwrap_or(0) as u32).u32(t as u32).u32(splits as u32).u64(parents);
         Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
     }
 
@@ -176,6 +182,13 @@ impl Blocks {
         let push = Push::new().u64(kv + ((t - n) * stride) as u64).u64(ring).u32(n as u32).u32((pos0 + t - n) as u32).u32(slots as u32).u32((stride / 4) as u32);
         Op { pl: self.kv_copy.clone(), groups: [n as u32, 1, 1], push }
     }
+
+    /// Keeps a path of the tree at `pos0`: the K/V rows (`stride` bytes) pos0 + i, for the bits i of `path`, move to pos0,
+    /// pos0 + 1, ... in a cache of `slots`.
+    pub fn gather(&self, kv: u64, slots: usize, stride: usize, pos0: usize, path: u32) -> Op {
+        let push = Push::new().u64(kv).u32(pos0 as u32).u32(slots as u32).u32(stride as u32 / 4).u32(path);
+        Op { pl: self.kv_gather.clone(), groups: [stride.div_ceil(1024) as u32, 1, 1], push }
+    }
 }
 
 #[cfg(test)]
@@ -185,7 +198,7 @@ mod tests {
     use vk::{Buffer, Cmd, Mem};
 
     /// Attention of shapes with 1 to 16 query heads per KV head against an f64 reference (no model needed): a global and
-    /// a window layer, whose older keys are in the ring; the last tile is partial.
+    /// a window layer, whose older keys are in the ring; the last tile is partial. Then a decode step's tree in each.
     #[test]
     fn attention_shapes() -> Result<()> {
         let ctx = Arc::new(Context::new(false)?);
@@ -193,7 +206,8 @@ mod tests {
             let s = Shape { d: 2048, heads: 16, kv_heads, ff: 4096, gated: false, ring: 320, qk_norm: false };
             let b = Blocks::new(&ctx, s)?;
             let (g, stride) = (s.heads / kv_heads, s.kv_stride(KV_F16) / 2);
-            for (window, pos0, t, splits) in [(None, 90, 53, 3), (Some(200), 450, 53, 2)] {
+            let tree = 0xA98_7654_3211_0000; // three branches from token 0, one splits at token 1
+            for (window, pos0, t, splits, parents) in [(None, 90, 53, 3, CHAIN), (Some(200), 450, 53, 2, CHAIN), (None, 90, 13, 2, tree), (Some(200), 450, 13, 2, tree)] {
                 let n = pos0 + t;
                 let val = |i: usize| ((i.wrapping_mul(2654435761) >> 7) % 2001) as f32 / 1000.0 - 1.0;
                 let kv: Vec<u16> = (0..n * stride).map(|i| f32_to_f16(val(i + 7))).collect();
@@ -217,32 +231,40 @@ mod tests {
                 let at = |o: usize| buf.addr + o as u64;
                 let cmd = Cmd::new(&ctx)?;
                 cmd.begin(false)?;
-                b.attend(at(0), &Keys { new: at(kv_at), ring: at(ring_at), window, fmt: KV_F16 }, at(part_at), splits, pos0, t).record(&cmd);
+                b.attend(at(0), &Keys { new: at(kv_at), ring: at(ring_at), window, fmt: KV_F16 }, at(part_at), splits, pos0, t, parents).record(&cmd);
                 b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp).record(&cmd);
                 cmd.host_barrier().end()?;
                 cmd.submit_wait()?;
                 let (a, sc) = (buf.read::<i8>(a_at, t * s.hq()), buf.read::<f32>(sc_at, mp * s.hq() / 256));
                 let mut worst = 0f64;
                 for ti in 0..t {
-                    let pos = pos0 + ti;
+                    // the token's position and the keys it sees: its path back to the step's first token, and all before
+                    let mut keys = vec![pos0 + ti];
+                    while *keys.last().unwrap() > pos0 {
+                        let i = keys.last().unwrap() - pos0;
+                        keys.push(pos0 + if t > 16 { i - 1 } else { (parents >> (4 * i)) as usize & 15 });
+                    }
+                    let pos = pos0 + keys.len() - 1;
+                    let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+                    keys.extend(lo..pos0);
+                    keys.retain(|&k| k >= lo);
                     for h in 0..s.heads {
                         let qh = &q[ti * s.qkv() + h * HD..][..HD];
                         let head = |p: usize, v: usize| &kv[p * stride + (v * kv_heads + h / g) * HD..][..HD];
-                        let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w));
-                        let dots: Vec<f64> = (lo..=pos).map(|p| {
+                        let dots: Vec<f64> = keys.iter().map(|&p| {
                             qh.iter().zip(head(p, 0)).map(|(x, y)| *x as f64 * f16_to_f32(*y) as f64).sum::<f64>() / (HD as f64).sqrt()
                         }).collect();
                         let m = dots.iter().cloned().fold(f64::MIN, f64::max);
                         let z: f64 = dots.iter().map(|d| (d - m).exp()).sum();
                         for d in 0..HD {
-                            let want: f64 = dots.iter().enumerate().map(|(i, x)| (x - m).exp() / z * f16_to_f32(head(lo + i, 1)[d]) as f64).sum();
+                            let want: f64 = dots.iter().enumerate().map(|(i, x)| (x - m).exp() / z * f16_to_f32(head(keys[i], 1)[d]) as f64).sum();
                             let c = h * HD + d;
                             let got = a[ti * s.hq() + c] as f64 * sc[c / 256 * mp + ti] as f64;
                             worst = worst.max((got - want).abs());
                         }
                     }
                 }
-                eprintln!("{g} query heads per KV head, window {window:?}: max abs error {worst:.2e}");
+                eprintln!("{g} query heads per KV head, window {window:?}, {t} tokens: max abs error {worst:.2e}");
                 assert!(worst < 1e-2, "{g} query heads per KV head, window {window:?}: {worst}");
             }
         }

@@ -1,6 +1,15 @@
 // The KV cache formats of blocks.rs, and helpers of its attention kernels.
 // Assumes common.glsl is included first.
 
+
+// The up to 16 tokens of a decode step form a tree, 4 bits of `parents` each: the path to token i, a bit per token. Its
+// position is the step's first plus its depth, bitCount(path) - 1.
+uint tree_path(uint64_t parents, uint i) {
+    uint path = 1u << i;
+    while (i > 0u) { i = uint(parents >> (4u * i)) & 15u; path |= 1u << i; }
+    return path;
+}
+
 const uint MKV_F16 = 0u;
 const uint MKV_Q8 = 1u;
 const uint MKV_Q4 = 2u;

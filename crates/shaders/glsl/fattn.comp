@@ -3,7 +3,8 @@
 // tokens, split of the key range). A wave has 16 query rows, those of the G query heads of kh for TW = 16 / G tokens
 // (row r: token r / G, head r % G), so the K/V tiles a workgroup loads serve 256 rows. Per 64-key tile: S = Q K^T (f16 in, f32 out), the online
 // softmax (log2 domain) in registers, P (f16) through shared memory into an A matrix, O += P V. Causal; local layers
-// see the last `window` positions, old ones in the ring, the chunk's own in kv_new. fattn_merge combines the splits.
+// see the last `window` positions, old ones in the ring, the chunk's own in kv_new; a decode step's tokens see their
+// path in its tree. fattn_merge combines the splits.
 // RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
@@ -21,6 +22,7 @@ layout(push_constant) uniform P {
     uint64_t part;      // f32 [splits][T][HQ] unnormalized split outputs
     uint64_t part_ml;   // f32 [splits][T][NH][2] split (max, sum)
     uint pos0; uint local; uint fmt; uint window; uint t; uint splits;
+    uint64_t parents;   // of up to 16 tokens (`tree_path`)
 } p;
 
 const uint TW = 16u / G, WV = 16u, WT = WV * TW, BC = 64u;
@@ -44,7 +46,10 @@ void main() {
     uint kh = gl_WorkGroupID.x, first = gl_WorkGroupID.y * WT, sp = gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, col = lane & 15u;
     uint hb = kv_head_bytes(p.fmt), stride = 2u * NKV * hb;
-    uint tw = first + w * TW, ti = min(tw, p.t - 1u), ppos = p.pos0 + ti;   // the wave's first token
+    bool tree = p.t <= 16u;
+    uint tw = first + w * TW, ti = min(tw, p.t - 1u), path = tree ? tree_path(p.parents, ti) : 0u;   // the wave's first token
+    // its position, and the first key it may not see (but for those on its path)
+    uint ppos = p.pos0 + (tree ? uint(bitCount(path)) - 1u : ti), hi = tree ? p.pos0 : ppos + 1u;
     uint lo = p.local != 0u && ppos + 1u > p.window ? ppos + 1u - p.window : 0u;
     uint last = p.pos0 + min(tw + TW, p.t) - 1u, lo1 = p.local != 0u && last + 1u > p.window ? last + 1u - p.window : 0u;   // its last
     uint pfirst = p.pos0 + first, kend = p.pos0 + min(first + WT, p.t);
@@ -98,12 +103,20 @@ void main() {
         }
         // with one token a wave the mask is per key
         uint k0 = kstart + tx * BC;
-        if (k0 < lo1 || k0 + BC - 1u > ppos) [[unroll]] for (uint f = 0u; f < 4u; f++) {
+        if (k0 < lo1 || k0 + BC > hi) [[unroll]] for (uint f = 0u; f < 4u; f++) {
             uint kp = k0 + 16u * f + col;
-            if (TW == 1u) { if (kp > ppos || kp < lo) [[unroll]] for (uint i = 0u; i < 8u; i++) s[f][i] = -1e30; }
-            else [[unroll]] for (uint i = 0u; i < 8u; i++) {
-                uint qp = ppos + ((lane >> 4) * 8u + i) / G;
-                if (kp > qp || (p.local != 0u && kp + p.window <= qp)) s[f][i] = -1e30;
+            if (TW == 1u) {
+                bool seen = kp < hi || (kp < p.pos0 + p.t && (path >> (kp - p.pos0) & 1u) != 0u);
+                if (!seen || kp < lo) [[unroll]] for (uint i = 0u; i < 8u; i++) s[f][i] = -1e30;
+            } else [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uint r = ((lane >> 4) * 8u + i) / G, qp = ppos + r;
+                bool seen = kp <= qp;
+                if (tree) {
+                    uint qpath = tree_path(p.parents, min(tw + r, p.t - 1u));
+                    qp = p.pos0 + uint(bitCount(qpath)) - 1u;
+                    seen = kp < p.pos0 || (kp < p.pos0 + p.t && (qpath >> (kp - p.pos0) & 1u) != 0u);
+                }
+                if (!seen || (p.local != 0u && kp + p.window <= qp)) s[f][i] = -1e30;
             }
         }
         // a new maximum is rare once the context is long: only then find it per row and rescale the sums

@@ -128,14 +128,6 @@ impl Distribution {
         Self::from_ranked(l, s, &ix, |i| i)
     }
 
-    /// From the scores of a few candidates alone.
-    pub(super) fn of_candidates(ids: &[u32], scores: &[f32], s: &Sampling) -> Self {
-        let mut ix: Vec<u32> = (0..ids.len() as u32).collect();
-        ix.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
-        ix.truncate(if s.top_k == 0 { ids.len() } else { s.top_k });
-        Self::from_ranked(scores, s, &ix, |i| ids[i as usize])
-    }
-
     /// A drafter can return scores for the full vocabulary or a subset with explicit token IDs.
     pub(super) fn from_draft((scores, ids): (Vec<f32>, Option<&[u32]>), vocab: usize, s: &Sampling) -> Self {
         match ids {

@@ -338,33 +338,48 @@ impl Model {
     }
 }
 
-/// A round of Muse's block drafts: runs `x` and up to 15 drafts, and returns the accepted ones with the token after
-/// them, at most `limit` tokens in all, and how many drafts were offered.
+/// A round of Muse's draft tree: runs `x` and up to 15 drafts, and returns the accepted ones with the token after them,
+/// at most `limit` tokens in all, and how many drafts were offered. Every token is sampled from the model's own
+/// distribution; the tree only decides how far a round gets.
 fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, eos: &[u32], rng: &mut u64) -> Result<(Vec<u32>, usize)> {
-    // greedy: distributions of one token
-    let s = &if s.temp <= 0.0 { Sampling { temp: 1.0, top_k: 1, ..*s } } else { *s };
     e.draft(x)?;
-    let n = engine::muse::NT.min(e.room()).min(limit);
-    let (mut run, mut proposals) = (vec![x], Vec::new());
-    while run.len() < n {
-        let (ids, scores) = e.draft_scores(proposals.len(), *run.last().unwrap());
-        let q = Distribution::of_candidates(&ids, &scores, s);
-        run.push(q.draw(rng));
-        proposals.push(q);
-    }
-    e.verify(&run)?;
-    let mut next = Vec::new();
-    for (i, q) in proposals.iter().enumerate() {
-        let target = Distribution::new(e.row(i), s);
-        let d = run[i + 1];
-        let (offered, wanted) = (q.probability(d), target.probability(d));
-        let ok = wanted >= offered || uniform(rng) * offered < wanted;
-        next.push(if ok { d } else { target.residual(q).draw(rng) });
-        if !ok || eos.contains(&d) {
-            e.rewind(n - 1 - i);
-            return Ok((next, n - 1));
+    let (toks, parents) = draft_tree(e, x, engine::muse::NT.min(e.room()).min(limit));
+    e.verify_tree(&toks, &parents)?;
+    let (mut node, mut next) = (0, Vec::new());
+    loop {
+        let t = sample(e.row(node), s, rng);
+        next.push(t);
+        match (node + 1..toks.len()).find(|&c| parents[c] == node && toks[c] == t) {
+            Some(c) if !eos.contains(&t) => node = c,
+            _ => break,
         }
     }
-    next.push(Distribution::new(e.row(n - 1), s).draw(rng));
-    Ok((next, n - 1))
+    e.accept(node)?;
+    Ok((next, toks.len() - 1))
+}
+
+/// Flattens the drafter's scores, which are overconfident: 0.6 to 0.7 gives the most tokens per round.
+const DRAFT_BETA: f32 = 0.7;
+
+/// The `n` likeliest nodes of the drafter's tree after `x`, best first: tokens and parents, parents before children.
+fn draft_tree(e: &engine::muse::Engine, x: u32, n: usize) -> (Vec<u32>, Vec<usize>) {
+    let (mut toks, mut parents, mut depth) = (vec![x], vec![0], vec![0]);
+    let mut open: Vec<(f32, usize, u32)> = Vec::new();
+    let mut logp = 0.0;
+    while toks.len() < n {
+        let node = toks.len() - 1;
+        if depth[node] < engine::muse::NT - 1 {
+            let (ids, scores) = e.draft_scores(depth[node], toks[node]);
+            let m = scores.iter().cloned().fold(f32::MIN, f32::max);
+            let z = scores.iter().map(|s| ((s - m) * DRAFT_BETA).exp()).sum::<f32>().ln();
+            open.extend(ids.iter().zip(&scores).map(|(&id, s)| (logp + (s - m) * DRAFT_BETA - z, node, id)));
+        }
+        let Some(best) = (0..open.len()).max_by(|&a, &b| open[a].0.total_cmp(&open[b].0)) else { break };
+        let (p, parent, id) = open.swap_remove(best);
+        logp = p;
+        toks.push(id);
+        parents.push(parent);
+        depth.push(depth[parent] + 1);
+    }
+    (toks, parents)
 }

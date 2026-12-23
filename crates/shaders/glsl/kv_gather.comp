@@ -1,0 +1,17 @@
+#version 460
+// Keeps an accepted path of a draft tree: the K/V rows pos0 + i, for the bits i of `path`, move to pos0, pos0 + 1, ...
+// A thread moves one word of every row, all read before the first is written.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t kv; uint pos0; uint ring; uint stride_words; uint path; } p;
+
+uint64_t row(uint i) { return p.kv + uint64_t((p.pos0 + i) % p.ring) * uint64_t(p.stride_words) * 4ul; }
+
+void main() {
+    uint c = gl_GlobalInvocationID.x, n = uint(bitCount(p.path)), v[16];
+    if (c >= p.stride_words) return;
+    uint m = p.path;
+    for (uint i = 0u; i < n; i++) { v[i] = RwU32(row(uint(findLSB(m)))).v[c]; m &= m - 1u; }
+    for (uint i = 0u; i < n; i++) RwU32(row(i)).v[c] = v[i];
+}

@@ -18,7 +18,7 @@ use model::ggml::{GgmlType, row};
 use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
-use super::blocks::{A8, Blocks, HD, KV_F16, KV_Q4, KV_Q8, Keys, Shape};
+use super::blocks::{A8, Blocks, CHAIN, HD, KV_F16, KV_Q4, KV_Q8, Keys, Shape};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin};
 use super::pack::Packer;
@@ -167,6 +167,8 @@ pub struct Engine {
     pub chunk: usize,
     pub vocab_size: usize,
     last_nt: usize,
+    /// The last step's tree.
+    parents: u64,
     images: Vec<Image>,
     scratch_base: u64,
 }
@@ -312,6 +314,7 @@ impl Engine {
             chunk,
             vocab_size: vocab,
             last_nt: 1,
+            parents: CHAIN,
             images: Vec::new(),
             scratch_base: sb,
         };
@@ -433,7 +436,7 @@ impl Engine {
     fn attend(&self, layer: &LayerA, pos0: usize, t: usize, mp: usize) {
         let (b, s, c, cmd) = (&self.p.blocks, &self.s, &self.w.cfg, &self.cmd);
         let new = if layer.local { s.kv_tmp } else { layer.kv_base + (pos0 * self.stride) as u64 };
-        b.rope_kv(s.y, (layer.q_norm, layer.k_norm, c.eps), new, self.kv_fmt, layer.local.then_some(c.rope_base), 0, pos0, t).record(cmd);
+        b.rope_kv(s.y, (layer.q_norm, layer.k_norm, c.eps), new, self.kv_fmt, layer.local.then_some(c.rope_base), 0, pos0, t, self.parents).record(cmd);
         let keys = if layer.local { (pos0 + t).min(c.sliding_window) } else { pos0 + t };
         let splits = if mp == NT { keys.div_ceil(256).min(MAX_SPLITS) } else if layer.local { 1 } else { SPLITS };
         let part = s.y + (mp * NQKV * 4) as u64;
@@ -443,7 +446,7 @@ impl Engine {
         } else {
             Keys { new: layer.kv_base, ring: 0, window: None, fmt: self.kv_fmt }
         };
-        b.attend(s.y, &kv, part, splits, pos0, t).record(cmd);
+        b.attend(s.y, &kv, part, splits, pos0, t, self.parents).record(cmd);
         b.merge(s.y, part, splits, (s.a8, s.as8), t, mp).record(cmd);
         if layer.local {
             b.commit(new, layer.kv_base, self.kv_fmt, pos0, t).record(cmd);
@@ -510,7 +513,7 @@ impl Engine {
             }
         }
         if let Some(d) = draft {
-            self.feed(d, pos0, t, mp);
+            self.feed(d, pos0, t, mp, self.parents);
         }
         if logits > 0 {
             self.head(t - logits, logits);
@@ -569,6 +572,45 @@ impl Engine {
         self.run_chunk(tokens, tokens.len())
     }
 
+    /// `verify` of a tree of drafts: token i follows token `parents[i]`, an earlier one (the first, the context).
+    /// `accept` must come next.
+    pub fn verify_tree(&mut self, tokens: &[u32], parents: &[usize]) -> Result<()> {
+        assert!(parents.len() == tokens.len() && parents.iter().enumerate().all(|(i, &p)| p < i.max(1)));
+        self.parents = parents.iter().enumerate().fold(0, |m, (i, &p)| m | (p as u64) << (4 * i));
+        let r = self.verify(tokens);
+        if r.is_err() {
+            self.parents = CHAIN;
+        }
+        r
+    }
+
+    /// Keeps the last tree's tokens up to `node`, and drops those not on the way to it.
+    pub fn accept(&mut self, mut node: usize) -> Result<()> {
+        let parents = std::mem::replace(&mut self.parents, CHAIN);
+        let (pos0, mut path) = (self.pos - self.last_nt, 1u32 << node);
+        while node > 0 {
+            node = (parents >> (4 * node)) as usize & 15;
+            path |= 1 << node;
+        }
+        let n = path.count_ones() as usize;
+        let kept: Vec<u32> = (0..self.last_nt).filter(|i| path >> i & 1 == 1).map(|i| self.tokens[pos0 + i]).collect();
+        if path != (1 << n) - 1 {
+            self.cmd.begin(false)?;
+            let gather = |kv, slots, stride| self.p.blocks.gather(kv, slots, stride, pos0, path).record(&self.cmd);
+            for l in &self.layers {
+                gather(l.kv_base, if l.local { RING } else { self.max_ctx }, self.stride);
+            }
+            if let Some(d) = &self.draft {
+                (0..draft::LAYERS).for_each(|i| gather(d.ring(i), RING, draft::KV_STRIDE));
+            }
+            self.cmd.end()?;
+            self.cmd.submit_wait()?;
+        }
+        self.rewind(self.last_nt - n);
+        self.tokens[pos0..].copy_from_slice(&kept);
+        Ok(())
+    }
+
     /// The logits after the first of `tokens`.
     pub fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.verify(tokens)?;
@@ -599,12 +641,13 @@ mod tests {
         let qw: Vec<f32> = (0..HD).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
         buf.write(qn, &qw);
         buf.write(kn, &vec![1f32; HD]);
-        for pos0 in [3usize, 1_500, 70_000, 250_000] {
+        // a chain, and a tree of two branches from token 0
+        for (pos0, parents, depth) in [3usize, 1_500, 70_000, 250_000].into_iter().flat_map(|p| [(p, CHAIN, [0, 1, 2, 3]), (p, 0x1000, [0, 1, 1, 2])]) {
             let x: Vec<f32> = (0..t * NQKV).map(|i| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0).collect();
             buf.write(0, &x);
             let norms = (buf.addr + qn as u64, buf.addr + kn as u64, eps);
             cmd.begin(false)?;
-            b.rope_kv(buf.addr, norms, buf.addr + qkv_bytes as u64, KV_F16, Some(base), 0, pos0, t).record(&cmd);
+            b.rope_kv(buf.addr, norms, buf.addr + qkv_bytes as u64, KV_F16, Some(base), 0, pos0, t, parents).record(&cmd);
             cmd.host_barrier().end()?;
             cmd.submit_wait()?;
             let got_q = buf.read::<f32>(0, t * NQKV);
@@ -627,13 +670,13 @@ mod tests {
             for ti in 0..t {
                 let row = &x[ti * NQKV..(ti + 1) * NQKV];
                 for h in 0..NHEAD {
-                    let w = want(&row[h * HD..(h + 1) * HD], &qw, pos0 + ti);
+                    let w = want(&row[h * HD..(h + 1) * HD], &qw, pos0 + depth[ti]);
                     for d in 0..HD {
                         worst = worst.max((got_q[ti * NQKV + h * HD + d] as f64 - w[d]).abs());
                     }
                 }
                 for h in 0..NKV {
-                    let w = want(&row[HQ + h * HD..HQ + (h + 1) * HD], &[1f32; HD], pos0 + ti);
+                    let w = want(&row[HQ + h * HD..HQ + (h + 1) * HD], &[1f32; HD], pos0 + depth[ti]);
                     for d in 0..HD {
                         let g = f16_to_f32(got_kv[ti * 4 * HD + h * HD + d]) as f64;
                         worst = worst.max((g - w[d]).abs());
@@ -644,6 +687,31 @@ mod tests {
             // f32 angles carry ~pos * 2^-24 rad of rounding; values are O(1)
             let tol = 1e-2 + (pos0 + t) as f64 * 2e-7;
             assert!(worst < tol, "RoPE at pos {pos0}: max abs error {worst:.3e} > {tol:.1e}");
+        }
+        Ok(())
+    }
+
+    /// `gather` on a ring that wraps inside the tree (no model needed).
+    #[test]
+    fn gather_moves_path() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        let b = Blocks::new(&ctx, SHAPE)?;
+        let cmd = Cmd::new(&ctx)?;
+        let (ring, words, pos0) = (40usize, 320usize, 70usize);
+        let buf = Buffer::new(&ctx, (ring * words * 4) as u64, Mem::Readback)?;
+        let old: Vec<u32> = (0..(ring * words) as u32).collect();
+        for path in [0b10101011u32, 0b1000_0000_0000_0001, 0xFFFF, 0b1110_1101] {
+            buf.write(0, &old);
+            cmd.begin(false)?;
+            b.gather(buf.addr, ring, words * 4, pos0, path).record(&cmd);
+            cmd.host_barrier().end()?;
+            cmd.submit_wait()?;
+            let mut want = old.clone();
+            for (to, from) in (0..16).filter(|i| path >> i & 1 == 1).enumerate() {
+                let (to, from) = ((pos0 + to) % ring * words, (pos0 + from) % ring * words);
+                want[to..to + words].copy_from_slice(&old[from..from + words]);
+            }
+            assert!(buf.read::<u32>(0, ring * words) == want, "path {path:b}");
         }
         Ok(())
     }

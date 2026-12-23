@@ -10,7 +10,7 @@ use model::muse::Drafter;
 use model::quant::bf16_to_f32;
 use vk::{Buffer, Context, Pipeline, Push};
 
-use crate::blocks::{Blocks, HD, KV_F16, Shape};
+use crate::blocks::{Blocks, CHAIN, HD, KV_F16, Shape};
 use crate::lin::{ADD, Lin};
 use crate::pack::Packer;
 use super::{D, Engine, HQ, NT, RING, SHAPE};
@@ -21,7 +21,8 @@ const DRAFT: Shape = Shape { kv_heads: NKV, gated: false, ..SHAPE };
 const QKV: usize = DRAFT.qkv();
 /// Bytes of K/V per position and layer (f16), and of all the rings.
 pub const KV_STRIDE: usize = 2 * NKV * HD * 2;
-pub const KV_BYTES: usize = 5 * RING * KV_STRIDE;
+pub const LAYERS: usize = 5;
+pub const KV_BYTES: usize = LAYERS * RING * KV_STRIDE;
 /// Row stride of a convolution's dynamic part (4 x 416 values, padded).
 const DYN: usize = 1792;
 pub const RANK: usize = 256;
@@ -167,18 +168,18 @@ impl Engine {
     }
 
     /// The tokens' context features -> K/V in the drafter's rings.
-    pub(super) fn feed(&self, d: &Draft, pos0: usize, t: usize, mp: usize) {
+    pub(super) fn feed(&self, d: &Draft, pos0: usize, t: usize, mp: usize, parents: u64) {
         let a8 = (self.s.a8, self.s.as8);
         self.norm(t, mp, self.s.feat, Some((d.ctx_norm, d.eps)), a8);
         for (i, l) in d.layers.iter().enumerate() {
             self.gemm(&l.qkv.rows(HQ, QKV - HQ), a8, self.s.y + 4 * HQ as u64, QKV, mp, 0);
-            self.draft_rope(d, l, d.ring(i), pos0, t, RING);
+            self.draft_rope(d, l, d.ring(i), pos0, t, RING, parents);
         }
     }
 
     /// Q (in `y`) and K normed and rotated, K/V to `kv`.
-    fn draft_rope(&self, d: &Draft, l: &Layer, kv: u64, pos0: usize, t: usize, ring: usize) {
-        d.blocks.rope_kv(self.s.y, (l.q_norm, l.k_norm, d.eps), kv, KV_F16, Some(d.rope_base), ring, pos0, t).record(&self.cmd);
+    fn draft_rope(&self, d: &Draft, l: &Layer, kv: u64, pos0: usize, t: usize, ring: usize, parents: u64) {
+        d.blocks.rope_kv(self.s.y, (l.q_norm, l.k_norm, d.eps), kv, KV_F16, Some(d.rope_base), ring, pos0, t, parents).record(&self.cmd);
     }
 
     /// Drafts the 15 tokens after `last`, the token the next step runs first.
@@ -206,7 +207,7 @@ impl Engine {
         for (i, l) in d.layers.iter().enumerate() {
             self.conv_in(d, l.attn_norm, &l.conv[0]);
             self.gemm(&l.qkv, a8, s.y, QKV, NT, 0);
-            self.draft_rope(d, l, s.kv_tmp, self.pos, NT, 0);
+            self.draft_rope(d, l, s.kv_tmp, self.pos, NT, 0, CHAIN);
             let part = s.y + (NT * QKV * 4) as u64;
             let part_ml = d.blocks.parts(part, SPLITS, NT).0;
             let push = Push::new().u64(s.y).u64(s.kv_tmp).u64(d.ring(i)).u64(part).u64(part_ml).u32(self.pos as u32).u32(SPLITS as u32);
@@ -257,7 +258,7 @@ impl Engine {
 }
 
 impl Draft {
-    fn ring(&self, layer: usize) -> u64 {
+    pub(super) fn ring(&self, layer: usize) -> u64 {
         self.kv + (layer * RING * KV_STRIDE) as u64
     }
 }
