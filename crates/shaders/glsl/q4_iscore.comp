@@ -10,12 +10,14 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
+#include "q4_kv.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint KVF = 0u;
-// Q4R already stores pooled keys as contiguous f16 matrix rows.
+// q4r stores pooled keys as contiguous f16 matrix rows.
 const bool DIRECT = KVF == 2u;
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; } p;
 shared uvec4 As[128 * 16], Bs[DIRECT ? 1 : 16 * 16];
+shared uint lut[KVF == 3u ? 256 : 1];   // q2r: two levels as halves, by byte
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 void main() {
@@ -30,18 +32,28 @@ void main() {
         vec4 a = q.v[0], b = q.v[1];
         As[u] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
     }
+    if (KVF == 3u) [[unroll]] for (uint i = tid; i < 256u; i += 64u) lut[i] = pack16(KV_LEVELS[i & 15u], KV_LEVELS[i >> 4]);
     barrier();
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[32];   // [16 rows][16 of the 128 columns]
     [[unroll]] for (uint k = 0u; k < 32u; k++) coopMatLoad(ma[k], As, 1024u * sg + 256u * (k >> 3) + 2u * (k & 7u), 16u, gl_CooperativeMatrixLayoutRowMajor);
     // 16 keys at a time, all of one 256-key page
-    uint64_t page = p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 16);
+    uint64_t page = p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 12);
     for (uint bt = 0u; bt < min(256u, nvmax - b0); bt += 16u) {
         if (!DIRECT) {
             barrier();
             [[unroll]] for (uint u = tid; u < 256u; u += 64u) {
-                V4 k = V4(page + uint64_t(bt + (u >> 4)) * 512ul + 32ul * (u & 15u));
-                vec4 x = k.v[0], y = k.v[1];
-                Bs[u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
+                uint part = u & 15u;
+                if (KVF == 3u) {
+                    RwU32 k = RwU32(page + uint64_t((bt + (u >> 4)) * KV_BLOCK) * 4ul);
+                    uint w = k.v[2u + part];
+                    f16vec2 s = f16vec2(unpackFloat2x16(k.v[part >> 3] >> (16u * (part >> 2 & 1u))).x);
+                    Bs[u] = uvec4(packFloat2x16(unpackFloat2x16(lut[w & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 8 & 255u]) * s),
+                                  packFloat2x16(unpackFloat2x16(lut[w >> 16 & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 24]) * s));
+                } else {
+                    V4 k = V4(page + uint64_t(bt + (u >> 4)) * 512ul + 32ul * part);
+                    vec4 x = k.v[0], y = k.v[1];
+                    Bs[u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
+                }
             }
             barrier();
         }

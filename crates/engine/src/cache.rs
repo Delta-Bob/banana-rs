@@ -258,6 +258,11 @@ impl ExpertCache {
         self.update()
     }
 
+    /// The KV buffer.
+    pub fn kv(&self) -> &Buffer {
+        self.kv.as_ref().unwrap()
+    }
+
     pub fn cached_bytes(&self) -> u64 {
         self.slots.iter().filter(|s| s.usable).map(|s| self.size[s.fmt]).sum()
     }

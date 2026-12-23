@@ -62,7 +62,7 @@ void main() {
         uint c0 = dense ? b : (b < p.top * 4u ? sel.v[b / 4u] * 4u : 4u * nv + b - p.top * 4u);
         // Selected blocks are four-cell aligned and never straddle a 1024-cell page.
         uint first = min(c0, pos);
-        uint64_t page = uint64_t(first >> 10) * (uint64_t(p.pg) << 16);
+        uint64_t page = uint64_t(first >> 10) * (uint64_t(p.pg) << 12);
         uint64_t start = page + uint64_t(((first & 1023u) * 2u + kvh) * REC);
         uint64_t offsets[4];
         [[unroll]] for (uint e = 0u; e < 4u; e++) offsets[e] = start + uint64_t(min(e, pos - first) * 2u * REC);

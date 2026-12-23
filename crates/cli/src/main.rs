@@ -39,7 +39,7 @@ enum Cmd {
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// KV cache format.
-        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r"])]
+        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,

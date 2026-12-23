@@ -3,7 +3,7 @@
 //  workgroups 0..15:  q head: RMS norm * q_norm, RoPE -> qr[h] (pre-scaled by 1/16)
 //  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both [pos][2][256] as f16 (kvf 0), q8_0 (kvf 1: see q8_put)
 //                     or 4-bit (kvf 2, 3: see q4_put); K, V and pooled
-//                     keys sit in pages of 1024 positions, pg x 64 KiB apart)
+//                     keys sit in pages of 1024 positions, pg x 4 KiB apart)
 //  18..21:            indexer q head: RMS norm * iq_norm, RoPE -> iqr[h]
 //  22:                indexer key: raw key -> ik ring [pos % 16384][128]; when pos ends a block of 4, the block's pooled
 //                     key rope(rms(mean of the 4) * ik_norm, 4 b) -> pooled[b]
@@ -143,7 +143,7 @@ void main() {
         float y = norm_rope(pr.v[8192u + h * 256u + t], 256u, p.k_norm, pos);
         xs[t] = y;
         barrier();
-        uint64_t pa = uint64_t(pos >> 10) * (uint64_t(p.pg) << 16);
+        uint64_t pa = uint64_t(pos >> 10) * (uint64_t(p.pg) << 12);
         if (kvf_ == 0u) {
             uint o = ((pos & 1023u) * 2u + h) * 128u + t;   // f16 pairs
             if ((sim_ & 1u) != 0u) { fwht(t); q4_put(RwU32(p.kc), 0u, t, 32u, true); fwht(t); }
@@ -176,7 +176,7 @@ void main() {
             float m = raw;
             if (t < 128u) for (uint j = 1u; j < 4u; j++) m += ikc.v[((pos - j) & IKR) * 128u + t];
             float y = norm_rope(m * 0.25, 128u, p.ik_norm, pos - 3u);
-            uint64_t page = p.pooled + uint64_t(pos >> 10) * (uint64_t(p.pg) << 16);
+            uint64_t page = p.pooled + uint64_t(pos >> 10) * (uint64_t(p.pg) << 12);
             uint block = (pos / 4u) & 255u;
             if (kvf_ >= 2u) {
                 if (t < 128u) xs[t] = y;

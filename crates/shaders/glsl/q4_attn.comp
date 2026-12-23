@@ -3,10 +3,11 @@
 // sel [t][top], part [t][16][splits][258]) runs an online softmax over its share of the token's
 // cells and writes (max, sum, unnormalized output [256]) to part. The cells: all positions 0..pos while there are
 // at most `top` complete blocks of 4, else the selected blocks' cells (sel, see q4_select) and the incomplete
-// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) or 4-bit ones (kvf 2: see q4_attn_prep's q4_put) in pages of 1024 positions, pg x 64 KiB apart); qr is pre-scaled. A lane holds 256 / SG
-// dims (8 in wave32); the NW subgroups take every NW-th cell and are merged at the end.
+// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) in pages of 1024 positions, pg x 4 KiB apart, as are 4-bit ones (kvf 2: see q4_attn_prep's q4_put); kvf 3 (q2r): q4_kv.glsl); qr is pre-scaled. A lane holds 256 / SG
+// dims (8 in wave32); the NW subgroups take every NW-th cell (q2r: block of 4) and are merged at the end.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "q4_kv.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 7) const uint SG = 32u;
 // Adjacent query heads use the same KV head. Dequantize each selected cell once per group;
@@ -14,7 +15,7 @@ layout(constant_id = 7) const uint SG = 32u;
 layout(constant_id = 0) const uint GROUP = 1u;
 const uint NW = 256u / SG, DPL = 256u / SG, V4L = DPL / 4u;
 layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint kvf; } p;
-shared float wm[NW], wl[NW], wacc[NW][256], lut[16];
+shared float wm[NW], wl[NW], wacc[NW][256], lut[16], tcq[448];
 
 vec4 h4(uint a, uint b) { return vec4(unpackHalf2x16(a), unpackHalf2x16(b)); }
 vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, int(w)) >> 24); }
@@ -22,11 +23,12 @@ vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, i
 void main() {
     uint h = gl_WorkGroupID.x * GROUP, sp = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, t = gl_LocalInvocationID.x;
     if (t < 16u) lut[t] = KV_LEVELS[t];
+    if (p.kvf == 3u) for (uint i = t; i < 448u; i += 256u) tcq[i] = KV_TCQ[i];
     barrier();
-    uint tok = gl_WorkGroupID.z, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
+    uint tok = gl_WorkGroupID.z, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u, hot = RwU32(p.params).v[2];
     bool dense = nv <= p.top;
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
-    uint chunk = (ncell + p.splits - 1u) / p.splits, start = sp * chunk, end = min(start + chunk, ncell);
+    uint run = p.kvf == 3u ? 4u : 1u, chunk = ((ncell + p.splits - 1u) / p.splits + run - 1u) & ~(run - 1u), start = sp * chunk, end = min(start + chunk, ncell);
     RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
     vec4 q[GROUP][V4L], acc[GROUP][V4L];
     float m[GROUP], l[GROUP];
@@ -37,9 +39,31 @@ void main() {
         l[a] = 0.0;
     }
     uint kvh = h / 8u;
-    for (uint i = start + w; i < end; i += NW) {
+    for (uint i0 = start + run * w; i0 < end; i0 += run * NW) {
+        uint b0 = dense ? i0 : (i0 < p.top * 4u ? sel.v[i0 / 4u] * 4u : 4u * nv + i0 - p.top * 4u);
+        bool cold = p.kvf == 3u && b0 < hot;
+        vec4 kb[4][V4L], vb[4][V4L];   // a cold block, first by band, then by cell
+        if (cold) {
+            [[unroll]] for (uint a = 0u; a < 2u; a++) {
+                RwU32 r = RwU32(kv_cold(p.kc, p.pg, b0 >> 2, 2u * a + kvh));
+                vec4 y[4][V4L];
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                    uint x = kv_bits(r, e, lane);
+                    float s = 0.5 * unpackHalf2x16(r.v[e >> 1] >> (16u * (e & 1u))).x;
+                    [[unroll]] for (uint j = 0u; j < DPL; j++) y[e][j >> 2][j & 3u] = tcq[KV_WIN(x, e, j)] * s;
+                }
+                [[unroll]] for (uint j = 0u; j < V4L; j++) {
+                    vec4 u = y[0][j] + y[1][j], v = y[2][j] + y[3][j], f = y[0][j] - y[1][j], g = y[2][j] - y[3][j];
+                    vec4 z[4] = vec4[4](u + v, u - v, f - g, f + g);
+                    [[unroll]] for (uint e = 0u; e < 4u; e++) if (a == 0u) kb[e][j] = z[e]; else vb[e][j] = z[e];
+                }
+            }
+        }
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+        uint i = i0 + e;
+        if (e >= run || i >= end) break;
         uint c = dense ? i : (i < p.top * 4u ? sel.v[i / 4u] * 4u + (i & 3u) : 4u * nv + i - p.top * 4u);
-        uint64_t page = uint64_t(c >> 10) * (uint64_t(p.pg) << 16);
+        uint64_t page = uint64_t(c >> 10) * (uint64_t(p.pg) << 12);
         vec4 kv[V4L], vv[V4L];
         if (p.kvf == 0u) {
             uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * 256u + lane * DPL) * 2ul;
@@ -49,10 +73,13 @@ void main() {
                 kv[2u * j] = h4(kw.x, kw.y); kv[2u * j + 1u] = h4(kw.z, kw.w);
                 vv[2u * j] = h4(vw.x, vw.y); vv[2u * j + 1u] = h4(vw.z, vw.w);
             }
-        } else if (p.kvf == 2u) {
+        } else if (cold) {
+            [[unroll]] for (uint j = 0u; j < V4L; j++) { kv[j] = kb[e][j]; vv[j] = vb[e][j]; }
+        } else if (p.kvf >= 2u) {
             const uint bs = 32u, nsw = 4u;
-            uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * (nsw + 32u) * 4u);
-            RwU32 kr = RwU32(p.kc + off), vr = RwU32(p.vc + off);
+            bool ring = p.kvf == 3u;
+            uint64_t off = ring ? uint64_t(((c & (KV_RING - 1u)) * 4u + kvh) * KV_HOT) * 4ul : page + uint64_t(((c & 1023u) * 2u + kvh) * KV_HOT) * 4ul;
+            RwU32 kr = RwU32((ring ? p.vc : p.kc) + off), vr = RwU32(p.vc + off + (ring ? uint64_t(8u * KV_HOT) : 0ul));
             [[unroll]] for (uint j = 0u; j < V4L; j++) {
                 uint d0 = lane * DPL + 4u * j, si = d0 / bs, sh = 16u * (si & 1u), nb = 4u * (d0 & 7u);
                 uint kn = kr.v[nsw + d0 / 8u] >> nb, vn = vr.v[nsw + d0 / 8u] >> nb;
@@ -77,6 +104,7 @@ void main() {
             [[unroll]] for (uint j = 0u; j < V4L; j++) acc[a][j] = acc[a][j] * corr + e * vv[j];
             l[a] = l[a] * corr + e;
             m[a] = mn;
+        }
         }
     }
     // Reuse the same reduction scratch for every query head.

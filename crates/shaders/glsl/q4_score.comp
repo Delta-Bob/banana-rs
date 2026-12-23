@@ -5,6 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
+#include "q4_kv.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint KEY_LANES = 1u;
 layout(constant_id = 2) const uint QUERIES = 1u;
@@ -12,19 +13,21 @@ layout(constant_id = 2) const uint QUERIES = 1u;
 layout(constant_id = 3) const uint TILE = 256u;
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint top; uint t0; uint stride; uint pg; uint kvf; } p;
 shared vec4 q[128 * QUERIES];
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer KeyWords { uvec2 v[]; };
+shared float lut[16];
 
 void score_block(uint b, uint lane, uint row, uint pos) {
-    uint64_t key = p.pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 16) + uint64_t(b & 255u) * (p.kvf == 2u ? 256ul : 512ul);
+    uint64_t key = p.pooled + uint64_t(b >> 8) * (uint64_t(p.pg) << 12) + uint64_t(b & 255u) * (p.kvf == 3u ? uint64_t(4u * KV_BLOCK) : p.kvf == 2u ? 256ul : 512ul);
     V4 k = V4(key);
-    KeyWords half_key = KeyWords(key);
+    RwU32 k4 = RwU32(key);
     vec4 dots[QUERIES];
     [[unroll]] for (uint j = 0u; j < QUERIES; j++) dots[j] = vec4(0.0);
     [[unroll]] for (uint i = lane; i < 32u; i += KEY_LANES) {
         vec4 v;
         if (p.kvf == 2u) {
-            uvec2 packed = half_key.v[i];
-            v = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+            v = vec4(unpackHalf2x16(k4.v[2u * i]), unpackHalf2x16(k4.v[2u * i + 1u]));
+        } else if (p.kvf == 3u) {
+            uint w = k4.v[2u + i / 2u] >> (16u * (i & 1u));
+            v = vec4(lut[w & 15u], lut[w >> 4 & 15u], lut[w >> 8 & 15u], lut[w >> 12 & 15u]) * unpackHalf2x16(k4.v[i / 16u] >> (2u * (i & 8u))).x;
         } else {
             v = k.v[i];
         }
@@ -55,6 +58,7 @@ void main() {
     uint base = gl_WorkGroupID.x * TILE;
     if (nv <= p.top || base >= nv) return;
     for (uint i = tid; i < 128u * QUERIES; i += 256u) q[i] = V4(p.iqr).v[tok * 128u + i];
+    if (tid < 16u) lut[tid] = KV_LEVELS[tid];
     barrier();
 
     uint b = base + tid / KEY_LANES;

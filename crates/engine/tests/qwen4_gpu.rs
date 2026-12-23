@@ -5,6 +5,8 @@
 
 /// The KV format under test: QWEN4_KV, default q8.
 fn kv() -> String {
+    // QWEN4_NGRAM_RAM=1: the n-gram table in RAM, as --ngram-ram
+    engine::NGRAM_RAM.store(std::env::var_os("QWEN4_NGRAM_RAM").is_some(), std::sync::atomic::Ordering::Relaxed);
     std::env::var("QWEN4_KV").unwrap_or_else(|_| "q8".into())
 }
 
@@ -348,6 +350,12 @@ fn qwen4_compact_snapshot_survives_ring_wrap() -> anyhow::Result<()> {
         gpu.rewind(1);
         Ok([proposal, verify, proposal2, verify2])
     };
+    if kv() == "q2r" {
+        // once a branch took the 4-bit ring, the prefix comes from its 2-bit blocks: so must the reference's
+        let other: Vec<_> = (0..16400).map(|i| base[(3 + i * 5) % base.len()]).collect();
+        gpu.prefill(&other)?;
+        gpu.restore()?;
+    }
     let reference = continuation(&mut gpu)?;
     let branch: Vec<_> = (0..16400).map(|i| base[(5 + i * 3) % base.len()]).collect();
     gpu.prefill(&branch)?;
@@ -376,10 +384,61 @@ fn qwen4_compact_snapshot_survives_ring_wrap() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two conversations taking turns: each goes on from its end, or from its last snapshot, exactly as if the other had
+/// never run.
+#[test]
+fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
+    let n: usize = std::env::var("PARK_TOKENS").map_or(20_001, |v| v.parse().unwrap());
+    let mut gpu = engine::qwen4::Engine::load_with(&path, ctx(32768), true, &kv())?;
+    let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 785, 4226, 374, 1430, 11, 1079];
+    let a: Vec<_> = (0..n).map(|i| base[(i * 7 + i * i / 3) % base.len()]).collect();
+    let b: Vec<_> = (0..n - 3000).map(|i| base[(5 + i * 3) % base.len()]).collect();
+    let go_on = |gpu: &mut engine::qwen4::Engine| -> anyhow::Result<_> {
+        gpu.draft(&base[..1])?;
+        let v = gpu.verify(&base[..2])?;
+        gpu.draft(&base[1..3])?;
+        Ok([v, gpu.verify(&base[2..4])?])
+    };
+    let with = |ids: &[u32], more: &[u32]| [ids, more].concat();
+
+    // (once ahead of each reference: with q2r, running on moves the 4-bit ring for good)
+    assert_eq!(gpu.resume(&a, &[])?, 0);
+    gpu.prefill(&a)?;
+    gpu.save()?;
+    go_on(&mut gpu)?;
+    go_on(&mut gpu)?;
+    gpu.restore()?;
+    let from_snap = go_on(&mut gpu)?;
+    let end = gpu.tokens().to_vec();
+    let from_end = go_on(&mut gpu)?;
+    gpu.restore()?;
+    go_on(&mut gpu)?;
+
+    assert_eq!(gpu.resume(&b, &[])?, 0);
+    gpu.prefill(&b)?;
+    gpu.save()?;
+    go_on(&mut gpu)?;
+    gpu.restore()?;
+    let b_want = go_on(&mut gpu)?;
+
+    let t = std::time::Instant::now();
+    assert_eq!(gpu.resume(&with(&a, &[1]), &[])?, n);
+    eprintln!("switched conversations of {n} tokens in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    assert!(go_on(&mut gpu)? == from_snap, "a differs from its snapshot");
+    assert_eq!(gpu.resume(&with(&b, &[1]), &[])?, b.len());
+    assert!(go_on(&mut gpu)? == b_want, "b differs from its snapshot");
+    assert_eq!(gpu.resume(&with(&end, &[1]), &[])?, end.len());
+    assert_eq!(gpu.tokens(), end);
+    assert!(go_on(&mut gpu)? == from_end, "a differs from its end");
+    Ok(())
+}
+
 /// The GPU MTP block against the CPU one, its rows built by decode (f32, like the reference): the draft after p
 /// steps, then a 2-row draft after a 2-token verify. Rows built by prefill (f16 GEMMs) drift from those as much as
 /// the trunk's own logits do between prefill and decode (KL up to ~1e-2, the MoE routing flipping on near-ties),
-/// so they are only checked loosely.
+/// so they are only checked loosely. Only the draft vocabulary is compared (the other logits are -inf), as closely as
+/// the KV format allows: the CPU's KV is f32.
 #[test]
 fn qwen4_mtp_matches_cpu() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
@@ -406,13 +465,28 @@ fn qwen4_mtp_matches_cpu() -> anyhow::Result<()> {
     let gd = gpu.draft_logits();
     gpu.verify(&toks[p..p + 2])?;
     gpu.draft(&toks[p + 1..p + 3])?;
-    let (e1, e2) = (rel(&gd, &cl[p]), rel(&gpu.draft_logits(), &cl[p + 2]));
+    let scored = |a: &[f32], b: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let v: (Vec<_>, Vec<_>) = a.iter().zip(b).filter(|(x, _)| x.is_finite()).unzip();
+        assert!(!v.0.is_empty(), "no finite draft logits");
+        v
+    };
+    let err = |gpu: &[f32], cpu: &[f32]| {
+        let (g, c) = scored(gpu, cpu);
+        rel(&g, &c)
+    };
+    let (e1, e2) = (err(&gd, &cl[p]), err(&gpu.draft_logits(), &cl[p + 2]));
     gpu.reset()?;
     gpu.prefill(&toks[..p])?;
     gpu.draft(&toks[p..p + 1])?;
-    let k = kl(&gd, &gpu.draft_logits());
+    let (a, b) = scored(&gd, &gpu.draft_logits());
+    let k = kl(&a, &b);
     eprintln!("MTP vs CPU: rel {e1:.2e} (draft after steps), {e2:.2e} (2 rows after verify); prefill-built KL {k:.2e}");
-    assert!(e1 < 1e-3 && e2 < 1e-3 && k < 3e-2, "MTP logits differ");
+    let (e, kmax) = match kv().as_str() {
+        "f16" => (1e-3, 3e-2),
+        "q8" => (5e-2, 0.1),
+        _ => (0.15, 0.1),
+    };
+    assert!(e1 < e && e2 < e && k < kmax, "MTP logits differ");
     Ok(())
 }
 

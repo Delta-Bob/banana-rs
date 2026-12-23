@@ -13,6 +13,7 @@
 //!     Decode exactness gate for kernel changes (KV format: the first in KV_GATE, q8 without): prefill len - scored tokens, teacher-force the scored ones;
 //!     dump writes the true token's and the top 32 log-probabilities to file; cmp reports KL(file || now), top-1
 //!     agreement, both perplexities and the paired per-token NLL difference (mean, standard error, t).
+//! KV_GATE_RAM=1 keeps the n-gram table in RAM (as --ngram-ram).
 
 use anyhow::{Result, ensure};
 
@@ -32,6 +33,7 @@ fn argmax(x: &[f32]) -> usize {
 }
 
 fn load(model: &str, kv: &str) -> Result<engine::qwen4::Engine> {
+    engine::NGRAM_RAM.store(std::env::var_os("KV_GATE_RAM").is_some(), std::sync::atomic::Ordering::Relaxed);
     engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)
 }
 

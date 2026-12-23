@@ -1,0 +1,94 @@
+#version 460
+// q2r KV: the cold block (q4_kv.glsl) of workgroup y, counted from the block of pos = params[0], and its stream x, from
+// the 4 positions' records in the 4-bit ring. Nothing to do for blocks not complete after the n tokens at pos.
+// Each wave codes one band by a Viterbi search over the 32 trellis states, one to a lane.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "q4_kv.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t kc; uint64_t vc; uint64_t params; uint pg; uint n; } p;
+shared float band[4][256], cost[4][2][32], sc[4], lut[16];
+shared uint back[2048];   // per band [state][bits][8]: which predecessor won at each value
+shared uint words[4][24];
+void wave_sync() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+
+#define SEARCH(name, R) void name(uint b, uint bk, float inv) { \
+    uint lane = gl_SubgroupInvocationID, won[R]; \
+    float lv[1u << R]; \
+    [[unroll]] for (uint j = 0u; j < 1u << R; j++) lv[j] = KV_TCQ[KV_TAB(R) + (lane | j << 5)]; \
+    [[unroll]] for (uint e = 0u; e < R; e++) won[e] = 0u; \
+    cost[b][0][lane] = lane == 0u ? 0.0 : 1e9; \
+    wave_sync(); \
+    for (uint i = 0u; i < 256u; i++) { \
+        float x = band[b][i] * inv, best = 1e30; \
+        uint k = 0u; \
+        [[unroll]] for (uint j = 0u; j < 1u << R; j++) { \
+            float d = x - lv[j], c = cost[b][i & 1u][(lane | j << 5) >> R] + d * d; \
+            k = c < best ? j : k; \
+            best = min(best, c); \
+        } \
+        cost[b][~i & 1u][lane] = best; \
+        [[unroll]] for (uint e = 0u; e < R; e++) won[e] |= (k >> e & 1u) << (i & 31u); \
+        if ((i & 31u) == 31u) [[unroll]] for (uint e = 0u; e < R; e++) { back[bk + (lane * R + e) * 8u + (i >> 5)] = won[e]; won[e] = 0u; } \
+        wave_sync(); \
+    } \
+}
+SEARCH(search1, 1u)
+SEARCH(search2, 2u)
+SEARCH(search3, 3u)
+
+void main() {
+    uint t = gl_LocalInvocationID.x, b = gl_SubgroupID, lane = gl_SubgroupInvocationID, sm = gl_WorkGroupID.x;
+    uint pos = RwU32(p.params).v[0], block = pos / 4u + gl_WorkGroupID.y;
+    if (block * 4u + 4u > pos + p.n) return;
+    if (t < 16u) lut[t] = KV_LEVELS[t];
+    barrier();
+    [[unroll]] for (uint i = t; i < 256u; i += 128u) {
+        float x[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            RwU32 r = RwU32(p.vc + uint64_t((((block * 4u + j) & (KV_RING - 1u)) * 4u + sm) * KV_HOT) * 4ul);
+            x[j] = lut[r.v[4u + i / 8u] >> (4u * (i & 7u)) & 15u] * unpackHalf2x16(r.v[i / 64u] >> (16u * (i / 32u & 1u))).x;
+        }
+        float a = x[0] + x[1], c = x[2] + x[3], d = x[0] - x[1], e = x[2] - x[3];
+        band[0][i] = 0.5 * (a + c); band[1][i] = 0.5 * (a - c); band[2][i] = 0.5 * (d - e); band[3][i] = 0.5 * (d + e);
+    }
+    barrier();
+
+    uint R = KV_BITS[b], np = 1u << R, bk = (KV_AT[b] - 2u) * 32u, tab = KV_TAB(R);
+    float ss = 0.0;
+    [[unroll]] for (uint i = lane; i < 256u; i += 32u) ss += band[b][i] * band[b][i];
+    float rms = sqrt(subgroupAdd(ss) / 256.0), inv = rms > 0.0 ? 1.0 / rms : 0.0;
+    if (R == 3u) search3(b, bk, inv); else if (R == 2u) search2(b, bk, inv); else search1(b, bk, inv);
+    // the best path, from its end
+    float end = cost[b][0][lane], lo = subgroupMin(end);
+    uint s = subgroupMin(end == lo ? lane : 32u);
+    if (lane == 0u) {
+        uint w = 0u;
+        for (uint i = 255u; i < 256u; i--) {
+            uint j = 0u, o = (255u - i) * R, c = s & (np - 1u), at = bk + s * R * 8u + (i >> 5);
+            [[unroll]] for (uint e = 0u; e < 3u; e++) if (e < R) j |= (back[at + 8u * e] >> (i & 31u) & 1u) << e;
+            w |= c << (o & 31u);
+            if ((o & 31u) + R >= 32u) {
+                words[b][o >> 5] = w;
+                w = (o & 31u) + R > 32u ? c >> (32u - (o & 31u)) : 0u;
+            }
+            s = (s | j << 5) >> R;
+        }
+    }
+    barrier();
+    // the scale: least squares for these codes
+    float xl = 0.0, ll = 0.0;
+    [[unroll]] for (uint i = lane; i < 256u; i += 32u) {
+        uint o = (255u - i) * R, z = words[b][o >> 5] >> (o & 31u);
+        if ((o & 31u) != 0u && (o >> 5) + 1u < 8u * R) z |= words[b][(o >> 5) + 1u] << (32u - (o & 31u));
+        float l = KV_TCQ[tab + (z & (32u * np - 1u))];
+        xl += band[b][i] * l;
+        ll += l * l;
+    }
+    xl = subgroupAdd(xl); ll = subgroupAdd(ll);
+    if (lane == 0u) sc[b] = ll > 0.0 ? xl / ll : 0.0;
+    barrier();
+    RwU32 r = RwU32(kv_cold(p.kc, p.pg, block, sm));
+    if (t < 2u) r.v[t] = pack16(sc[2u * t], sc[2u * t + 1u]);
+    if (lane < 8u * R) r.v[KV_AT[b] + lane] = words[b][lane];
+}

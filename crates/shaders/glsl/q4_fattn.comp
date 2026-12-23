@@ -1,5 +1,5 @@
 #version 460
-// Qwen4 prefill attention on the matrix units (q4r KV; q4_pattn does the other formats): workgroup = (KV head x, token
+// Qwen4 prefill attention on the matrix units (q4r and q2r KV; q4_pattn does the other formats): workgroup = (KV head x, token
 // z), its 8 query heads the first 8 rows of the 16 x 16 tiles. Cells and output as in q4_pattn (one split), 16 cells at a
 // time: wave 0 stages their K, wave 1 their V; then each wave has half of the 256 dimensions: its part of S = Q K^T
 // (summed over both through shared memory), the online softmax (log2 domain) in registers, and O += P V for its half.
@@ -11,13 +11,18 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
+#include "q4_kv.glsl"
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint KVF = 2u;
+const bool Q2 = KVF == 3u;
 layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint kvf; } p;
 
 // in uvec4 (8 halves): K tile [16][33], V tile [16][33], and per wave P [16][3]
 const uint TS = 33u, VS = 16u * TS, PS = 2u * VS;
 shared uvec4 sh[PS + 2u * 48u];
 shared uint lut[256];         // two levels as halves, by byte
+shared float16_t tcq[Q2 ? 448 : 1];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Two { uvec2 v; };
 shared float sp[2][128];      // a wave's part of S, rows 0 .. 7
 #define MUSE_STAGE sh
 #include "muse.glsl"
@@ -25,16 +30,16 @@ shared float sp[2][128];      // a wave's part of S, rows 0 .. 7
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-const uint REC = 144u;
 
 void main() {
     uint kvh = gl_WorkGroupID.x, tok = gl_WorkGroupID.z, tid = gl_LocalInvocationID.x;
     uint w = gl_SubgroupID, lane = gl_SubgroupInvocationID, col = lane & 15u;
     bool top8 = lane < 16u;   // holds rows 0 .. 7
-    uint pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
+    uint pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u, hot = RwU32(p.params).v[2];
     bool dense = nv <= p.top;
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
     [[unroll]] for (uint i = tid; i < 256u; i += 64u) lut[i] = pack16(KV_LEVELS[i & 15u], KV_LEVELS[i >> 4]);
+    if (Q2) [[unroll]] for (uint i = tid; i < 448u; i += 64u) tcq[i] = float16_t(KV_TCQ[i]);
 
     // Q: this wave's 128 dimensions of the 8 heads (scaled to log2), the other 8 rows zero
     MA qa[8];
@@ -57,29 +62,61 @@ void main() {
     float m[8], l[8];
     [[unroll]] for (uint i = 0u; i < 8u; i++) { m[i] = -1e30; l[i] = 0.0; }
     RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
-    uint64_t base = w == 0u ? p.kc : p.vc;
-    uint pb = PS + 48u * w;
+    uint pb = PS + 48u * w, sm = 2u * w + kvh;
 
-    // a lane stages word `lane` (8 dimensions) of all 16 cells: the codes and the scale of their 32
-    uint code[16], scl[16];
+    // a lane stages word `lane` (8 dimensions) of all 16 cells, 4 blocks: a ring block's codes and scales by cell, a cold
+    // one's by band
+    uvec2 code[16];   // a cold band's bits can straddle two words; loads are used a tile later, so none is waited for
+    uint scl[16];
+    bool cold[4];
 #define FETCH(t) [[unroll]] for (uint b = 0u; b < 4u; b++) { \
         uint i = 16u * (t) + 4u * b, c0 = dense ? i : i < p.top * 4u ? sel.v[i >> 2] * 4u : 4u * nv + i - p.top * 4u; \
         c0 = min(c0, pos); \
-        uint64_t a = base + uint64_t(c0 >> 10) * (uint64_t(p.pg) << 16) + uint64_t(((c0 & 1023u) * 2u + kvh) * REC); \
+        cold[b] = Q2 && c0 < hot; \
+        uint64_t cb = kv_cold(p.kc, p.pg, c0 >> 2, sm); \
         [[unroll]] for (uint e = 0u; e < 4u; e++) { \
-            RwU32 rec = RwU32(a + uint64_t(min(e, pos - c0) * 2u * REC)); \
-            code[4u * b + e] = rec.v[4u + lane]; scl[4u * b + e] = rec.v[lane >> 3]; \
+            uint ce = c0 + min(e, pos - c0); \
+            uint64_t r = Q2 ? p.vc + uint64_t(((ce & (KV_RING - 1u)) * 4u + sm) * KV_HOT) * 4ul \
+                : (w == 0u ? p.kc : p.vc) + uint64_t(ce >> 10) * (uint64_t(p.pg) << 12) + uint64_t(((ce & 1023u) * 2u + kvh) * KV_HOT) * 4ul; \
+            uint64_t ac = r + uint64_t(4u + lane) * 4ul, as = r + uint64_t(lane >> 3) * 4ul; \
+            if (Q2) { \
+                ac = cold[b] ? cb + uint64_t(KV_AT[e] + (KV_BITS[e] * (31u - lane) >> 2)) * 4ul : ac; \
+                as = cold[b] ? cb + uint64_t(e >> 1) * 4ul : as; \
+                code[4u * b + e] = Two(ac).v; \
+            } else code[4u * b + e].x = RwU32(ac).v[0]; \
+            scl[4u * b + e] = RwU32(as).v[0]; \
         } }
     FETCH(0u)
     uint nt = (ncell + 15u) >> 4, sh16 = 16u * ((lane >> 2) & 1u);
     for (uint t = 0u; t < nt; t++) {
         barrier();
-        [[unroll]] for (uint r = 0u; r < 16u; r++) {
-            uint x = code[r];
-            f16vec2 s = f16vec2(unpackFloat2x16(scl[r] >> sh16).x);
-            sh[w * VS + r * TS + lane] = uvec4(
-                packFloat2x16(unpackFloat2x16(lut[x & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[(x >> 8) & 255u]) * s),
-                packFloat2x16(unpackFloat2x16(lut[(x >> 16) & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[x >> 24]) * s));
+        [[unroll]] for (uint b = 0u; b < 4u; b++) {
+            uvec4 o4[4];
+            if (Q2 && cold[b]) {
+                f16vec2 y[4][4];
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                    uint R = KV_BITS[e], o = R * (31u - lane), n = 8u * (o & 3u);
+                    uvec2 c = code[4u * b + e];
+                    uint x = c.x >> n | (n != 0u && (o >> 2) + 1u < 8u * R ? c.y << (32u - n) : 0u);
+                    f16vec2 s = f16vec2(unpackFloat2x16(scl[4u * b + e] >> (16u * (e & 1u))).x * 0.5hf);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint i0 = KV_WIN(x, e, 2u * j), i1 = KV_WIN(x, e, 2u * j + 1u);
+                        y[e][j] = s * f16vec2(tcq[i0], tcq[i1]);
+                    }
+                }
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    f16vec2 a = y[0][k] + y[1][k], c = y[2][k] + y[3][k], d = y[0][k] - y[1][k], f = y[2][k] - y[3][k];
+                    o4[0][k] = packFloat2x16(a + c); o4[1][k] = packFloat2x16(a - c);
+                    o4[2][k] = packFloat2x16(d - f); o4[3][k] = packFloat2x16(d + f);
+                }
+            } else [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                uint x = code[4u * b + e].x;
+                f16vec2 s = f16vec2(unpackFloat2x16(scl[4u * b + e] >> sh16).x);
+                o4[e] = uvec4(
+                    packFloat2x16(unpackFloat2x16(lut[x & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[(x >> 8) & 255u]) * s),
+                    packFloat2x16(unpackFloat2x16(lut[(x >> 16) & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[x >> 24]) * s));
+            }
+            [[unroll]] for (uint e = 0u; e < 4u; e++) sh[w * VS + (4u * b + e) * TS + lane] = o4[e];
         }
         if (t + 1u < nt) FETCH(t + 1u)
         barrier();

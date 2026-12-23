@@ -54,7 +54,7 @@ cargo build --release
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | context in tokens |
-| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8` or `q4r` |
+| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or, for Qwen4, `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |

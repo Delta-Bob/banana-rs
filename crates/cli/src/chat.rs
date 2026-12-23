@@ -110,20 +110,11 @@ impl Engine {
             Engine::Muse(_) => unreachable!("Qwen4-only engine path"),
         }
     }
-    fn tokens(&self) -> &[u32] {
-        match self { Engine::Qwen4(e) => e.tokens(), Engine::Muse(e) => e.tokens() }
-    }
-    fn reset(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.reset(), Engine::Muse(e) => e.reset() }
+    fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
+        match self { Engine::Qwen4(e) => e.resume(ids, images), Engine::Muse(e) => e.resume(ids, images) }
     }
     fn save(&mut self) -> Result<()> {
         match self { Engine::Qwen4(e) => e.save(), Engine::Muse(e) => e.save() }
-    }
-    fn saved(&self) -> Option<usize> {
-        match self { Engine::Qwen4(e) => e.saved(), Engine::Muse(e) => e.saved() }
-    }
-    fn restore(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.restore(), Engine::Muse(e) => e.restore() }
     }
     fn room(&self) -> usize {
         match self { Engine::Qwen4(e) => e.room(), Engine::Muse(e) => e.room() }
@@ -157,7 +148,7 @@ impl Engine {
         self.qwen4_mut().draft_history(tokens)
     }
     fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.add_image(start, nx, ny, emb), Engine::Muse(e) => e.add_image(key, start, nx, ny, emb) }
+        match self { Engine::Qwen4(e) => e.add_image(key, start, nx, ny, emb), Engine::Muse(e) => e.add_image(key, start, nx, ny, emb) }
     }
     fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
         match (self, v) {
@@ -187,8 +178,6 @@ pub struct Model {
     /// The days conversations started on, the latest last: Muse's prompt begins with the date, and a conversation that
     /// runs past midnight must keep its own to stay cached.
     dates: Vec<String>,
-    /// (first slot, content hash) of the images in the engine (Qwen4; Muse's engine keeps them)
-    imgs: Vec<(usize, u64)>,
 }
 
 /// An image ready for the encoder: RGB at its target size.
@@ -318,7 +307,7 @@ impl Model {
             }
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new(), imgs: Vec::new() })
+        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new() })
     }
 
     /// Maps API reasoning-effort names to the value the model's chat template accepts.
@@ -410,7 +399,7 @@ impl Model {
         let t0 = Instant::now();
         let imgs = g.images.iter().map(|b| load_img(b, self.arch)).collect::<Result<Vec<_>>>()?;
         let sizes: Vec<_> = imgs.iter().map(|img| (img.w / self.arch.cell(), img.h / self.arch.cell())).collect();
-        let (ids, placed, thinking, from) = if let Engine::Muse(_) = &self.e {
+        let (ids, placed, thinking, keys) = if let Engine::Muse(_) = &self.e {
             let today = text::strftime_now("%Y-%m-%d");
             if self.dates.last() != Some(&today) {
                 self.dates.push(today);
@@ -427,38 +416,18 @@ impl Model {
                 }
             }
             let (_, ids, placed, thinking, keys) = best.unwrap();
-            let Engine::Muse(e) = &mut self.e else { unreachable!() };
-            let from = e.resume(&ids, &keys)?;
-            (ids, placed, thinking, from)
+            (ids, placed, thinking, keys)
         } else {
             let (ids, placed, thinking) = self.prompt(g, &sizes, None)?;
-            // prompt cache: continue the engine's tokens, or restore the snapshot taken one token before the last
-            // prompt's end, or start over; images in the reused part must be the same
-            let have = self.e.tokens();
-            let mut common = have.iter().zip(&ids).take_while(|(a, b)| a == b).count();
-            for &(s, key) in &self.imgs {
-                if s < common && !placed.iter().any(|&(ps, k, _, _)| ps == s && imgs[k].key == key) {
-                    common = common.min(s);
-                }
-            }
-            let from = if common == have.len() && common < ids.len() {
-                common
-            } else if let Some(p) = self.e.saved().filter(|&p| p <= common && p < ids.len()) {
-                self.e.restore()?;
-                p
-            } else {
-                self.e.reset()?;
-                0
-            };
-            (ids, placed, thinking, from)
+            let keys = placed.iter().map(|p| (p.0, imgs[p.1].key)).collect();
+            (ids, placed, thinking, keys)
         };
-        self.imgs.retain(|&(s, _)| s < from);
+        let from = self.e.resume(&ids, &keys)?;
         for &(s, k, nx, ny) in placed.iter().filter(|p| p.0 >= from) {
             let im = &imgs[k];
             let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &im.rgb, im.w, im.h)?;
             ensure!((enx, eny) == (nx, ny), "image grid");
             self.e.add_image(im.key, s, nx, ny, emb)?;
-            self.imgs.push((s, im.key));
         }
         let n = ids.len();
         if from < n - 1 {

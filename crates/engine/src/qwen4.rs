@@ -21,6 +21,7 @@ use vk::{Buffer, Cmd, Context, HostEvent, Mem, Pipeline, PipelineOptions, Push, 
 use super::{Arena, Pack, Rec, cache, ty_id};
 
 mod cold;
+mod park;
 mod ple_cache;
 pub mod vision;
 
@@ -45,16 +46,23 @@ const SINGLE_CHUNK: usize = 15872; // whole GEMM tiles, under IK_RING
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
 /// [KV_PAGE][2 heads] records of 512 bytes (f16), 272 (q8_0) or 144 (q4r), then the pooled keys (512
-/// bytes per block of 4).
+/// bytes per block of 4); with q2r blocks of 4 positions, KV_BLOCK bytes each (q4_kv.glsl).
 const KV_PAGE: usize = 1024;
 /// KV formats (QWEN4_KV): f16, q8_0 (the default: 8 f16 scales, one per 32 values, then 256 int8 per head), or
-/// 4-bit Gaussian levels with an f16 scale per 32 values (q4r); all but f16 Hadamard-rotated
+/// 4-bit Gaussian levels with an f16 scale per 32 values (q4r), or about 2 bits a value, the newest IK_RING
+/// positions also as q4r (q2r: q4_kv.glsl); all but f16 Hadamard-rotated
 const KV_F16: u32 = 0;
 const KV_Q8: u32 = 1;
 const KV_Q4R: u32 = 2;
+const KV_Q2R: u32 = 3;
+const KV_BLOCK: usize = 1128;
+/// f32s of a position in the 4-bit ring
+const KV_HOT: usize = 144;
 /// Positions in the ring of raw indexer keys (q4_attn_prep: a block's pooling reads its 4; a chunk writes all of
-/// its own first).
+/// its own first), and in q2r's 4-bit KV ring.
 const IK_RING: usize = 16384;
+/// Positions of the 4-bit ring a snapshot keeps: the block of the MTP block's earliest next row (NT - 1 back)
+const KV_TAIL: usize = 3 + NT - 1;
 /// Layers per prefill command buffer (each stays well under the GPU job timeout).
 const LAYERS_PER_CMD: usize = 4;
 /// K splits of the prefill hc_down GEMM (k = 8192 but only 260 columns: too few workgroups unsplit).
@@ -210,6 +218,7 @@ pub struct Pipes {
     topk: Pipeline,
     delta: Pipeline,
     attn_prep: Pipeline,
+    cold_kv: Pipeline,
     decode_score: Vec<Pipeline>,
     iscore: Pipeline,
     pattn: Pipeline,
@@ -234,6 +243,8 @@ fn embed(imgs: &[Image], tok_embd: &Tensor, s: usize, tok: u32, x: &mut [f32]) {
 
 /// An image in the context: embeddings [nx * ny][D] for slots start ..
 struct Image {
+    /// Identifies its content.
+    key: u64,
     start: usize,
     nx: usize,
     ny: usize,
@@ -347,8 +358,12 @@ pub struct Engine {
     /// Prompt snapshot: the committed recurrent state, live indexer tails, and the trunk's last streams.
     snap: Buffer,
     snap_fixed: Vec<(u64, u64, u64)>, // (live offset, snapshot offset, bytes)
-    snap_keys: Vec<(u64, u64, usize)>, // (live ring offset, snapshot offset, tail rows)
+    snap_keys: Vec<(u64, u64, usize, usize)>, // (live ring offset, snapshot offset, tail rows, f32s a row)
+    /// first position the 4-bit KV ring still holds (a multiple of 4; the shaders' params[2])
+    kv_hot: usize,
     snap_at: Option<usize>,
+    /// other conversations, the most recent last
+    parked: Vec<park::Parked>,
     /// bytes of one KV page (KV_PAGE positions of every attention layer; the buffer is the cache's)
     kv_page: u64,
     io: Buffer,
@@ -456,7 +471,8 @@ impl Engine {
             "f16" => KV_F16,
             "q8" => KV_Q8,
             "q4r" => KV_Q4R,
-            v => anyhow::bail!("KV format {v}: f16, q8 or q4r"),
+            "q2r" => KV_Q2R,
+            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q2r"),
         };
         let pipes = pipelines(&ctx, kvf)?;
 
@@ -644,12 +660,16 @@ impl Engine {
                     // save() settles a rollback first. A checkpoint is overwritten before its next use.
                     *ck = st.f32s((NT - 1) * 32 * 128 * 128);
                 }
-                MixA::Attn { ikc, .. } => {
+                MixA::Attn { ikc, vc, .. } => {
                     *ikc = st.f32s(IK_RING * 128);
                     // Pooling reads the three preceding keys. The next MTP update can start up to NT-1
                     // positions earlier than the trunk, when it catches up after a wide verify.
                     let tail = if i < n_layers { 3 } else { 3 + NT - 1 };
-                    snap_keys.push((*ikc, saved.f32s(tail * 128), tail));
+                    snap_keys.push((*ikc, saved.f32s(tail * 128), tail, 128));
+                    if kvf == KV_Q2R {
+                        *vc = st.f32s(IK_RING * KV_HOT);
+                        snap_keys.push((*vc, saved.f32s(KV_TAIL * KV_HOT), KV_TAIL, KV_HOT));
+                    }
                 }
             }
         }
@@ -695,26 +715,33 @@ impl Engine {
                     *state += sb;
                     *ck += sb;
                 }
-                MixA::Attn { ikc, .. } => *ikc += sb,
+                MixA::Attn { ikc, vc, .. } => {
+                    *ikc += sb;
+                    *vc += sb; // the 4-bit ring (q2r; set below otherwise)
+                }
             }
         }
         let ple_ring = sb + ple_ring;
 
         // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (QWEN4_KV format) and
-        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 otherwise); the pages past the context in use
+        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 with f16 and q8), or q2r blocks; the pages past the context in use
         // lend their VRAM to the expert cache. Never cleared: every position is written before it is read.
-        let rec = [512, 272, 144][kvf as usize];
-        let key_bytes = if kvf == KV_Q4R { 256 } else { 512 };
+        let rec = [512, 272, 144, 0][kvf as usize];
+        let key_bytes = [512, 512, 256, KV_BLOCK][kvf as usize];
         let kv_layer = KV_PAGE * 4 * rec + KV_PAGE / 4 * key_bytes;
         let n_attn = layers.iter().filter(|l| matches!(l.mix, MixA::Attn { .. })).count();
-        let kv_page = (n_attn * kv_layer) as u64;
+        let kv_page = (n_attn * kv_layer).next_multiple_of(4096) as u64;
         let kv = Buffer::new(&ctx, kv_page * max_ctx.div_ceil(KV_PAGE) as u64, Mem::Device)?;
         let mut ai = 0;
         for l in layers.iter_mut() {
             if let MixA::Attn { kc, vc, pooled, .. } = &mut l.mix {
                 *kc = kv.addr + (ai * kv_layer) as u64;
-                *vc = *kc + (KV_PAGE * 2 * rec) as u64;
-                *pooled = *vc + (KV_PAGE * 2 * rec) as u64;
+                if kvf == KV_Q2R {
+                    *pooled = *kc + 264 * 4; // in each block, after K and V
+                } else {
+                    *vc = *kc + (KV_PAGE * 2 * rec) as u64;
+                    *pooled = *vc + (KV_PAGE * 2 * rec) as u64;
+                }
                 ai += 1;
             }
         }
@@ -723,7 +750,7 @@ impl Engine {
         // embeddings f32 [NT][D] | at 256 + 4 NT D: PLE rows f32 [NT][16 x 128] | at 256 + 8 NT D: the MTP rows'
         // embeddings f32 [NT][D]]
         let io = Buffer::new(&ctx, (256 + 12 * D * NT) as u64, Mem::Upload)?;
-        let default_chunk = if kvf == KV_Q4R { SINGLE_CHUNK } else { CHUNK };
+        let default_chunk = if kvf >= KV_Q4R { SINGLE_CHUNK } else { CHUNK };
         let requested_chunk = std::env::var("QWEN4_CHUNK").ok().map(|v| v.parse::<usize>()).transpose()?;
         let chunk = requested_chunk.unwrap_or(default_chunk);
         ensure!(chunk + 3 <= IK_RING, "prefill chunk over {} tokens", IK_RING - 3);
@@ -951,7 +978,7 @@ impl Engine {
             debug: debug.as_ref().map(|b| b.addr),
             proutes: proutes.as_ref().map(|b| b.addr),
             max_ctx,
-            pg: (kv_page / 65536) as u32,
+            pg: (kv_page / 4096) as u32,
             kvf,
             skip,
         };
@@ -984,7 +1011,9 @@ impl Engine {
             snap,
             snap_fixed,
             snap_keys,
+            kv_hot: 0,
             snap_at: None,
+            parked: Vec::new(),
             kv_page,
             io,
             pio,
@@ -1039,6 +1068,7 @@ impl Engine {
         c.end()?;
         c.submit_wait()?;
         self.pos = 0;
+        self.kv_hot = 0;
         self.last_nt = 1;
         self.from = 0;
         self.tokens.clear();
@@ -1046,6 +1076,9 @@ impl Engine {
         self.snap_at = None;
         self.routes_seen.clear();
         self.pre = None;
+        if let Some(d) = &mut self.dvocab {
+            d.seen = 0;
+        }
         Ok(())
     }
 
@@ -1073,6 +1106,8 @@ impl Engine {
         let at = self.snap_at.ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
         self.state_copy(at, false)?;
         self.pos = at;
+        // the ring may have moved on: older positions are read from their 2-bit blocks
+        self.kv_hot = self.kv_hot.min(at.saturating_sub(NT - 1) & !3);
         self.from = 0;
         self.pre = None;
         self.tokens.truncate(at);
@@ -1093,10 +1128,10 @@ impl Engine {
         for &(live, snap, bytes) in &self.snap_fixed {
             copy(live, snap, bytes);
         }
-        for &(live, snap, tail) in &self.snap_keys {
+        for &(live, snap, tail, w) in &self.snap_keys {
             let start = pos.saturating_sub(tail);
             for (i, t) in (start..pos).enumerate() {
-                copy(live + ((t % IK_RING) * 128 * 4) as u64, snap + (i * 128 * 4) as u64, 128 * 4);
+                copy(live + ((t % IK_RING) * w * 4) as u64, snap + (i * w * 4) as u64, w as u64 * 4);
             }
         }
         c.host_barrier().end()?;
@@ -1107,7 +1142,8 @@ impl Engine {
     /// while the GPU already runs layer 0); returns whether slot 0 was all there already (`pre`).
     fn upload(&mut self, toks: &[u32]) -> bool {
         let pos0 = self.pos;
-        self.io.write(0, &[pos0 as u32, self.from]);
+        let hot = self.hot(pos0 + toks.len());
+        self.io.write(0, &[pos0 as u32, self.from, hot]);
         let pre = self.pre == Some((pos0, toks[0]));
         for (t, &tok) in toks.iter().enumerate().skip(pre as usize) {
             self.embed_slot(t, tok);
@@ -1140,10 +1176,10 @@ impl Engine {
     /// Places image embeddings `emb` [nx * ny][D] (row-major merged patches, from `Engine::encode_image`) at slots
     /// start ..: the tokens run there must be the image's placeholders (their id also feeds PLE). M-RoPE gives them
     /// (time, height, width) = (p, p + y, p + x), p the image's rope position, and moves the following text on by
-    /// max(nx, ny) instead of nx ny.
-    pub fn add_image(&mut self, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
+    /// max(nx, ny) instead of nx ny. `key` identifies the image's content.
+    pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(emb.len() == nx * ny * D && start >= self.pos && self.imgs.last().is_none_or(|i| i.start + i.nx * i.ny <= start), "bad image placement");
-        self.imgs.push(Image { start, nx, ny, emb });
+        self.imgs.push(Image { key, start, nx, ny, emb });
         Ok(())
     }
 
@@ -1285,6 +1321,12 @@ impl Engine {
         self.from = (self.last_nt - n) as u32;
     }
 
+    /// The first position to read from the 4-bit KV ring once positions up to `end` are written.
+    fn hot(&mut self, end: usize) -> u32 {
+        self.kv_hot = self.kv_hot.max(end.saturating_sub(IK_RING).next_multiple_of(4));
+        self.kv_hot as u32
+    }
+
     /// KV bytes positions 0 .. n take (whole pages).
     fn kv_bytes(&self, n: usize) -> u64 {
         n.min(self.max_ctx).div_ceil(KV_PAGE) as u64 * self.kv_page
@@ -1322,7 +1364,8 @@ impl Engine {
     fn update_draft(&mut self, toks: &[u32], output: bool) -> Result<()> {
         let nt = toks.len();
         ensure!(self.has_mtp() && (1..=NT).contains(&nt), "no MTP block, or not 1 to {NT} rows");
-        self.io.write(128, &[(self.pos + 1 - nt) as u32]);
+        let hot = self.hot(self.pos + 1);
+        self.io.write(128, &[(self.pos + 1 - nt) as u32, 0, hot]);
         self.put_rpos(self.pos + 1 - nt, nt);
         let mut x = vec![0f32; D * nt];
         for (x, &t) in x.chunks_exact_mut(D).zip(toks) {
@@ -1537,7 +1580,8 @@ impl Engine {
     fn upload_chunk(&mut self, tokens: &[u32], prepared: &[f32]) {
         let pos0 = self.tokens.len();
         let n = tokens.len();
-        self.pio.write(0, &[pos0 as u32]);
+        let hot = self.hot(pos0 + n);
+        self.pio.write(0, &[pos0 as u32, 0, hot]);
         if prepared.is_empty() {
             // SAFETY: pio has 2 * D floats per token beyond the header and no
             // submitted command is reading this region until upload completes.
@@ -1665,7 +1709,8 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
         copy: p("copy", shaders::COPY)?,
         topk: p("q4_topk", shaders::Q4_TOPK)?,
         delta: p("q4_delta", shaders::Q4_DELTA)?,
-        attn_prep: p("q4_attn_prep", shaders::Q4_ATTN_PREP)?,
+        attn_prep: p("q4_attn_prep", if kvf == KV_Q2R { shaders::Q2_ATTN_PREP } else { shaders::Q4_ATTN_PREP })?,
+        cold_kv: p("q4_cold", shaders::Q4_COLD)?,
         decode_score: (1..=NT).map(|count| {
             let mut options = opts(8, 0);
             options.spec[2] = count as u32;
@@ -1673,7 +1718,7 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
             Pipeline::new(ctx, "q4_score_decode", shaders::Q4_SCORE, &options)
         }).collect::<Result<_>>()?,
         iscore: Pipeline::new(ctx, "q4_iscore", shaders::Q4_ISCORE, &opts(kvf, 0))?,
-        pattn: if kvf == KV_Q4R { p("q4_fattn", shaders::Q4_FATTN)? } else { Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))? },
+        pattn: if kvf >= KV_Q4R { Pipeline::new(ctx, "q4_fattn", shaders::Q4_FATTN, &opts(kvf, 0))? } else { Pipeline::new(ctx, "q4_pattn", shaders::Q4_PATTN, &opts(kvf, 0))? },
         pselect: p("q4_pselect", shaders::Q4_PSELECT)?,
         pselect16: Pipeline::new(ctx, "q4_pselect", shaders::Q4_PSELECT, &opts(1, 0))?,
         vit: p("vit", shaders::VIT)?,
@@ -1716,9 +1761,9 @@ struct Graph {
     /// QWEN4_DEBUG: the routes of prefill tokens at positions below PROUTES, [layer][PROUTES][8]
     proutes: Option<u64>,
     max_ctx: usize,
-    /// KV page stride (KV_PAGE positions of every attention layer) in 64 KiB units
+    /// KV page stride (KV_PAGE positions of every attention layer) in 4 KiB units
     pg: u32,
-    /// KV format (KV_F16, KV_Q8, KV_Q4R)
+    /// KV format (KV_F16, KV_Q8, KV_Q4R, KV_Q2R)
     kvf: u32,
     /// with cold experts: the predicate every decode dispatch is conditional on (`cold.rs`)
     skip: Option<Arc<Buffer>>,
@@ -1894,6 +1939,8 @@ impl Graph {
         }
         if let Some((h, out)) = &self.head {
             self.hc_mix(&r, nt, h);
+            // alongside the output head: no read needs these blocks before they leave the 4-bit ring
+            self.layers[..self.n_trunk].iter().for_each(|l| self.cold_kv(&r, l, io, nt));
             self.mv(&r, nt, "output", OUTPUT | BATCHED, out, s.x, self.logits, [self.amax, s.apart, self.zeros, s.ctr + 4], [0, 0]);
         }
         if self.skip.is_some() {
@@ -1915,6 +1962,7 @@ impl Graph {
         gemm_rows(&r, None, "eh_proj", &m.eh, s.proj, s.res, D, 0, 4 * nt);
         self.ablate(&r, s.res, nt);
         self.decode_layer(&r, nt, &self.layers[self.n_trunk], io + 128, 0, None, !output, false);
+        self.cold_kv(&r, &self.layers[self.n_trunk], io + 128, nt);
         if output {
             self.hc_mix(&r, nt, &m.head);
             let out = self.dhead.as_ref().unwrap_or(&self.head.as_ref().expect("output head").1);
@@ -1923,6 +1971,14 @@ impl Graph {
         }
         cmd.host_barrier().end()?;
         Ok(())
+    }
+
+    /// q2r: writes the 2-bit blocks that the n tokens at `params`' position complete in layer `l`. No barrier after.
+    fn cold_kv(&self, r: &Rec<'_, Pipes>, l: &LayerA, params: u64, n: usize) {
+        if let (KV_Q2R, MixA::Attn { kc, vc, .. }) = (self.kvf, &l.mix) {
+            let push = Push::new().u64(*kc).u64(*vc).u64(params).u32(self.pg).u32(n as u32);
+            r.go("cold_kv", &r.p.cold_kv, [4, (n as u32 + 2) / 4 + 1, 1], push, false);
+        }
     }
 
     /// Decode: one layer over the nt tokens' residual streams s.res (positions from `params`; `routes`: where
@@ -2147,6 +2203,7 @@ impl Graph {
                 let push = push.u64(*ikc).u64(*pooled).u64(params).u64(self.rpos).f32(eps).f32(ts);
                 r.go("attn_prep", &p.attn_prep, [23, t32, 1], push.clone().u32(1).u32(self.pg).u32(self.kvf), true);
                 r.go("attn_prep", &p.attn_prep, [1, t32, 1], push.u32(2).u32(self.pg).u32(self.kvf), true);
+                self.cold_kv(r, l, params, tn);
                 if li.is_none() {
                     // The next draft consumes this layer's K, V, raw and pooled index
                     // keys, all of which are now complete. The logits and the streams
