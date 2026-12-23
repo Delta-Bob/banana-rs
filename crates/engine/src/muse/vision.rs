@@ -10,9 +10,11 @@ use anyhow::{Context as _, Result, ensure};
 use model::ggml::{GgmlType, to_f32};
 use model::gguf::{Gguf, Tensor};
 use rayon::prelude::*;
-use vk::{Buffer, Mem, Push};
+use vk::{Buffer, Mem};
 
 use super::Engine;
+use crate::lin::{Input, Lin};
+use crate::vit::{HEADS, Put, Shape, Tile, as_bytes, f16_bits};
 
 /// 28-pixel (14-pixel patches, 2x2 merge) merged-token cell size.
 pub const CELL: usize = 28;
@@ -23,7 +25,8 @@ const PATCH: usize = 14;
 const PATCH_K: usize = 3 * PATCH * PATCH; // 588 input weights per patch
 const PATCH_KPAD: usize = 608; // next multiple of 32 for the dense GEMM
 const E: usize = 1536;
-const HEADS: usize = 16;
+pub(super) const SHAPE: Shape = Shape { e: E, erf: true, adjacent: true };
+const HD: usize = E / HEADS;
 const FF: usize = 8960;
 const SIDE: usize = 32;
 const OUT_DIM: usize = 6656;
@@ -39,8 +42,9 @@ const VATTN: usize = MAX_PATCHES * E * 2;
 const VY: usize = 256 * FF * 4;
 const VA16: usize = 256 * FF * 2;
 const VPOS: usize = MAX_PATCHES * E * 4;
+const VROPE: usize = MAX_PATCHES * HD / 2 * 8;
 /// Bytes of scratch the vision encoder needs (reuses the text engine's scratch buffer).
-pub const SCRATCH_BYTES: usize = VX + VQKV + VATTN + VY + VA16 + VPOS + STAGE;
+pub const SCRATCH_BYTES: usize = VX + VQKV + VATTN + VY + VA16 + VPOS + VROPE + STAGE;
 
 const OX: u64 = 0;
 const OQKV: u64 = OX as u64 + VX as u64;
@@ -48,7 +52,8 @@ const OATTN: u64 = OQKV + VQKV as u64;
 const OY: u64 = OATTN + VATTN as u64;
 const OA16: u64 = OY + VY as u64;
 const OPOS: u64 = OA16 + VA16 as u64;
-const OSTAGE: u64 = OPOS + VPOS as u64;
+const OROPE: u64 = OPOS + VPOS as u64;
+const OSTAGE: u64 = OROPE + VROPE as u64;
 
 pub struct Vision {
     g: Gguf,
@@ -238,49 +243,6 @@ fn axis_taps(i: usize, size: usize, side: usize) -> [(usize, f32); 2] {
     ]
 }
 
-/// f32 -> f16 bits, round to nearest even (normal range; smaller magnitudes flush to zero)
-fn f16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    let (sign, a) = (((b >> 16) & 0x8000) as u16, b & 0x7fff_ffff);
-    if a < 0x3880_0000 {
-        return sign;
-    }
-    let r = a + 0x0fff + ((a >> 13) & 1);
-    sign | ((r >> 13) - (112 << 10)) as u16
-}
-
-fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
-    // SAFETY: plain numbers, viewed as their bytes
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
-}
-
-/// Writes aligned tensor data into a host slot at `hoff`, returning device addresses relative to `dst`.
-struct Put<'a> {
-    host: &'a Buffer,
-    hoff: usize,
-    off: usize,
-}
-
-impl<'a> Put<'a> {
-    fn new(host: &'a Buffer, hoff: usize, _dst: u64) -> Self {
-        Self { host, hoff, off: 0 }
-    }
-    fn bytes(&mut self, d: &[u8]) -> u64 {
-        let at = self.off;
-        let n = (d.len() + 255) & !255;
-        assert!(self.hoff + at + d.len() <= self.host.size as usize, "vision host slot overflow");
-        self.host.write(self.hoff + at, d);
-        self.off += n;
-        at as u64
-    }
-    fn f32s(&mut self, v: &[f32]) -> u64 {
-        self.bytes(as_bytes(v))
-    }
-    fn tensor(&mut self, t: &Tensor) -> u64 {
-        self.bytes(t.data)
-    }
-}
-
 impl Engine {
     /// Encode an RGB image into merged vision embeddings [nx*ny][dim] (rows in raster merged-token order).
     pub fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
@@ -288,116 +250,101 @@ impl Engine {
         let n_out = n / 4;
         self.scratch.ensure_resident(SCRATCH_BYTES as u64)?;
         let base = self.scratch_base;
-        let (ax, aqkv, aattn, ay, aa16, apos, astage) = (
-            base + OX, base + OQKV, base + OATTN, base + OY, base + OA16, base + OPOS, base + OSTAGE,
+        let (ax, aqkv, aattn, ay, aa16, apos, arope, astage) = (
+            base + OX, base + OQKV, base + OATTN, base + OY, base + OA16, base + OPOS, base + OROPE, base + OSTAGE,
         );
         let host = Buffer::new(&self.ctx, STAGE as u64, Mem::Upload)?;
         let out = Buffer::new(&self.ctx, (n_out * v.dim * 4) as u64, Mem::Readback)?;
         let g = &v.g;
         let t = |s: &str| g.get(s);
         let ids = (
-            super::ty_id(GgmlType::F32)?,
-            super::ty_id(GgmlType::BF16)?,
-            super::ty_id(GgmlType::Q8_0)?,
-            super::ty_id(GgmlType::Q4_1)?,
+            GgmlType::F32,
+            GgmlType::BF16,
+            GgmlType::Q8_0,
+            GgmlType::Q4_1,
         );
         let cmd = &self.cmd;
         let p = &self.p;
 
-        // Helper: dispatch a Muse ViT helper kernel.
-        #[allow(clippy::too_many_arguments)]
-        let vit = |mode: u32, groups: [u32; 3], a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, gg: u64,
-                   rows: u32, cols: u32, p0: u32, p1: u32, p2: u32, p3: u32, eps: f32| {
-            let push = Push::new()
-                .u64(a).u64(b).u64(c).u64(d).u64(e).u64(f).u64(gg)
-                .u32(rows).u32(cols).u32(mode).u32(p0).u32(p1).u32(p2).u32(p3).f32(eps);
-            cmd.dispatch(&p.vit, groups, &push.0).barrier();
-        };
+        let vit = &p.vit;
         // y tile [m=256][ldy] = A f16 * W^T (W: rows x k)
-        let gemm = |ty: u32, a: u64, wt: u64, y: u64, ldy: usize, nn: usize, k: usize| -> Result<()> {
+        let gemm = |ty: GgmlType, a: u64, wt: u64, y: u64, ldy: usize, nn: usize, k: usize| -> Result<()> {
             ensure!(nn % 64 == 0 && k % 32 == 0, "bad vision GEMM shape {nn}x{k}");
-            let push = Push::new()
-                .u64(a).u64(wt).u64(y).u64(0).u64(0).u64(0)
-                .u32(256).u32(nn as u32).u32(k as u32).u32(0).u32(ldy as u32).u32(0).u32(0).u64(0);
-            cmd.dispatch(&p.gemm[&ty], [nn.div_ceil(64) as u32, 1, 1], &push.0).barrier();
+            p.lin.gemm(&Lin::gguf(ty, wt, nn, k), Input::f16(a), 256, y, ldy, 0).for_each(|op| op.record(cmd));
             Ok(())
         };
         let copy = |src: u64, dst: u64, nwords: usize| {
             self.copy_f32(src, dst, nwords);
         };
-        let ln = |a: u64, out: u64, gamma: u64, beta: u64, eps: f32| {
-            vit(0, [n_pad as u32, 1, 1], a, out, gamma, beta, 0, 0, 0, n as u32, E as u32, n_pad as u32, 0, 0, 0, eps);
-        };
-
+        let slot = || Put { b: &host, base: 0, size: STAGE, off: 0 };
+        let all = Tile { r0: 0, n, rows: n_pad };
+        let ln = |out: u64, w: u64, b: u64| vit.norm(ax, (astage + w, astage + b), v.eps, out, all, false).record(cmd);
         // ---- stage 0: patches, position embeddings, pre_ln, patch embedding ----
-        let mut put_pix = Put::new(&host, 0, aqkv);
-        put_pix.bytes(as_bytes(&pix));
-        let pix_len = put_pix.off;
-        let mut put_pos = Put::new(&host, pix_len, apos);
-        put_pos.f32s(&pos);
-        let pos_len = put_pos.off;
-        let mut put = Put::new(&host, pix_len + pos_len, astage);
-        let pw = put.f32s(&v.patch);
-        let pre_w = put.tensor(t("v.pre_ln.weight")?);
-        let pre_b = put.tensor(t("v.pre_ln.bias")?);
-        let stage_len = put.off;
-        let hcur = pix_len + pos_len + stage_len;
-        ensure!(hcur <= STAGE, "vision stage 0 exceeds {STAGE} bytes");
+        let mut put0 = slot();
+        let hpix = put0.bytes(as_bytes(&pix));
+        let hpos = put0.bytes(as_bytes(&pos));
+        // 2D RoPE angles: of a head's pairs the first half turn by x + 1, the others by y + 1
+        const Q: usize = HD / 4;
+        let turn: Vec<(f32, f32)> = (0..gw.max(gh) * Q).map(|i| {
+            let a = (i / Q + 1) as f64 * 1e4f64.powf(-((i % Q) as f64) / Q as f64);
+            (a.cos() as f32, a.sin() as f32)
+        }).collect();
+        let rope: Vec<(f32, f32)> = (0..n).flat_map(|i| [i % gw, i / gw]).flat_map(|at| &turn[at * Q..][..Q]).copied().collect();
+        let hrope = put0.bytes(as_bytes(&rope));
+        let hw = put0.off as u64;
+        let pw = put0.bytes(as_bytes(&v.patch)) - hw;
+        let pre_w = put0.vec(t("v.pre_ln.weight")?)? - hw;
+        let pre_b = put0.vec(t("v.pre_ln.bias")?)? - hw;
         cmd.begin(false)?;
         cmd.host_write_barrier();
-        copy(host.addr, aqkv, pix_len / 4);
-        copy(host.addr + pix_len as u64, apos, pos_len / 4);
-        copy(host.addr + (pix_len + pos_len) as u64, astage, stage_len / 4);
+        copy(host.addr + hpix, aqkv, pix.len() / 2);
+        copy(host.addr + hpos, apos, pos.len());
+        copy(host.addr + hrope, arope, 2 * rope.len());
+        copy(host.addr + hw, astage, (put0.off - hw as usize) / 4);
         for r0 in (0..n_pad).step_by(256) {
             let valid = (n - r0).min(256);
             gemm(ids.0, aqkv + (r0 * PATCH_KPAD * 2) as u64, astage + pw, ay, E, E, PATCH_KPAD)?;
-            vit(1, [((256 * E).div_ceil(256)) as u32, 1, 1], ay, ax, apos, 0, 0, 0, 0,
-                valid as u32, E as u32, r0 as u32, 0, 0, 0, 0.0);
+            vit.set(ax, ay, 0, apos, Tile { r0, n: valid, rows: 256 }).record(cmd);
         }
         // pre_ln replaces the residual stream (there is no residual around ln_pre)
-        vit(7, [n_pad as u32, 1, 1], ax, ax, astage + pre_w, astage + pre_b, 0, 0, 0,
-            n as u32, E as u32, n_pad as u32, 0, 0, 0, v.eps);
+        vit.norm(ax, (astage + pre_w, astage + pre_b), v.eps, ax, all, true).record(cmd);
         cmd.host_barrier().end()?;
         cmd.submit_wait()?;
 
         // ---- 50 vision transformer layers ----
         for li in 0..v.n_layer {
             let nm = |s: &str| -> String { format!("v.blk.{li}.{s}") };
-            let mut put = Put::new(&host, 0, astage);
-            let ln1w = put.tensor(t(&nm("ln1.weight"))?);
-            let ln1b = put.tensor(t(&nm("ln1.bias"))?);
-            let ln2w = put.tensor(t(&nm("ln2.weight"))?);
-            let ln2b = put.tensor(t(&nm("ln2.bias"))?);
-            let qw = put.tensor(t(&nm("attn_q.weight"))?);
-            let kw = put.tensor(t(&nm("attn_k.weight"))?);
-            let qb = put.tensor(t(&nm("attn_q.bias"))?);
-            let kb = put.tensor(t(&nm("attn_k.bias"))?);
-            let vw = put.tensor(t(&nm("attn_v.weight"))?);
-            let vb = put.tensor(t(&nm("attn_v.bias"))?);
-            let ow = put.tensor(t(&nm("attn_out.weight"))?);
-            let ob = put.tensor(t(&nm("attn_out.bias"))?);
-            let uw = put.tensor(t(&nm("ffn_up.weight"))?);
-            let ub = put.tensor(t(&nm("ffn_up.bias"))?);
-            let dw = put.tensor(t(&nm("ffn_down.weight"))?);
-            let db = put.tensor(t(&nm("ffn_down.bias"))?);
+            let mut put = slot();
+            let ln1w = put.vec(t(&nm("ln1.weight"))?)?;
+            let ln1b = put.vec(t(&nm("ln1.bias"))?)?;
+            let ln2w = put.vec(t(&nm("ln2.weight"))?)?;
+            let ln2b = put.vec(t(&nm("ln2.bias"))?)?;
+            let qw = put.mat(t(&nm("attn_q.weight"))?).0;
+            let kw = put.mat(t(&nm("attn_k.weight"))?).0;
+            let qb = put.vec(t(&nm("attn_q.bias"))?)?;
+            let kb = put.vec(t(&nm("attn_k.bias"))?)?;
+            let vb = put.vec(t(&nm("attn_v.bias"))?)?;
+            let vw = put.mat(t(&nm("attn_v.weight"))?).0;
+            let ow = put.mat(t(&nm("attn_out.weight"))?).0;
+            let ob = put.vec(t(&nm("attn_out.bias"))?)?;
+            let uw = put.mat(t(&nm("ffn_up.weight"))?).0;
+            let ub = put.vec(t(&nm("ffn_up.bias"))?)?;
+            let dw = put.mat(t(&nm("ffn_down.weight"))?).0;
+            let db = put.vec(t(&nm("ffn_down.bias"))?)?;
             let stage_len = put.off;
             ensure!(kw == qw + (E * E / 32 * 20) as u64, "q/k weights must be contiguous in the stage");
-            ensure!(stage_len <= STAGE, "vision layer stage exceeds {STAGE} bytes");
-            let qkv_span = (n_pad * E * 2) as u64;
-            let (qb_addr, kb_addr, vb_addr) = (aqkv, aqkv + qkv_span, aqkv + 2 * qkv_span);
+            ensure!(kb == qb + 4 * E as u64 && vb == kb + 4 * E as u64, "q/k/v biases must be contiguous in the stage");
             cmd.begin(false)?;
             cmd.host_write_barrier();
             copy(host.addr, astage, stage_len / 4);
             // ln1 -> full f16
-            ln(ax, aattn, astage + ln1w, astage + ln1b, v.eps);
+            ln(aattn, ln1w, ln1b);
             for r0 in (0..n_pad).step_by(256) {
                 let valid = (n - r0).min(256);
                 let a = aattn + (r0 * E * 2) as u64;
                 gemm(ids.3, a, astage + qw, ay, 4608, 2 * E, E)?;
                 gemm(ids.2, a, astage + vw, ay + (4 * 2 * E) as u64, 4608, E, E)?;
-                vit(2, [((valid * 2304).div_ceil(256)) as u32, 1, 1], ay, qb_addr, kb_addr, vb_addr,
-                    astage + qb, astage + kb, astage + vb,
-                    valid as u32, 4608, r0 as u32, gw as u32, n_pad as u32, 0, 0.0);
+                vit.qkv(ay, astage + qb, arope, aqkv, Tile { r0, n: valid, rows: 256 }, n_pad, 1.0).record(cmd);
             }
             // attention: global layers every 4th and the last, otherwise 32x32-patch windows
             let global = (li + 1) % 4 == 0 || li + 1 == v.n_layer;
@@ -411,80 +358,64 @@ impl Engine {
                     }
                 }
             }
-            for (x0, y0, ww, wh) in wins {
-                let push = Push::new()
-                    .u64(qb_addr).u64(kb_addr).u64(vb_addr).u64(aattn)
-                    .u32(n_pad as u32).u32(gw as u32).u32(gh as u32)
-                    .u32(x0 as u32).u32(y0 as u32).u32(ww as u32).u32(wh as u32).f32(1.0 / 96f32.sqrt());
-                cmd.dispatch(&p.vit_attn, [((ww * wh).div_ceil(64)) as u32, HEADS as u32, 1], &push.0);
-            }
-            cmd.barrier();
+            vit.attend(cmd, aqkv, aattn, n_pad, (gw, gh), &wins, 1.0 / (HD as f32).sqrt());
             // attn_out projection + residual
             for r0 in (0..n_pad).step_by(256) {
                 let valid = (n - r0).min(256);
                 gemm(ids.3, aattn + (r0 * E * 2) as u64, astage + ow, ay, E, E, E)?;
-                vit(3, [((valid * E).div_ceil(256)) as u32, 1, 1], ay, ax, astage + ob, 0, 0, 0, 0,
-                    valid as u32, E as u32, r0 as u32, 0, 0, 0, 0.0);
+                vit.add(ax, ay, astage + ob, 0, Tile { r0, n: valid, rows: 256 }).record(cmd);
             }
-            ln(ax, aattn, astage + ln2w, astage + ln2b, v.eps);
+            ln(aattn, ln2w, ln2b);
             // FFN: up (Q4_1) -> GELU f16 tile -> down (Q8_0) -> residual
             for r0 in (0..n_pad).step_by(256) {
                 let valid = (n - r0).min(256);
                 gemm(ids.3, aattn + (r0 * E * 2) as u64, astage + uw, ay, FF, FF, E)?;
-                vit(4, [((256 * (FF / 2)).div_ceil(256)) as u32, 1, 1], ay, aa16, astage + ub, 0, 0, 0, 0,
-                    256, FF as u32, 0, valid as u32, FF as u32, 0, 0.0);
+                vit.gelu(ay, astage + ub, aa16, Tile { r0: 0, n: valid, rows: 256 }, FF, FF).record(cmd);
                 gemm(ids.2, aa16, astage + dw, ay, E, E, FF)?;
-                vit(3, [((valid * E).div_ceil(256)) as u32, 1, 1], ay, ax, astage + db, 0, 0, 0, 0,
-                    valid as u32, E as u32, r0 as u32, 0, 0, 0, 0.0);
+                vit.add(ax, ay, astage + db, 0, Tile { r0, n: valid, rows: 256 }).record(cmd);
             }
             cmd.host_barrier().end()?;
             cmd.submit_wait()?;
         }
 
         // ---- adapter stage 0: post_ln, pixel shuffle, mm0 + GELU ----
-        let mut put = Put::new(&host, 0, astage);
-        let post_w = put.tensor(t("v.post_ln.weight")?);
-        let post_b = put.tensor(t("v.post_ln.bias")?);
-        let mm0 = put.tensor(t("mm.0.weight")?);
+        let mut put = slot();
+        let post_w = put.vec(t("v.post_ln.weight")?)?;
+        let post_b = put.vec(t("v.post_ln.bias")?)?;
+        let mm0 = put.mat(t("mm.0.weight")?).0;
         let stage_len = put.off;
-        ensure!(stage_len <= STAGE, "vision adapter stage exceeds {STAGE} bytes");
         cmd.begin(false)?;
         cmd.host_write_barrier();
         copy(host.addr, astage, stage_len / 4);
-        ln(ax, aattn, astage + post_w, astage + post_b, v.eps);
-        vit(6, [((n_out_pad * 3072).div_ceil(256)) as u32, 1, 1], aattn, aqkv, 0, 0, 0, 0, 0,
-            n_out as u32, 6144, n_out_pad as u32, gw as u32, nx as u32, 0, 0.0);
+        ln(aattn, post_w, post_b);
+        vit.shuffle(aattn, aqkv, Tile { r0: 0, n: n_out, rows: n_out_pad }, gw).record(cmd);
         for r0 in (0..n_out_pad).step_by(256) {
             let valid = n_out.saturating_sub(r0).min(256);
             gemm(ids.1, aqkv + (r0 * 6144 * 2) as u64, astage + mm0, ay, ADAPTER_H, ADAPTER_H, 4 * E)?;
-            vit(4, [((256 * (ADAPTER_H / 2)).div_ceil(256)) as u32, 1, 1], ay, aattn, 0, 0, 0, 0, 0,
-                256, ADAPTER_H as u32, r0 as u32, valid as u32, ADAPTER_H as u32, 0, 0.0);
+            vit.gelu(ay, 0, aattn, Tile { r0, n: valid, rows: 256 }, ADAPTER_H, ADAPTER_H).record(cmd);
         }
         cmd.host_barrier().end()?;
         cmd.submit_wait()?;
 
         // ---- adapter stage 1: mm1 + GELU ----
-        let mut put = Put::new(&host, 0, astage);
-        let mm1 = put.tensor(t("mm.1.weight")?);
+        let mut put = slot();
+        let mm1 = put.mat(t("mm.1.weight")?).0;
         let stage_len = put.off;
-        ensure!(stage_len <= STAGE, "vision adapter stage exceeds {STAGE} bytes");
         cmd.begin(false)?;
         cmd.host_write_barrier();
         copy(host.addr, astage, stage_len / 4);
         for r0 in (0..n_out_pad).step_by(256) {
             let valid = n_out.saturating_sub(r0).min(256);
             gemm(ids.1, aattn + (r0 * ADAPTER_H * 2) as u64, astage + mm1, ay, ADAPTER_H, ADAPTER_H, ADAPTER_H)?;
-            vit(4, [((256 * (ADAPTER_H / 2)).div_ceil(256)) as u32, 1, 1], ay, aattn, 0, 0, 0, 0, 0,
-                256, ADAPTER_H as u32, r0 as u32, valid as u32, ADAPTER_H as u32, 0, 0.0);
+            vit.gelu(ay, 0, aattn, Tile { r0, n: valid, rows: 256 }, ADAPTER_H, ADAPTER_H).record(cmd);
         }
         cmd.host_barrier().end()?;
         cmd.submit_wait()?;
 
         // ---- adapter stage 2: mm2 -> weightless RMSNorm (eps = text rms_norm_eps) ----
-        let mut put = Put::new(&host, 0, astage);
-        let mm2 = put.tensor(t("mm.2.weight")?);
+        let mut put = slot();
+        let mm2 = put.mat(t("mm.2.weight")?).0;
         let stage_len = put.off;
-        ensure!(stage_len <= STAGE, "vision adapter stage exceeds {STAGE} bytes");
         let eps_out = self.w.cfg.eps;
         cmd.begin(false)?;
         cmd.host_write_barrier();
@@ -492,8 +423,7 @@ impl Engine {
         for r0 in (0..n_out).step_by(256) {
             let valid = (n_out - r0).min(256);
             gemm(ids.1, aattn + (r0 * ADAPTER_H * 2) as u64, astage + mm2, ay, v.dim, v.dim, ADAPTER_H)?;
-            vit(5, [valid as u32, 1, 1], ay, out.addr, 0, 0, 0, 0, 0,
-                valid as u32, v.dim as u32, r0 as u32, 0, 0, 0, eps_out);
+            vit.rms(ay, out.addr, Tile { r0, n: valid, rows: valid }, v.dim, eps_out).record(cmd);
         }
         cmd.host_barrier().end()?;
         cmd.submit_wait()?;

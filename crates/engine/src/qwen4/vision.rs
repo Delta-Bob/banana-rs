@@ -6,12 +6,15 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use model::ggml::GgmlType;
 use model::gguf::{Gguf, Tensor, Value};
-use vk::{Buffer, Cmd, Mem, Push};
 use model::qwen4::row;
 use rayon::prelude::*;
+use vk::{Buffer, Cmd, Mem, Push};
+
+use crate::lin::{Input, Lin};
+use crate::vit::{HEADS, Put, Shape, Tile, as_bytes, f16_bits};
 
 const E: usize = 1152;
-const HEADS: usize = 16;
+pub(super) const SHAPE: Shape = Shape { e: E, erf: false, adjacent: false };
 const HD: usize = E / HEADS;
 const PATCH: usize = 16;
 /// merged tokens per image (llama.cpp's defaults for Qwen-VL: 8 .. 46 x 46)
@@ -130,52 +133,8 @@ impl Vision {
 
 }
 
-/// f32 -> f16 bits, round to nearest even (normal range; smaller magnitudes flush to zero)
-fn f16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    let (sign, a) = (((b >> 16) & 0x8000) as u16, b & 0x7fff_ffff);
-    if a < 0x3880_0000 {
-        return sign;
-    }
-    let r = a + 0x0fff + ((a >> 13) & 1);
-    sign | ((r >> 13) - (112 << 10)) as u16
-}
-
 /// Bytes of one host staging slot: the tensors of one stage of `encode_image` (the embedding, a layer, the merger).
 const SLOT: usize = 64 << 20;
-
-/// Lays tensors out in a host staging slot, 256-byte aligned; each returns its offset in the slot.
-struct Put<'a> {
-    b: &'a Buffer,
-    base: usize,
-    off: usize,
-}
-
-impl Put<'_> {
-    fn bytes(&mut self, d: &[u8]) -> u64 {
-        let at = self.off;
-        self.off = (at + d.len()).next_multiple_of(256);
-        assert!(self.off <= SLOT, "vision stage over {SLOT} bytes");
-        self.b.write(self.base + at, d);
-        at as u64
-    }
-    /// an F32 vector
-    fn vec(&mut self, t: &Tensor) -> u64 {
-        assert_eq!(t.ty, GgmlType::F32);
-        self.bytes(t.data)
-    }
-    /// a matrix as stored; rows padded with zeros to a multiple of 32 columns (the GEMM's K step); (offset, K)
-    fn mat(&mut self, t: &Tensor) -> (u64, usize) {
-        let (k, rb) = (t.cols(), t.ty.row_bytes(t.cols()));
-        if k.is_multiple_of(32) {
-            return (self.bytes(t.data), k);
-        }
-        let (kp, el) = (k.next_multiple_of(32), rb / k);
-        let mut v = vec![0u8; t.rows() * kp * el];
-        v.chunks_exact_mut(kp * el).zip(t.data.chunks_exact(rb)).for_each(|(o, r)| o[..rb].copy_from_slice(r));
-        (self.bytes(&v), kp)
-    }
-}
 
 impl super::Engine {
     /// Encode an RGB image with f16 inputs to the matrix multiplies (f32 accumulation and
@@ -199,15 +158,10 @@ impl super::Engine {
         let out = Buffer::new(&self.ctx, (n / 4 * v.dim * 4) as u64, Mem::Readback)?;
         let p = &self.p;
         let cmds = &self.pcmd[..2];
-        let vit = |c: &Cmd, mode: u32, groups: [u32; 3], a: [u64; 6], n: usize, cols: usize, kp: u32| {
-            let push = Push::new().u64(a[0]).u64(a[1]).u64(a[2]).u64(a[3]).u64(a[4]).u64(a[5]).u32(n as u32).u32(cols as u32).u32(kp).u32(mode);
-            c.dispatch(&p.vit, groups, &push.0).barrier();
-        };
-        let rows = |cols: usize| cols.div_ceil(256) as u32;
+        let vit = &p.vit;
         // y [m][ldy] = A f16 [m][k] W^T (W: ty, n rows of k)
         let gemm = |c: &Cmd, a: u64, wt: u64, ty: GgmlType, y: u64, m: usize, nn: usize, k: usize| {
-            let push = Push::new().u64(a).u64(wt).u64(y).u64(0).u64(0).u64(0).u32(m as u32).u32(nn as u32).u32(k as u32).u32(0).u32(nn as u32).u32(0).u32(0).u64(p.grid.addr);
-            c.dispatch(&p.gemm[&super::ty_id(ty).unwrap()], [nn.div_ceil(64) as u32, m.div_ceil(256) as u32, 1], &push.0).barrier();
+            p.lin.gemm(&Lin::gguf(ty, wt, nn, k), Input::f16(a), m, y, nn, 0).for_each(|op| op.record(c));
         };
         let copy = |c: &Cmd, src: u64, dst: u64, bytes: usize| {
             for o in (0..bytes / 4).step_by(65535 * 256) {
@@ -216,7 +170,7 @@ impl super::Engine {
             }
             c.barrier();
         };
-        let ln = |c: &Cmd, wt: u64, b: u64, o: u64, m: usize| vit(c, 0, [1, m as u32, 1], [x, 0, b, wt, o, 0], m, E, v.eps.to_bits());
+        let ln = |c: &Cmd, wt: u64, b: u64, o: u64, m: usize| vit.norm(x, (wt, b), v.eps, o, Tile::all(m), false).record(c);
         let g = &v.g;
         let t = |s: &str| g.get(s);
         for s in 0..v.n_layer + 2 {
@@ -224,58 +178,55 @@ impl super::Engine {
             if s >= 2 {
                 c.wait()?;
             }
-            let mut put = Put { b: &host, base: s % 2 * SLOT, off: 0 };
+            let mut put = Put { b: &host, base: s % 2 * SLOT, size: SLOT, off: 0 };
             c.begin(false)?;
             c.barrier(); // after the previous stage (submission order)
             if s == 0 {
                 let p16: Vec<u16> = pix.par_iter().map(|&x| f16_bits(x)).collect();
-                let (pa, pw, pb) = (put.bytes(bytemuck(&p16)), put.bytes(bytemuck(&v.patch)), put.vec(t("v.patch_embd.bias")?));
-                let ps = put.bytes(bytemuck(&pos));
-                let rs = put.bytes(bytemuck(&rope));
+                let (pa, pw, pb) = (put.bytes(as_bytes(&p16)), put.bytes(as_bytes(&v.patch)), put.vec(t("v.patch_embd.bias")?)?);
+                let ps = put.bytes(as_bytes(&pos));
+                let rs = put.bytes(as_bytes(&rope));
                 copy(c, host.addr + (s % 2 * SLOT) as u64, wv, put.off);
                 copy(c, wv + rs, rp, n * 36 * 8);
                 gemm(c, wv + pa, wv + pw, GgmlType::F32, x, n, E, 3 * PATCH * PATCH);
-                vit(c, 1, [rows(E), n as u32, 1], [x, wv + ps, wv + pb, 0, 0, 0], n, E, 0);
+                vit.add(x, wv + ps, wv + pb, 0, Tile::all(n)).record(c);
             } else if s <= v.n_layer {
                 let l = s - 1;
                 let nm = |s: &str| format!("v.blk.{l}.{s}");
-                let (l1w, l1b) = (put.vec(t(&nm("ln1.weight"))?), put.vec(t(&nm("ln1.bias"))?));
-                let ((qw, _), qb) = (put.mat(t(&nm("attn_qkv.weight"))?), put.vec(t(&nm("attn_qkv.bias"))?));
-                let ((ow, _), ob) = (put.mat(t(&nm("attn_out.weight"))?), put.vec(t(&nm("attn_out.bias"))?));
-                let (l2w, l2b) = (put.vec(t(&nm("ln2.weight"))?), put.vec(t(&nm("ln2.bias"))?));
+                let (l1w, l1b) = (put.vec(t(&nm("ln1.weight"))?)?, put.vec(t(&nm("ln1.bias"))?)?);
+                let ((qw, _), qb) = (put.mat(t(&nm("attn_qkv.weight"))?), put.vec(t(&nm("attn_qkv.bias"))?)?);
+                let ((ow, _), ob) = (put.mat(t(&nm("attn_out.weight"))?), put.vec(t(&nm("attn_out.bias"))?)?);
+                let (l2w, l2b) = (put.vec(t(&nm("ln2.weight"))?)?, put.vec(t(&nm("ln2.bias"))?)?);
                 let up = t(&nm("ffn_up.weight"))?;
-                let ((uw, _), ub) = (put.mat(up), put.vec(t(&nm("ffn_up.bias"))?));
+                let ((uw, _), ub) = (put.mat(up), put.vec(t(&nm("ffn_up.bias"))?)?);
                 let dn = t(&nm("ffn_down.weight"))?;
-                let ((dw, dk), db) = (put.mat(dn), put.vec(t(&nm("ffn_down.bias"))?));
+                let ((dw, dk), db) = (put.mat(dn), put.vec(t(&nm("ffn_down.bias"))?)?);
                 let ff = up.rows();
                 ensure!(dk <= kf && dn.cols() == ff, "unexpected FFN width");
                 copy(c, host.addr + (s % 2 * SLOT) as u64, wv, put.off);
                 ln(c, wv + l1w, wv + l1b, a16, n);
                 gemm(c, a16, wv + qw, GgmlType::BF16, y, n, 3 * E, E);
-                vit(c, 3, [15, n as u32, 1], [0, y, wv + qb, 0, qkv, rp], n, 3 * E, 0);
-                let part = (HEADS * n * 80 * 2) as u64; // all n patches are one window; q is scaled already
-                let push = Push::new().u64(qkv).u64(qkv + part).u64(qkv + 2 * part).u64(a16);
-                let push = push.u32(n as u32).u32(0).u32(0).u32(0).u32(0).u32(n as u32).u32(1).f32(1.0);
-                c.dispatch(&p.vit_attn, [n.div_ceil(64) as u32, HEADS as u32, 1], &push.0).barrier();
+                vit.qkv(y, wv + qb, rp, qkv, Tile::all(n), n, 1.0 / (HD as f32).sqrt()).record(c);
+                vit.attend(c, qkv, a16, n, (n, 1), &[(0, 0, n, 1)], 1.0); // all n patches are one window; q is scaled already
                 gemm(c, a16, wv + ow, GgmlType::BF16, y, n, E, E);
-                vit(c, 1, [rows(E), n as u32, 1], [x, y, wv + ob, 0, 0, 0], n, E, 0);
+                vit.add(x, y, wv + ob, 0, Tile::all(n)).record(c);
                 ln(c, wv + l2w, wv + l2b, a16, n);
                 gemm(c, a16, wv + uw, GgmlType::BF16, y, n, ff, E);
-                vit(c, 2, [rows(dk), n as u32, 1], [0, y, wv + ub, 0, a16, 0], n, ff, dk as u32);
+                vit.gelu(y, wv + ub, a16, Tile::all(n), ff, dk).record(c);
                 gemm(c, a16, wv + dw, GgmlType::BF16, y, n, E, dk);
-                vit(c, 1, [rows(E), n as u32, 1], [x, y, wv + db, 0, 0, 0], n, E, 0);
+                vit.add(x, y, wv + db, 0, Tile::all(n)).record(c);
             } else {
-                let (lw, lb) = (put.vec(t("v.post_ln.weight")?), put.vec(t("v.post_ln.bias")?));
-                let ((m0, k0), b0) = (put.mat(t("mm.0.weight")?), put.vec(t("mm.0.bias")?));
-                let ((m2, k2), b2) = (put.mat(t("mm.2.weight")?), put.vec(t("mm.2.bias")?));
+                let (lw, lb) = (put.vec(t("v.post_ln.weight")?)?, put.vec(t("v.post_ln.bias")?)?);
+                let ((m0, k0), b0) = (put.mat(t("mm.0.weight")?), put.vec(t("mm.0.bias")?)?);
+                let ((m2, k2), b2) = (put.mat(t("mm.2.weight")?), put.vec(t("mm.2.bias")?)?);
                 let h0 = t("mm.0.weight")?.rows();
                 ensure!(k0 == 4 * E && k2 == h0 && n / 4 * h0 <= n * kf, "unexpected merger");
                 copy(c, host.addr + (s % 2 * SLOT) as u64, wv, put.off);
                 ln(c, wv + lw, wv + lb, a16, n);
                 gemm(c, a16, wv + m0, GgmlType::BF16, y, n / 4, h0, k0);
-                vit(c, 2, [rows(h0), (n / 4) as u32, 1], [0, y, wv + b0, 0, a16, 0], n / 4, h0, h0 as u32);
+                vit.gelu(y, wv + b0, a16, Tile::all(n / 4), h0, h0).record(c);
                 gemm(c, a16, wv + m2, GgmlType::BF16, y, n / 4, v.dim, k2);
-                vit(c, 4, [rows(v.dim), (n / 4) as u32, 1], [0, y, wv + b2, 0, out.addr, 0], n / 4, v.dim, 0);
+                vit.bias(y, wv + b2, out.addr, n / 4, v.dim).record(c);
             }
             c.end()?;
             c.submit()?;
@@ -288,9 +239,4 @@ impl super::Engine {
         }
         Ok((nx, ny, out.read(0, n / 4 * v.dim)))
     }
-}
-
-fn bytemuck<T: Copy>(v: &[T]) -> &[u8] {
-    // SAFETY: plain numbers, viewed as their bytes
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }

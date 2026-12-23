@@ -23,10 +23,7 @@ layout(push_constant) uniform P {
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
 // As also serves as f32 epilogue scratch. Stagger the weight rows in Bs
 // by one packed vector, so adjacent rows don't all address the same banks.
-// The narrow split-K HC matrix has few workgroups. On the Q8_0 path
-// give the activation tile a wider pitch without charging the experts.
-layout(constant_id = 1) const uint HC_TILE = 0u;
-const uint A_STRIDE = HC_TILE != 0u ? 7u : 5u;
+const uint A_STRIDE = 5u;
 shared uvec4 As[256 * A_STRIDE], Bs[64 * 5];
 // Once the final K-step barrier completes, reuse the first 8 KiB of As as the
 // f32 epilogue tile (one 16x16 block, or 64 uvec4, per wave).

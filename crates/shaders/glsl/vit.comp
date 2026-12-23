@@ -1,62 +1,121 @@
 #version 460
-// Qwen4 vision encoder (see engine qwen4/vision.rs), the steps around its matrix multiplies. Row r = workgroup y.
-//  mode 0: layer norm of x f32 [n][1152] (weight w, bias b) -> o f16 [n][1152] (one workgroup per row)
-//  mode 1: x[r][c] += y[r][c] + b[c] (+ aux[r][c] if aux != 0), c < cols
-//  mode 2: o f16 [n][kp] = gelu(y[r][c] + b[c]) for c < cols, 0 for cols <= c < kp (padding to K steps of 32)
-//  mode 3: y [n][3 x 1152] + b -> q, k, v f16 [3][16][n][80] (head dims 72 .. 79 zero); q, k turned by 2D RoPE
-//          (aux: cos, sin [n][36]; pair (i, i + 36)), q scaled by 1 / sqrt(72)
+// The steps of every model's vision encoder around its matrix multiplies (engine vit.rs). Row r = workgroup y, 256 columns a
+// workgroup (c). A step may work on a tile of rows from row r0 on: of `rows` ones, the first n are valid.
+//  mode 0: layer norm (weight w, bias b) of x f32 [rows][E] -> o f16 [rows][E], or with kp f32; a workgroup per row, invalid
+//          ones 0
+//  mode 1: x[r0 + r][c] += y[r][c] + b[c] + aux[r0 + r][c] (b, aux: if any), c < cols; with kp, = instead, invalid rows 0
+//  mode 2: o f16 [r0 + r][kp] = gelu(y[r][c] + b[c]) for c < cols (b: if any), 0 for cols <= c < kp (padding to K steps of
+//          32) and in invalid rows
+//  mode 3: y [n][3 E] + b -> q, k, v f16 [3][16][rows][HP], row r0 + r (head dims past HD zero); q, k turned by 2D RoPE (aux:
+//          cos, sin [][HD / 2]; pair i is dims (2 i, 2 i + 1) with ADJ, else (i, i + HD / 2)), q scaled by f
 //  mode 4: o f32 [r][c] = y[r][c] + b[c]
+//  mode 5: o f32 [r0 + r] = y[r] / rms(y[r]), a workgroup per row, cols <= 8192 a multiple of 256
+//  mode 6: o f16 [rows][4 E]: 2 x 2 patches side by side, of x f16 in raster order, kp patches wide; r0 = kp / 2
+#define WG_REDUCE
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#define WG_REDUCE
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { uint64_t x; uint64_t y; uint64_t b; uint64_t w; uint64_t o; uint64_t aux; uint n; uint cols; uint kp; uint mode; } p;
+layout(constant_id = 0) const uint E = 1152u;
+layout(constant_id = 1) const uint HD = 72u;
+layout(constant_id = 2) const uint HP = 80u;      // HD padded to a multiple of 16
+layout(constant_id = 3) const uint ERF = 0u;      // exact GELU, not the tanh one
+layout(constant_id = 4) const uint ADJ = 0u;
+layout(push_constant) uniform P {
+    uint64_t x; uint64_t y; uint64_t b; uint64_t w; uint64_t o; uint64_t aux;
+    uint n; uint cols; uint kp; uint mode; uint r0; uint rows; float f;   // f: eps
+} p;
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
 
-float gelu(float x) { return 0.5 * x * (1.0 + tanh_s(0.7978846 * (x + 0.044715 * x * x * x))); }
+// Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7)
+float erf_as(float x) {
+    float ax = abs(x), t = 1.0 / (1.0 + 0.3275911 * ax);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * exp(-ax * ax);
+    return x < 0.0 ? -y : y;
+}
+float gelu(float x) {
+    return 0.5 * x * (1.0 + (ERF != 0u ? erf_as(x * 0.7071067811865476) : tanh_s(0.7978846 * (x + 0.044715 * x * x * x))));
+}
+float16_t half_(float x) { return float16_t(rne16(x)); }
+// o f16 [i, i + 1] = v, i even
+void put2(uint i, vec2 v) { RwU32(p.o).v[i / 2u] = pack16(v.x, v.y); }
+float bias(uint c) { return p.b != 0ul ? F32(p.b).v[c] : 0.0; }
 
+const uint EN = (E + 511u) / 512u;
 void main() {
     uint t = gl_LocalInvocationID.x, r = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256u + t;
+    bool valid = r < p.n;
     if (p.mode == 0u) {
-        F32 x = F32(p.x + uint64_t(r * 1152u) * 4ul);
-        float v[5], s = 0.0;
-        for (uint j = 0u; j < 5u; j++) { uint i = t + 256u * j; v[j] = i < 1152u ? x.v[i] : 0.0; s += v[j]; }
-        float mean = wg_sum(s) / 1152.0, q = 0.0;
-        for (uint j = 0u; j < 5u; j++) { uint i = t + 256u * j; float d = i < 1152u ? v[j] - mean : 0.0; q += d * d; }
-        float rs = inversesqrt(wg_sum(q) / 1152.0 + uintBitsToFloat(p.kp));   // kp: eps
-        for (uint j = 0u; j < 5u; j++) {
-            uint i = t + 256u * j;
-            if (i < 1152u) H16(p.o).v[r * 1152u + i] = float16_t((v[j] - mean) * rs * F32(p.w).v[i] + F32(p.b).v[i]);
+        F32 x = F32(p.x + uint64_t(r * E) * 4ul);
+        vec2 v[EN];
+        float s = 0.0;
+        [[unroll]] for (uint j = 0u; j < EN; j++) {
+            uint i = 2u * t + 512u * j;
+            v[j] = i < E && valid ? vec2(x.v[i], x.v[i + 1u]) : vec2(0.0);
+            s += v[j].x + v[j].y;
+        }
+        float mean = wg_sum(s) / float(E), q = 0.0;
+        [[unroll]] for (uint j = 0u; j < EN; j++) { vec2 d = 2u * t + 512u * j < E ? v[j] - mean : vec2(0.0); q += dot(d, d); }
+        float rs = inversesqrt(wg_sum(q) / float(E) + p.f);
+        F32 w = F32(p.w), b = F32(p.b);
+        [[unroll]] for (uint j = 0u; j < EN; j++) {
+            uint i = 2u * t + 512u * j;
+            if (i >= E) continue;
+            vec2 z = valid ? (v[j] - mean) * rs * vec2(w.v[i], w.v[i + 1u]) + vec2(b.v[i], b.v[i + 1u]) : vec2(0.0);
+            if (p.kp != 0u) { F32(p.o).v[r * E + i] = z.x; F32(p.o).v[r * E + i + 1u] = z.y; }
+            else put2(r * E + i, z);
         }
     } else if (p.mode == 1u) {
         if (c >= p.cols) return;
-        uint i = r * p.cols + c;
-        float a = p.aux != 0ul ? F32(p.aux).v[i] : 0.0;
-        F32(p.x).v[i] += F32(p.y).v[i] + F32(p.b).v[c] + a;
+        uint i = (p.r0 + r) * p.cols + c;
+        float z = 0.0;
+        if (valid) {
+            z = F32(p.y).v[r * p.cols + c] + bias(c);
+            if (p.aux != 0ul) z += F32(p.aux).v[i];
+            if (p.kp == 0u) z += F32(p.x).v[i];
+        } else if (p.kp == 0u) return;
+        F32(p.x).v[i] = z;
     } else if (p.mode == 2u) {
-        if (c >= p.kp) return;
-        H16(p.o).v[r * p.kp + c] = float16_t(c < p.cols ? gelu(F32(p.y).v[r * p.cols + c] + F32(p.b).v[c]) : 0.0);
+        uint i = 2u * c;
+        if (i >= p.kp) return;
+        vec2 z = vec2(0.0);
+        if (valid && i < p.cols) z.x = gelu(F32(p.y).v[r * p.cols + i] + bias(i));
+        if (valid && i + 1u < p.cols) z.y = gelu(F32(p.y).v[r * p.cols + i + 1u] + bias(i + 1u));
+        put2((p.r0 + r) * p.kp + i, z);
     } else if (p.mode == 3u) {
-        // c: (part, head, dim) of 3 x 16 x 80
-        if (c >= 3840u) return;
-        uint part = c / 1280u, hd = c / 80u % 16u, d = c % 80u;
-        float v = 0.0;
-        if (d < 72u) {
-            uint base = part * 1152u + hd * 72u;
-            float a = F32(p.y).v[r * 3456u + base + d % 36u] + F32(p.b).v[base + d % 36u];
-            if (part == 2u) {
-                v = F32(p.y).v[r * 3456u + base + d] + F32(p.b).v[base + d];
-            } else {
-                float e = F32(p.y).v[r * 3456u + base + d % 36u + 36u] + F32(p.b).v[base + d % 36u + 36u];
-                vec2 cs = vec2(F32(p.aux).v[(r * 36u + d % 36u) * 2u], F32(p.aux).v[(r * 36u + d % 36u) * 2u + 1u]);
-                v = d < 36u ? a * cs.x - e * cs.y : a * cs.y + e * cs.x;
-                if (part == 0u) v *= 0.11785113;   // 1 / sqrt(72)
+        // c: (part, head, pair i of dims d0, d1) of 3 x 16 x HP / 2
+        const uint H2 = HD / 2u, HP2 = HP / 2u;
+        if (c >= 48u * HP2) return;
+        uint part = c / (16u * HP2), hd = c / HP2 % 16u, i = c % HP2, row = p.r0 + r;
+        bool pairs = ADJ != 0u || i >= H2;   // the padding always is
+        uint d0 = pairs ? 2u * i : i, d1 = pairs ? d0 + 1u : i + H2;
+        vec2 v = vec2(0.0);
+        if (i < H2) {
+            uint base = part * E + hd * HD;
+            F32 y = F32(p.y + uint64_t(r * 3u * E + base) * 4ul), b = F32(p.b + uint64_t(base) * 4ul);
+            v = vec2(y.v[d0] + b.v[d0], y.v[d1] + b.v[d1]);
+            if (part != 2u) {
+                vec2 cs = vec2(F32(p.aux).v[(row * H2 + i) * 2u], F32(p.aux).v[(row * H2 + i) * 2u + 1u]);
+                v = vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+                if (part == 0u) v *= p.f;
             }
         }
-        H16(p.o).v[((part * 16u + hd) * p.n + r) * 80u + d] = float16_t(v);
-    } else {
+        H16 o = H16(p.o + uint64_t(((part * 16u + hd) * p.rows + row) * HP) * 2ul);
+        o.v[d0] = half_(v.x);
+        o.v[d1] = half_(v.y);
+    } else if (p.mode == 4u) {
         if (c >= p.cols) return;
         F32(p.o).v[r * p.cols + c] = F32(p.y).v[r * p.cols + c] + F32(p.b).v[c];
+    } else if (p.mode == 5u) {
+        float v[32], s = 0.0;
+        uint k = p.cols / 256u;
+        for (uint j = 0u; j < k; j++) { v[j] = F32(p.y).v[r * p.cols + t + 256u * j]; s += v[j] * v[j]; }
+        float rs = inversesqrt(wg_sum(s) / float(p.cols) + p.f);
+        for (uint j = 0u; j < k; j++) F32(p.o).v[(p.r0 + r) * p.cols + t + 256u * j] = v[j] * rs;
+    } else {
+        // columns: channel by channel the 4 patches of a cell, row by row
+        if (c >= 4u * E) return;
+        uint ch = c >> 2, at = ((r / p.r0 * 2u + ((c >> 1) & 1u)) * p.kp + r % p.r0 * 2u + (c & 1u)) * E + ch;
+        H16(p.o).v[r * 4u * E + c] = valid ? H16(p.x).v[at] : 0.0hf;
     }
 }

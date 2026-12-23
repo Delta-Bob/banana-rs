@@ -1,14 +1,5 @@
-// Muse Glimmer helpers shared by the text engine's shaders.
+// The KV cache formats of blocks.rs, and helpers of its attention kernels.
 // Assumes common.glsl is included first.
-
-const uint MUSE_HD = 128u;
-const uint MUSE_HEADS = 32u;
-const uint MUSE_KV_HEADS = 2u;
-const uint MUSE_HQ = 4096u;
-const uint MUSE_QKV_STRIDE = 8704u;
-const uint MUSE_GATE_OFF = 4608u;
-// slots of a local layer's KV ring: the 2048 window plus the tokens a rejected draft may have overwritten
-const uint MUSE_RING = 2112u;
 
 const uint MKV_F16 = 0u;
 const uint MKV_Q8 = 1u;
@@ -66,8 +57,8 @@ void kv_store4(uint64_t base, uint fmt, uint lane, vec4 v) {
 }
 
 // A 32-value block of a cached head: load_raw reads it (q4: 5 words, q8: 9, f16: 16), unpack_raw writes it as 32
-// halves to four uvec4 of shared memory (the includer defines MUSE_STAGE, its array).
-#ifdef MUSE_STAGE
+// halves to four uvec4 of shared memory (the includer defines KV_STAGE, its array).
+#ifdef KV_STAGE
 struct Raw { uvec4 a, b, c, d; };
 Raw load_raw(uint64_t a, uint fmt) {
     Raw r;
@@ -80,13 +71,13 @@ Raw load_raw(uint64_t a, uint fmt) {
 }
 void unpack_raw(Raw r, uint fmt, uint at) {
     if (fmt == MKV_F16) {
-        MUSE_STAGE[at] = r.a; MUSE_STAGE[at + 1u] = r.b; MUSE_STAGE[at + 2u] = r.c; MUSE_STAGE[at + 3u] = r.d;
+        KV_STAGE[at] = r.a; KV_STAGE[at + 1u] = r.b; KV_STAGE[at + 2u] = r.c; KV_STAGE[at + 3u] = r.d;
     } else if (fmt == MKV_Q8) {
         float sc = uintBitsToFloat(r.a.x) * 127.0;
         uint w[8] = uint[](r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w, r.c.x);
         [[unroll]] for (uint j = 0u; j < 4u; j++) {
             vec4 x = unpackSnorm4x8(w[2u * j]) * sc, y = unpackSnorm4x8(w[2u * j + 1u]) * sc;
-            MUSE_STAGE[at + j] = uvec4(packHalf2x16(x.xy), packHalf2x16(x.zw), packHalf2x16(y.xy), packHalf2x16(y.zw));
+            KV_STAGE[at + j] = uvec4(packHalf2x16(x.xy), packHalf2x16(x.zw), packHalf2x16(y.xy), packHalf2x16(y.zw));
         }
     } else {
         vec2 u = unpackHalf2x16(r.a.x);
@@ -94,7 +85,7 @@ void unpack_raw(Raw r, uint fmt, uint at) {
         uint w[4] = uint[](r.a.y, r.a.z, r.a.w, r.b.x);
         [[unroll]] for (uint j = 0u; j < 4u; j++) {
             vec4 e = fma(unpackUnorm4x8(w[j] & 0x0F0F0F0Fu), sc, mn), o = fma(unpackUnorm4x8((w[j] >> 4u) & 0x0F0F0F0Fu), sc, mn);
-            MUSE_STAGE[at + j] = uvec4(packHalf2x16(vec2(e.x, o.x)), packHalf2x16(vec2(e.y, o.y)), packHalf2x16(vec2(e.z, o.z)), packHalf2x16(vec2(e.w, o.w)));
+            KV_STAGE[at + j] = uvec4(packHalf2x16(vec2(e.x, o.x)), packHalf2x16(vec2(e.y, o.y)), packHalf2x16(vec2(e.z, o.z)), packHalf2x16(vec2(e.w, o.w)));
         }
     }
 }

@@ -1,0 +1,251 @@
+//! The blocks of an ordinary text model around its linears (`lin`): embedding, norms, gated FFN activation, RoPE and KV
+//! cache writes, and attention, each one tuned kernel compiled for the model's `Shape`. A model's forward pass
+//! strings their `Op`s together (`muse.rs`: `run_chunk`); parts no other model has stay in the model's own files.
+
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use vk::{Context, Pipeline, PipelineOptions, Push};
+
+use super::lin::Op;
+
+/// Dimensions of an attention head.
+pub const HD: usize = 128;
+/// Most key-range splits (fattn_merge.comp).
+const MAX_SPLITS: usize = 48;
+
+pub const KV_F16: u32 = 0;
+pub const KV_Q8: u32 = 1;
+pub const KV_Q4: u32 = 2;
+
+/// Bytes of a cached K or V head.
+pub fn head_bytes(fmt: u32) -> usize {
+    match fmt {
+        KV_F16 => 256,
+        KV_Q8 => 144,
+        _ => 80,
+    }
+}
+
+/// What the kernels are compiled for (shape.glsl).
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// Residual width.
+    pub d: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    /// FFN width.
+    pub ff: usize,
+    /// The qkv rows end in `heads * HD` columns that gate the attention's output.
+    pub gated: bool,
+    /// KV slots of a sliding-window layer.
+    pub ring: usize,
+    /// Q and K heads are RMS-normed.
+    pub qk_norm: bool,
+}
+
+impl Shape {
+    /// Columns of q, and of the attention's output.
+    pub const fn hq(&self) -> usize {
+        self.heads * HD
+    }
+    /// Columns of a qkv row: q | k | v | (gate).
+    pub const fn qkv(&self) -> usize {
+        self.hq() * (1 + self.gated as usize) + 2 * self.kv_heads * HD
+    }
+    /// Bytes of a position's K and V in one layer.
+    pub fn kv_stride(&self, fmt: u32) -> usize {
+        2 * self.kv_heads * head_bytes(fmt)
+    }
+}
+
+pub struct Blocks {
+    pub shape: Shape,
+    spec: Vec<u32>,
+    ctx: Arc<Context>,
+    embed: Arc<Pipeline>,
+    norm: Arc<Pipeline>,
+    glu: Arc<Pipeline>,
+    rope_kv: Arc<Pipeline>,
+    fattn: Arc<Pipeline>,
+    merge: Arc<Pipeline>,
+    kv_copy: Arc<Pipeline>,
+}
+
+/// An int8 GEMM input: values and scales.
+pub type A8 = (u64, u64);
+
+/// The K/V an attention reads: positions from `pos0` on at `new`, older ones in the ring at `ring`; without a `window`
+/// all of them at `new`.
+pub struct Keys {
+    pub new: u64,
+    pub ring: u64,
+    pub window: Option<usize>,
+    pub fmt: u32,
+}
+
+impl Blocks {
+    pub fn new(ctx: &Arc<Context>, s: Shape) -> Result<Self> {
+        ensure!(s.d % 512 == 0 && s.d <= 8192 && s.ff % 512 == 0, "blocks: unsupported width {} or FFN width {}", s.d, s.ff);
+        ensure!(s.heads % 8 == 0 && s.heads % s.kv_heads == 0 && matches!(s.heads / s.kv_heads, 1 | 2 | 4 | 8 | 16), "blocks: unsupported heads {} / {}", s.heads, s.kv_heads);
+        let spec = [s.d, s.heads, s.kv_heads, s.ff, s.qkv(), s.gated as usize, s.ring, s.qk_norm as usize].map(|v| v as u32).to_vec();
+        let pipe = |name: &str, spv: &[u8]| Self::compile(ctx, &spec, name, spv);
+        Ok(Self {
+            embed: pipe("embed", shaders::EMBED)?,
+            norm: pipe("norm", shaders::NORM)?,
+            glu: pipe("glu", shaders::GLU)?,
+            rope_kv: pipe("rope_kv", shaders::ROPE_KV)?,
+            fattn: pipe("fattn", shaders::FATTN)?,
+            merge: pipe("fattn_merge", shaders::FATTN_MERGE)?,
+            kv_copy: pipe("kv_copy", shaders::KV_COPY)?,
+            shape: s,
+            ctx: ctx.clone(),
+            spec,
+        })
+    }
+
+    fn compile(ctx: &Arc<Context>, spec: &[u32], name: &str, spv: &[u8]) -> Result<Arc<Pipeline>> {
+        Ok(Arc::new(Pipeline::new(ctx, name, spv, &PipelineOptions { spec: spec.to_vec(), subgroup_size: Some(32) })?))
+    }
+
+    /// A model's own kernel, for the same shape.
+    pub fn pipe(&self, name: &str, spv: &[u8]) -> Result<Arc<Pipeline>> {
+        Self::compile(&self.ctx, &self.spec, name, spv)
+    }
+
+    /// x f32 [rows][d] from raw Q4_K embedding rows; `eps`: RMS-normed.
+    pub fn embed(&self, src: u64, x: u64, rows: usize, eps: Option<f32>) -> Op {
+        let push = Push::new().u64(src).u64(x).f32(eps.unwrap_or(1.0)).u32(eps.is_none() as u32);
+        Op { pl: self.embed.clone(), groups: [rows as u32, 1, 1], push }
+    }
+
+    /// A GEMM input of `mp` rows from the first `rows` of x f32: normed by (weights, eps), or as they are.
+    pub fn norm(&self, x: u64, w: Option<(u64, f32)>, (a, scales): A8, rows: usize, mp: usize) -> Op {
+        let (w, eps, mode) = w.map_or((0, 1.0, 2), |(w, eps)| (w, eps, 0));
+        let push = Push::new().u64(x).u64(0).u64(0).u64(w).u64(a).u64(0).f32(0.0).f32(eps).u32(rows as u32).u32(mp as u32).u32(mode).u32(0).u64(scales).u64(0);
+        Op { pl: self.norm.clone(), groups: [mp as u32, 1, 1], push }
+    }
+
+    /// The end of a sublayer: x += norm(y) * post, then the next GEMM input from x with norm weights `next`. `ablate`: a
+    /// unit vector to remove from what is added (or 0).
+    pub fn post_norm(&self, x: u64, y: u64, (post, eps_post): (u64, f32), (next, eps): (u64, f32), (a, scales): A8, ablate: u64, rows: usize, mp: usize) -> Op {
+        let push = Push::new().u64(x).u64(y).u64(post).u64(next).u64(a).u64(x).f32(eps_post).f32(eps).u32(rows as u32).u32(mp as u32).u32(1).u32(0).u64(scales).u64(ablate);
+        Op { pl: self.norm.clone(), groups: [mp as u32, 1, 1], push }
+    }
+
+    /// The FFN's down input: silu(gate) * up of gate_up f16 [rows][2 ff].
+    pub fn glu(&self, gate_up: u64, (a, scales): A8, rows: usize, mp: usize) -> Op {
+        let push = Push::new().u64(gate_up).u64(scales).u64(a).u32(rows as u32).u32(mp as u32);
+        Op { pl: self.glu.clone(), groups: [(mp * self.shape.ff / 512) as u32, 1, 1], push }
+    }
+
+    /// Q (in place in `qkv` [t][qkv]) and K normed by weights `qn`, `kn` and turned by `rope` (base), K/V in format `fmt` to
+    /// `kv`: token i to slot i, or of a ring (its slots, else 0) to that of its position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize) -> Op {
+        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32);
+        Op { pl: self.rope_kv.clone(), groups: [t as u32, 1, 1], push }
+    }
+
+    /// Where `attend` leaves the splits' (max, sum) when their outputs are at `part`, and the end of it all.
+    pub fn parts(&self, part: u64, splits: usize, t: usize) -> (u64, u64) {
+        let ml = part + ((splits * t * self.shape.hq() * 4) as u64).next_multiple_of(256);
+        (ml, ml + (splits * t * self.shape.heads * 2 * 4) as u64)
+    }
+
+    /// Causal attention of the t tokens at `pos0`, a workgroup per (KV head, tokens that share 16 waves, split of the key
+    /// range): partial outputs at `part`, for `merge`.
+    pub fn attend(&self, qkv: u64, k: &Keys, part: u64, splits: usize, pos0: usize, t: usize) -> Op {
+        let s = &self.shape;
+        let push = Push::new().u64(qkv).u64(k.new).u64(k.ring).u64(part).u64(self.parts(part, splits, t).0)
+            .u32(pos0 as u32).u32(k.window.is_some() as u32).u32(k.fmt).u32(k.window.unwrap_or(0) as u32).u32(t as u32).u32(splits as u32);
+        Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
+    }
+
+    /// The attention's output (gated by the qkv rows' last columns if `gated`), as the GEMM input of `o`.
+    pub fn merge(&self, qkv: u64, part: u64, splits: usize, (a, scales): A8, t: usize, mp: usize) -> Op {
+        assert!(splits <= MAX_SPLITS);
+        let push = Push::new().u64(part).u64(self.parts(part, splits, t).0).u64(qkv).u64(a).u32(splits as u32).u32(t as u32).u32(mp as u32).u32(0).u64(scales);
+        Op { pl: self.merge.clone(), groups: [mp as u32, 1, 1], push }
+    }
+
+    /// The K/V of the t tokens at `pos0` from `kv` to a window layer's ring.
+    pub fn commit(&self, kv: u64, ring: u64, fmt: u32, pos0: usize, t: usize) -> Op {
+        let (slots, stride) = (self.shape.ring, self.shape.kv_stride(fmt));
+        let n = t.min(slots);
+        let push = Push::new().u64(kv + ((t - n) * stride) as u64).u64(ring).u32(n as u32).u32((pos0 + t - n) as u32).u32(slots as u32).u32((stride / 4) as u32);
+        Op { pl: self.kv_copy.clone(), groups: [n as u32, 1, 1], push }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::quant::{f16_to_f32, f32_to_f16};
+    use vk::{Buffer, Cmd, Mem};
+
+    /// Attention of shapes with 1 to 16 query heads per KV head against an f64 reference (no model needed): a global and
+    /// a window layer, whose older keys are in the ring; the last tile is partial.
+    #[test]
+    fn attention_shapes() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        for kv_heads in [16, 8, 4, 2, 1] {
+            let s = Shape { d: 2048, heads: 16, kv_heads, ff: 4096, gated: false, ring: 320, qk_norm: false };
+            let b = Blocks::new(&ctx, s)?;
+            let (g, stride) = (s.heads / kv_heads, s.kv_stride(KV_F16) / 2);
+            for (window, pos0, t, splits) in [(None, 90, 53, 3), (Some(200), 450, 53, 2)] {
+                let n = pos0 + t;
+                let val = |i: usize| ((i.wrapping_mul(2654435761) >> 7) % 2001) as f32 / 1000.0 - 1.0;
+                let kv: Vec<u16> = (0..n * stride).map(|i| f32_to_f16(val(i + 7))).collect();
+                let q: Vec<f32> = (0..t * s.qkv()).map(|i| 3.0 * val(i)).collect();
+                let bytes = |x: usize| (x * 4).next_multiple_of(256);
+                let mp = 256;
+                let (kv_at, ring_at) = (bytes(q.len()), bytes(q.len()) + bytes(n * stride));
+                let part_at = ring_at + bytes(s.ring * stride);
+                let a_at = part_at + bytes(splits * t * (s.hq() + 2 * s.heads) + 64);
+                let sc_at = a_at + mp * s.hq();
+                let buf = Buffer::new(&ctx, (sc_at + mp * s.hq() / 64) as u64, Mem::Readback)?;
+                buf.write(0, &q);
+                for p in 0..n {
+                    let row = &kv[p * stride..(p + 1) * stride];
+                    match window {
+                        None => buf.write(kv_at + 2 * p * stride, row),
+                        Some(_) if p >= pos0 => buf.write(kv_at + 2 * (p - pos0) * stride, row),
+                        Some(_) => buf.write(ring_at + 2 * (p % s.ring) * stride, row),
+                    }
+                }
+                let at = |o: usize| buf.addr + o as u64;
+                let cmd = Cmd::new(&ctx)?;
+                cmd.begin(false)?;
+                b.attend(at(0), &Keys { new: at(kv_at), ring: at(ring_at), window, fmt: KV_F16 }, at(part_at), splits, pos0, t).record(&cmd);
+                b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp).record(&cmd);
+                cmd.host_barrier().end()?;
+                cmd.submit_wait()?;
+                let (a, sc) = (buf.read::<i8>(a_at, t * s.hq()), buf.read::<f32>(sc_at, mp * s.hq() / 256));
+                let mut worst = 0f64;
+                for ti in 0..t {
+                    let pos = pos0 + ti;
+                    for h in 0..s.heads {
+                        let qh = &q[ti * s.qkv() + h * HD..][..HD];
+                        let head = |p: usize, v: usize| &kv[p * stride + (v * kv_heads + h / g) * HD..][..HD];
+                        let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+                        let dots: Vec<f64> = (lo..=pos).map(|p| {
+                            qh.iter().zip(head(p, 0)).map(|(x, y)| *x as f64 * f16_to_f32(*y) as f64).sum::<f64>() / (HD as f64).sqrt()
+                        }).collect();
+                        let m = dots.iter().cloned().fold(f64::MIN, f64::max);
+                        let z: f64 = dots.iter().map(|d| (d - m).exp()).sum();
+                        for d in 0..HD {
+                            let want: f64 = dots.iter().enumerate().map(|(i, x)| (x - m).exp() / z * f16_to_f32(head(lo + i, 1)[d]) as f64).sum();
+                            let c = h * HD + d;
+                            let got = a[ti * s.hq() + c] as f64 * sc[c / 256 * mp + ti] as f64;
+                            worst = worst.max((got - want).abs());
+                        }
+                    }
+                }
+                eprintln!("{g} query heads per KV head, window {window:?}: max abs error {worst:.2e}");
+                assert!(worst < 1e-2, "{g} query heads per KV head, window {window:?}: {worst}");
+            }
+        }
+        Ok(())
+    }
+}

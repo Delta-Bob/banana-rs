@@ -24,8 +24,8 @@ shared uint lut[256];         // two levels as halves, by byte
 shared float16_t tcq[Q2 ? 448 : 1];
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Two { uvec2 v; };
 shared float sp[2][128];      // a wave's part of S, rows 0 .. 7
-#define MUSE_STAGE sh
-#include "muse.glsl"
+#define KV_STAGE sh
+#include "kv.glsl"
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>

@@ -1,6 +1,6 @@
 #version 460
-// Muse Glimmer RMS norms. D = 6656 = 13 * 512, so each of 256 threads owns 13 pairs of values.
-// mode 0: a8 = rms_norm(x[rows][D]) * wpre: int8 at out16 [padrows][D], scale per 256 columns at as8 [26][padrows]
+// RMS norms of residual rows. D = 512 W, so each of 256 threads owns W pairs of values.
+// mode 0: a8 = rms_norm(x[rows][D]) * wpre: int8 at out16 [padrows][D], scale per 256 columns at as8 [D / 256][padrows]
 //         (padding rows get scale 0)
 // mode 1: out32[rows][D] = x + rms_norm(y, wpost, eps_post) * wpost;
 //         a8 = rms_norm(out32, wpre, eps_pre), as in mode 0
@@ -10,32 +10,32 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define WG_REDUCE
 #include "common.glsl"
-#include "muse.glsl"
+#include "shape.glsl"
+#include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t x; uint64_t y; uint64_t wpost; uint64_t wpre; uint64_t out16; uint64_t out32;
     float eps_post; float eps_pre; uint rows; uint padrows; uint mode; uint pad; uint64_t as8; uint64_t dir;
 } p;
-const uint D = 6656u;
-#include "muse_a8.glsl"
+#include "a8.glsl"
 
 void main() {
     uint tid = gl_LocalInvocationID.x, r = gl_WorkGroupID.x;
     if (r >= p.rows) {
-        if (tid < 26u) F32(p.as8).v[tid * p.padrows + r] = 0.0;
+        if (tid < 2u * W) F32(p.as8).v[tid * p.padrows + r] = 0.0;
         return;
     }
     uint base = r * D;
     if (p.mode != 1u) {
-        float v[26], ss = 0.0;
-        [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        float v[W2], ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < W; j++) {
             uint i = 2u * tid + 512u * j;
             v[2u * j] = F32(p.x).v[base + i];
             v[2u * j + 1u] = F32(p.x).v[base + i + 1u];
             ss += v[2u * j] * v[2u * j] + v[2u * j + 1u] * v[2u * j + 1u];
         }
         float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_pre);
-        if (p.mode == 0u) [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        if (p.mode == 0u) [[unroll]] for (uint j = 0u; j < W; j++) {
             uint i = 2u * tid + 512u * j;
             v[2u * j] = v[2u * j] * rs * F32(p.wpre).v[i];
             v[2u * j + 1u] = v[2u * j + 1u] * rs * F32(p.wpre).v[i + 1u];
@@ -44,8 +44,8 @@ void main() {
         return;
     }
     // mode 1
-    float v[26], ss = 0.0, c = 0.0;
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+    float v[W2], ss = 0.0, c = 0.0;
+    [[unroll]] for (uint j = 0u; j < W; j++) {
         uint i = 2u * tid + 512u * j;
         v[2u * j] = F32(p.y).v[base + i];
         v[2u * j + 1u] = F32(p.y).v[base + i + 1u];
@@ -55,7 +55,7 @@ void main() {
     float rs = inversesqrt(wg_sum(ss) / float(D) + p.eps_post);
     if (p.dir != 0ul) c = wg_sum(c) * rs;
     float ss2 = 0.0;
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+    [[unroll]] for (uint j = 0u; j < W; j++) {
         uint i = 2u * tid + 512u * j;
         float a = F32(p.x).v[base + i] + v[2u * j] * rs * F32(p.wpost).v[i];
         float b = F32(p.x).v[base + i + 1u] + v[2u * j + 1u] * rs * F32(p.wpost).v[i + 1u];
@@ -70,7 +70,7 @@ void main() {
         ss2 += a * a + b * b;
     }
     float rs2 = inversesqrt(wg_sum(ss2) / float(D) + p.eps_pre);
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+    [[unroll]] for (uint j = 0u; j < W; j++) {
         uint i = 2u * tid + 512u * j;
         v[2u * j] = v[2u * j] * rs2 * F32(p.wpre).v[i];
         v[2u * j + 1u] = v[2u * j + 1u] * rs2 * F32(p.wpre).v[i + 1u];

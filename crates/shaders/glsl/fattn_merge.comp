@@ -1,29 +1,31 @@
 #version 460
-// Merge split-K attention partials (up to 48 splits) and apply act0 in one pass: part [splits][T][32][128] f32
-// (unnormalized) and part_ml [splits][T][32][2] (max, sum in log2 domain) -> int8 [padrows][4096] =
-// attn_out (* sigmoid(qkv gate columns 4608..8703) if `gate`), scale per 256 columns at as8 [16][padrows] (0 for padding rows).
+// Merge split-K attention partials (up to 48 splits) and apply the gate in one pass: part [splits][T][NH][128] f32
+// (unnormalized) and part_ml [splits][T][NH][2] (max, sum in log2 domain) -> int8 [padrows][HQ] =
+// attn_out (* sigmoid(the last HQ qkv columns) if GATED), scale per 256 columns at as8 [HQ / 256][padrows] (0 for padding rows).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-#include "muse.glsl"
+#include "shape.glsl"
+#include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t part; uint64_t part_ml; uint64_t qkv; uint64_t dst;
-    uint splits; uint t; uint padrows; uint gate; uint64_t as8;
+    uint splits; uint t; uint padrows; uint pad; uint64_t as8;
 } p;
-shared vec2 ml[48][32];
-shared float qmax[8][4];
+const uint K = HQ / 1024u;
+shared vec2 ml[48][NH];
+shared float qmax[8][K];
 
 void main() {
     uint tok = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     if (tok >= p.t) {
-        if (tid < 16u) F32(p.as8).v[tid * p.padrows + tok] = 0.0;
+        if (tid < HQ / 256u) F32(p.as8).v[tid * p.padrows + tok] = 0.0;
         return;
     }
-    if (tid < 32u) {
+    if (tid < NH) {
         float M = -1e30, L = 0.0;
         for (uint s = 0u; s < p.splits; s++) {
-            uint idx = (s * p.t + tok) * 64u + tid * 2u;
+            uint idx = (s * p.t + tok) * NH * 2u + tid * 2u;
             ml[s][tid] = vec2(F32(p.part_ml).v[idx], F32(p.part_ml).v[idx + 1u]);
             if (ml[s][tid].y > 0.0) M = max(M, ml[s][tid].x);
         }
@@ -32,22 +34,22 @@ void main() {
     }
     barrier();
     V4 part = V4(p.part), q = V4(p.qkv);
-    uint gate_row = tok * (8704u / 4u) + (4608u / 4u);
-    vec4 o[4];
-    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+    uint gate_row = tok * (QKV / 4u) + (QKV - HQ) / 4u;
+    vec4 o[K];
+    [[unroll]] for (uint k = 0u; k < K; k++) {
         uint j = tid + k * 256u, head = j >> 5u;
         vec4 a = vec4(0.0);
-        for (uint s = 0u; s < p.splits; s++) a += ml[s][head].x * part.v[(s * p.t + tok) * 1024u + j];
-        if (p.gate != 0u) a /= vec4(1.0) + exp(-q.v[gate_row + j]);
+        for (uint s = 0u; s < p.splits; s++) a += ml[s][head].x * part.v[(s * p.t + tok) * (HQ / 4u) + j];
+        if (GATED != 0u) a /= vec4(1.0) + exp(-q.v[gate_row + j]);
         o[k] = a;
         float m = subgroupMax(max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))));
         if (gl_SubgroupInvocationID == 0u) qmax[gl_SubgroupID][k] = m;
     }
     barrier();
     uint b = tid >> 6;   // 64 threads x 4 values share a scale
-    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+    [[unroll]] for (uint k = 0u; k < K; k++) {
         float s = max(max(qmax[2u * b][k], qmax[2u * b + 1u][k]) / 127.0, 1e-20), inv = 1.0 / s;
         if ((tid & 63u) == 0u) F32(p.as8).v[(4u * k + b) * p.padrows + tok] = s;
-        RwU32(p.dst + uint64_t(tok * 4096u + 1024u * k + 4u * tid)).v[0] = pack8(o[k].x, o[k].y, inv) | (pack8(o[k].z, o[k].w, inv) << 16u);
+        RwU32(p.dst + uint64_t(tok * HQ + 1024u * k + 4u * tid)).v[0] = pack8(o[k].x, o[k].y, inv) | (pack8(o[k].z, o[k].w, inv) << 16u);
     }
 }

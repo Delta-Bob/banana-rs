@@ -2,7 +2,7 @@
 // DFlash-2 drafter attention on the matrix units, split-K: workgroup = one wave = (KV head kh, 4 of the 16 block tokens,
 // split of the key range), its 16 rows are those tokens' 4 query heads on kh. Keys are the target context (positions
 // before pos0, in the ring) within 2048 of the token, then the whole block (not causal). Online softmax in the log2
-// domain; partials as in muse_fattn, combined by muse_fattn_merge. K/V are f16 [16][128] per position: K heads, V heads.
+// domain; partials as in fattn, combined by fattn_merge. K/V are f16 [16][128] per position: K heads, V heads.
 // RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
@@ -11,6 +11,7 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
+#include "shape.glsl"
 layout(local_size_x = 32) in;
 layout(push_constant) uniform P {
     uint64_t qkv;       // f32 [16][6144], q columns only
@@ -25,8 +26,8 @@ const uint T = 16u, WINDOW = 2048u, STRIDE = 4096u;
 // in uvec4: a staging tile [16][17] (Q, then K / V of 16 keys) and P [16][3]
 const uint TS = 17u, PO = 16u * TS;
 shared uvec4 sh[PO + 48u];
-#define MUSE_STAGE sh
-#include "muse.glsl"
+#define KV_STAGE sh
+#include "kv.glsl"
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -60,7 +61,7 @@ void main() {
         wave_sync();
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             uint kp = min(start + t * 16u + kq + 8u * h, end - 1u);
-            uint64_t a = (kp < p.pos0 ? p.kv_ring + uint64_t(kp % MUSE_RING * STRIDE) : p.kv_new + uint64_t((kp - p.pos0) * STRIDE)) + uint64_t(kh * 256u + 64u * bq);
+            uint64_t a = (kp < p.pos0 ? p.kv_ring + uint64_t(kp % RING * STRIDE) : p.kv_new + uint64_t((kp - p.pos0) * STRIDE)) + uint64_t(kh * 256u + 64u * bq);
             Raw rk = load_raw(a, MKV_F16);
             rv[h] = load_raw(a + uint64_t(2048u), MKV_F16);
             unpack_raw(rk, MKV_F16, (kq + 8u * h) * TS + 4u * bq);

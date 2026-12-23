@@ -1,4 +1,4 @@
-// Shared by gemm8 (prefill, both models) and muse_vgemm (decode): y [m][ldy] = a [m][k] * W^T.
+// Shared by gemm8 (prefill) and vgemm8 (decode): y [m][ldy] = a [m][k] * W^T.
 // a is int8 with a scale per row and 256 columns (as [k / 256][m] f32). W [n][k] is Meta's INT4 scheme (gemm8 also
 // takes Q8_0): 4-bit codes c
 // [n][k / 2] (per 64 values 32 bytes, low nibbles first) and a header h [n][k / 256] of two halves per 256 values:

@@ -1,5 +1,5 @@
 #version 460
-// Muse Glimmer decode GEMM: y [16][ldy] = a [16][k] * W^T for up to 16 tokens, on int8 matrix units. The weights are
+// Decode GEMM, for every model with int8 input: y [16][ldy] = a [16][k] * W^T for up to 16 tokens, on int8 matrix units. The weights are
 // read once whatever the token count, and that read is what bounds it. Formats and flags as in gemm8; BITS 8:
 // W is int8 [n][k] instead of 4-bit codes. Workgroup 16 rows x C columns, a wave per 32 columns of
 // each of SPLIT parts of the k range: a narrow matrix gets more workgroups that way. A step is 64 wide in k;

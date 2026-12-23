@@ -5,14 +5,11 @@
 use anyhow::{Context as _, Result};
 use vk::{Buffer, Mem};
 
-use super::{Engine, Image};
+use super::Engine;
+use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Snapshots per conversation (~70 MB each).
 const SNAPS: usize = 16;
-/// Host memory for parked conversations (a full 262k one takes ~2.5 GB); the most recent one stays regardless.
-const PARKED_BYTES: u64 = 5 << 30;
-/// Fewer tokens than this are read again rather than parked.
-const WORTH: usize = 4096;
 
 pub(super) struct Snap {
     pub at: usize,
@@ -31,21 +28,15 @@ impl Parked {
     fn bytes(&self) -> u64 {
         self.kv.size + self.snaps.iter().map(|s| s.rings.size).sum::<u64>()
     }
+
+    fn reusable(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
+        reusable(&self.tokens, &self.images, ends(&self.snaps, self.tokens.len()), ids, images)
+    }
 }
 
-/// How many tokens of a conversation a prompt can keep: all of them, or up to a snapshot. `images`: the prompt's, as
-/// (first slot, content key).
-fn reusable(tokens: &[u32], old: &[Image], snaps: &[Snap], ids: &[u32], images: &[(usize, u64)]) -> usize {
-    let mut common = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
-    for im in old {
-        if im.start < common && !images.contains(&(im.start, im.key)) {
-            common = im.start;
-        }
-    }
-    if common == tokens.len() && common < ids.len() {
-        return common;
-    }
-    snaps.iter().rev().map(|s| s.at).find(|&at| at <= common && at < ids.len()).unwrap_or(0)
+/// The positions a conversation of n tokens can go on from.
+fn ends(snaps: &[Snap], n: usize) -> impl Iterator<Item = usize> {
+    snaps.iter().map(|s| s.at).chain([n])
 }
 
 /// Drops the snapshot closest to its neighbours: never the first (the system prompt's), the last or the one at `keep`.
@@ -101,15 +92,19 @@ impl Engine {
 
     /// The most tokens `resume` could keep.
     pub fn reusable(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
-        self.parked.iter().map(|p| reusable(&p.tokens, &p.images, &p.snaps, ids, images))
-            .fold(reusable(&self.tokens, &self.images, &self.snaps, ids, images), usize::max)
+        self.parked.iter().map(|p| p.reusable(ids, images)).fold(self.keeps(ids, images), usize::max)
+    }
+
+    /// ... of the active conversation.
+    fn keeps(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
+        reusable(&self.tokens, &self.images, ends(&self.snaps, self.tokens.len()), ids, images)
     }
 
     /// Makes the conversation that shares the most with a prompt the active one, cut to what they share; the prompt
     /// goes on from the returned position. The one it replaces is parked.
     pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
-        let at = reusable(&self.tokens, &self.images, &self.snaps, ids, images);
-        let parked = self.parked.iter().map(|p| reusable(&p.tokens, &p.images, &p.snaps, ids, images)).enumerate().max_by_key(|p| p.1);
+        let at = self.keeps(ids, images);
+        let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1);
         if let Some((i, best)) = parked.filter(|p| p.1 > at) {
             let p = self.parked.remove(i);
             self.park(0)?;

@@ -1,9 +1,14 @@
 //! The GPU engine: Qwen4 (`qwen4`) and Muse Glimmer (`muse`), with the VRAM expert cache (`cache`) and the
 //! recording helpers Qwen4 uses.
 
+mod blocks;
 mod cache;
+mod convo;
+mod lin;
 pub mod muse;
+mod pack;
 pub mod qwen4;
+mod vit;
 
 use vk::{Cmd, Pipeline, Push, Timestamps};
 
@@ -87,6 +92,9 @@ struct Rec<'a, P> {
 impl<P> Rec<'_, P> {
     fn cmd(&self) -> &Cmd {
         &self.cmds[self.cur.get()]
+    }
+    fn op(&self, label: &str, op: lin::Op, barrier: bool) {
+        self.go(label, &op.pl, op.groups, op.push, barrier);
     }
     fn go(&self, label: &str, pl: &Pipeline, groups: [u32; 3], push: Push, barrier: bool) {
         self.cmd().dispatch(pl, groups, &push.0);

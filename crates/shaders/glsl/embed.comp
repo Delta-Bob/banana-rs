@@ -1,24 +1,24 @@
 #version 460
-// Muse Glimmer text token embedding on the GPU: raw Q4_K token embedding rows (one row per workgroup)
-// -> RMS-normalized (unless `raw`) f32 x rows (D = 6656 = 26 blocks of 256 values). Each of the first 208 threads owns
+// Token embedding on the GPU: raw Q4_K token embedding rows (one row per workgroup)
+// -> RMS-normalized (unless `raw`) f32 x rows (D <= 8192). Each of the first D / 32 threads owns
 // one 32-value Q4_K sub-block, keeps its decoded values in registers, then all 256 threads reduce the sum
 // of squares and write the normalized row.
 #extension GL_GOOGLE_include_directive : require
 #define WG_REDUCE
 #include "common.glsl"
+#include "shape.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P { uint64_t src; uint64_t dst; float eps; uint raw; } p;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RoV4 { uvec4 v[]; };
 
-const uint D = 6656u;
-const uint RB = 3744u; // 26 * 144-byte Q4_K blocks
+const uint RB = D / 256u * 144u; // Q4_K blocks
 
 uint byte_of(uint w, uint i) { return (w >> (8u * i)) & 255u; }
 
 void main() {
     uint tid = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x;
     uint blk = tid >> 3u, sb = tid & 7u;
-    bool on = tid < 208u;
+    bool on = tid < D / 32u;
     uint g = sb >> 1u, hi = sb & 1u;
     vec4 v[8];
     float ss = 0.0;

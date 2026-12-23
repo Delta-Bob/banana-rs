@@ -32,7 +32,8 @@ use anyhow::{Context as _, Result, bail};
 use model::gguf::Tensor;
 use vk::{Buffer, HostEvent};
 
-use super::{D, gpu_row_bytes, gpu_rows};
+use super::D;
+use crate::lin::{gpu_row_bytes, gpu_rows};
 
 /// The longest the CPU waits for the GPU to reach a doorbell before giving up (and releasing the GPU).
 const TIMEOUT: Duration = Duration::from_secs(60);

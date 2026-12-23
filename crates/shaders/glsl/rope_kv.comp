@@ -1,14 +1,13 @@
 #version 460
-// Muse Glimmer attention preparation: Q/K head RMS norm, local-layer RoPE, and K/V cache write.
-// One workgroup (8 warps) per token. Q is written back to qkv_gate in place; K/V go to kv_dst as
+// Attention preparation: Q/K head RMS norm (QKN), RoPE on adjacent pairs, and K/V cache write.
+// One workgroup (8 warps) per token. Q is written back to its row in place; K/V go to kv_dst as
 // [2 NKV][head_bytes] per token (K heads, V heads).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-#include "muse.glsl"
+#include "shape.glsl"
+#include "kv.glsl"
 layout(local_size_x = 256) in;
-layout(constant_id = 0) const uint NKV = 2u;       // the drafter has 8 KV heads, f16, and no gate columns
-layout(constant_id = 1) const uint QKV = 8704u;    // columns of a qkv row
 layout(push_constant) uniform P {
     uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t kv_dst;
     uint pos0; uint rope; uint fmt; float eps; float rope_base; uint ring;   // ring: K/V slots of kv_dst (0: position pos0 + t goes to slot t)
@@ -30,15 +29,16 @@ void main() {
     uint pos = p.pos0 + t;
     uint d0 = 4u * lane;
 
-    // Q: 32 heads, each warp handles 4 of them.
-    [[unroll]] for (uint it = 0u; it < 4u; it++) {
+    // Q: a warp handles every 8th head.
+    [[unroll]] for (uint it = 0u; it < NH / 8u; it++) {
         uint h = it * 8u + warp;
-        uint64_t a = p.qkv + uint64_t(t * QKV + h * MUSE_HD + d0) * 4ul;
+        uint64_t a = p.qkv + uint64_t(t * QKV + h * HD + d0) * 4ul;
         vec4 v = V4(a).v[0];
-        float ss = subgroupAdd(dot(v, v));
-        float r = inversesqrt(ss / float(MUSE_HD) + p.eps);
-        vec4 w = V4(p.qn + uint64_t(d0) * 4ul).v[0];
-        v = v * r * w;
+        if (QKN != 0u) {
+            float ss = subgroupAdd(dot(v, v));
+            float r = inversesqrt(ss / float(HD) + p.eps);
+            v = v * r * V4(p.qn + uint64_t(d0) * 4ul).v[0];
+        }
         if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
         V4(a).v[0] = v;
     }
@@ -47,11 +47,13 @@ void main() {
     uint hb = kv_head_bytes(p.fmt);
     uint64_t dst = p.kv_dst + uint64_t(p.ring != 0u ? pos % p.ring : t) * uint64_t(2u * NKV * hb);
     [[unroll]] for (uint u = warp; u < 2u * NKV; u += 8u) {
-        vec4 v = V4(p.qkv + uint64_t(t * QKV + 4096u + u * MUSE_HD + d0) * 4ul).v[0];
+        vec4 v = V4(p.qkv + uint64_t(t * QKV + HQ + u * HD + d0) * 4ul).v[0];
         if (u < NKV) {
-            float ss = subgroupAdd(dot(v, v));
-            float r = inversesqrt(ss / float(MUSE_HD) + p.eps);
-            v = v * r * V4(p.kn + uint64_t(d0) * 4ul).v[0];
+            if (QKN != 0u) {
+                float ss = subgroupAdd(dot(v, v));
+                float r = inversesqrt(ss / float(HD) + p.eps);
+                v = v * r * V4(p.kn + uint64_t(d0) * 4ul).v[0];
+            }
             if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
         }
         kv_store4(dst + uint64_t(u * hb), p.fmt, lane, v);

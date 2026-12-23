@@ -12,33 +12,11 @@ use model::quant::{f16_to_f32, f32_to_f16};
 use rayon::prelude::*;
 use vk::{Buffer, Cmd, Context, Mem};
 
+use crate::lin::{Fmt, Lin};
+
 const STAGE: usize = 128 << 20;
 /// Bytes of a Q4_K block.
 const Q4K: usize = 144;
-
-/// An `[n][k]` matrix: device addresses of its codes and headers.
-#[derive(Clone)]
-pub struct Lin {
-    pub w: u64,
-    pub h: u64,
-    /// Rows, padded to a multiple of 256.
-    pub n: usize,
-    pub k: usize,
-    /// int8 codes instead of 4-bit ones
-    pub wide: bool,
-}
-
-impl Lin {
-    pub fn rebase(&mut self, base: u64) {
-        self.w += base;
-        self.h += base;
-    }
-    /// Rows `r0 .. r0 + n`.
-    pub fn rows(&self, r0: usize, n: usize) -> Self {
-        let code = if self.wide { self.k } else { self.k / 2 };
-        Self { w: self.w + (r0 * code) as u64, h: self.h + (r0 * self.k / 64) as u64, n, ..*self }
-    }
-}
 
 type Fill<'a> = Box<dyn Fn(usize, &mut [u8]) + Sync + 'a>;
 
@@ -109,7 +87,7 @@ impl<'a> Packer<'a> {
                 o[2..].copy_from_slice(&f32_to_f16(f(2) * m as f32).to_le_bytes());
             }
         }));
-        Lin { w, h, n, k: nb * 256, wide: false }
+        Lin::one(Fmt::Int4, w, h, n, nb * 256)
     }
 
     /// A float matrix as int8, with a scale per 256 values.
@@ -132,7 +110,7 @@ impl<'a> Packer<'a> {
                 o.copy_from_slice(&(s as u32).to_le_bytes());
             }
         }));
-        Lin { w, h, n, k, wide: true }
+        Lin::one(Fmt::Int8, w, h, n, k)
     }
 
     /// Writes everything to a new device buffer.

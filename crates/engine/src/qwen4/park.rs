@@ -4,14 +4,11 @@
 use anyhow::Result;
 use vk::{Buffer, Cmd, Mem};
 
-use super::{Engine, IK_RING, Image, KV_HOT, mem_available};
+use super::{Engine, IK_RING, KV_HOT, mem_available};
+use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
-/// Host memory parked conversations may take (a full 262k one with q4r KV takes ~2.4 GB) ...
-const PARKED_BYTES: usize = 5 << 30;
-/// ... as long as programs can still take this much.
+/// Parked conversations also leave programs at least this much to take.
 const SPARE: u64 = 2 << 30;
-/// Fewer tokens than this are read again rather than parked.
-const WORTH: usize = 4096;
 const STAGE: usize = 64 << 20;
 
 pub(super) struct Parked {
@@ -33,16 +30,6 @@ impl Parked {
     fn reusable(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
         reusable(&self.tokens, &self.imgs, self.snaps.iter().map(|s| s.0), ids, images)
     }
-}
-
-/// How many tokens of a conversation a prompt can keep: up to one of the positions `ends` whose state is known.
-/// `images`: the prompt's, as (first slot, content key).
-fn reusable(tokens: &[u32], old: &[Image], ends: impl Iterator<Item = usize>, ids: &[u32], images: &[(usize, u64)]) -> usize {
-    let mut common = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
-    if let Some(im) = old.iter().find(|im| !images.contains(&(im.start, im.key))) {
-        common = common.min(im.start);
-    }
-    ends.filter(|&at| at <= common && at < ids.len()).max().unwrap_or(0)
 }
 
 impl Engine {
@@ -79,7 +66,7 @@ impl Engine {
         // the n-gram table in RAM counts as available, but should stay
         let table = self.w.ple_table.as_ref().filter(|_| crate::NGRAM_RAM.load(std::sync::atomic::Ordering::Relaxed)).map_or(0, |t| t.data.len());
         let spare = SPARE + table as u64;
-        while held + need + self.parked.iter().map(Parked::bytes).sum::<usize>() > PARKED_BYTES
+        while held + need + self.parked.iter().map(Parked::bytes).sum::<usize>() > PARKED_BYTES as usize
             || mem_available().is_some_and(|m| m < need as u64 + spare)
         {
             if self.parked.is_empty() {
