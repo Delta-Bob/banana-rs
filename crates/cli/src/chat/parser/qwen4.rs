@@ -42,7 +42,7 @@ impl Qwen {
                 self.tool.clear();
             }
             TOOL_END if self.mode == Mode::Tool => {
-                if let Some((name, args)) = parse_tool(&self.tool, stream.tools) {
+                if let Some((name, args)) = parse_tool(&self.tool, &stream.tools) {
                     stream.tool(name, args, out);
                 }
                 self.mode = Mode::Text;

@@ -13,7 +13,7 @@ use vk::{Buffer, Context, Pipeline, Push};
 use crate::blocks::{Blocks, CHAIN, HD, KV_F16, Shape};
 use crate::lin::{ADD, Lin};
 use crate::pack::Packer;
-use super::{D, Engine, HQ, RING, SHAPE};
+use super::{D, Engine, HQ, RING, ROWS, SHAPE, Span};
 
 const NKV: usize = 8;
 const DRAFT: Shape = Shape { kv_heads: NKV, gated: false, ..SHAPE };
@@ -63,10 +63,15 @@ pub struct Draft {
     /// BF16 [vocab][RANK] of a token as predecessor and as successor.
     prev: Vec<u8>,
     next: Vec<u8>,
-    /// The layers' K/V rings.
-    pub kv: u64,
-    /// The last block's candidates and their own scores, by position.
+}
+
+/// What a session's last block came to.
+#[derive(Default)]
+pub(super) struct Drafted {
+    /// Candidates and their own scores, by position.
     cands: Vec<([u32; TOP], [f32; TOP])>,
+    /// The selector's [position][RANK], from the block's first token on.
+    gate: Vec<f32>,
 }
 
 /// The rows of Q or K projections, reordered within each head from RoPE pairs (i, i + 64) to (2i, 2i + 1).
@@ -117,8 +122,6 @@ impl Draft {
             sel: pk.i8(&w.sel_hidden),
             prev: w.sel_prev.data.to_vec(),
             next: w.sel_next.data.to_vec(),
-            kv: 0,
-            cands: Vec::new(),
         };
         let buf = pk.upload(ctx)?;
         w.gguf.release_except(&[]);
@@ -170,83 +173,117 @@ impl Engine {
     }
 
     /// The tokens' context features -> K/V in the drafter's rings.
-    pub(super) fn feed(&self, d: &Draft, pos0: usize, t: usize, mp: usize, parents: u64) {
+    pub(super) fn feed(&self, d: &Draft, spans: &[Span], t: usize, mp: usize) {
         let a8 = (self.s.a8, self.s.as8);
         self.norm(t, mp, self.s.feat, Some((d.ctx_norm, d.eps)), a8);
         for (i, l) in d.layers.iter().enumerate() {
             self.gemm(&l.qkv.rows(HQ, QKV - HQ), a8, self.s.y + 4 * HQ as u64, QKV, mp, 0);
-            self.draft_rope(d, l, d.ring(i), pos0, t, RING, parents);
+            for x in spans {
+                self.draft_rope(d, l, x, self.draft_ring(x.session, i), RING);
+            }
+            self.cmd.barrier();
         }
     }
 
     /// Q (in `y`) and K normed and rotated, K/V to `kv`.
-    fn draft_rope(&self, d: &Draft, l: &Layer, kv: u64, pos0: usize, t: usize, ring: usize, parents: u64) {
-        d.blocks.rope_kv(self.s.y, (l.q_norm, l.k_norm, d.eps), kv, KV_F16, Some(d.rope_base), ring, pos0, t, parents).record(&self.cmd);
+    fn draft_rope(&self, d: &Draft, l: &Layer, x: &Span, kv: u64, ring: usize) {
+        let y = self.s.y + (x.r0 * QKV * 4) as u64;
+        d.blocks.rope_kv(y, (l.q_norm, l.k_norm, d.eps), kv, KV_F16, Some(d.rope_base), ring, x.pos0, x.t, x.parents).push(&self.cmd);
     }
 
     /// Drafts the 15 tokens after `last`, the token the next step runs first.
     pub fn draft(&mut self, last: u32) -> Result<()> {
-        let mut d = self.draft.take().context("no drafter")?;
-        let r = self.run_draft(&d, last);
-        if r.is_ok() {
-            use rayon::prelude::*;
-            let rows = unsafe { std::slice::from_raw_parts(self.logits.ptr() as *const f32, BLOCK * self.head.n()) };
-            d.cands = rows.par_chunks(self.head.n()).skip(1).map(|r| top(&r[..self.vocab])).collect();
-        }
-        self.draft = Some(d);
-        r
+        self.draft_all(&[(self.cur, last)])
     }
 
-    fn run_draft(&mut self, d: &Draft, last: u32) -> Result<()> {
-        let mut block = [d.mask; BLOCK];
-        block[0] = last;
-        self.prepare_embed_rows(&block)?;
+    /// `draft` for several sessions (session, its last token), `ROWS / BLOCK` at most.
+    pub fn draft_all(&mut self, lasts: &[(usize, u32)]) -> Result<()> {
+        self.begin()?;   // it moves rows of the drafter's too, so before that is taken
+        let d = self.draft.take().context("no drafter")?;
+        let r = self.run_draft(&d, lasts);
+        self.draft = Some(d);
+        r?;
+        use rayon::prelude::*;
+        let (n, mp) = (self.head.n(), lasts.len() * BLOCK);
+        let rows = unsafe { std::slice::from_raw_parts(self.logits.ptr() as *const f32, mp * n) };
+        let mut cands: Vec<_> = rows.par_chunks(n).map(|r| top(&r[..self.vocab])).collect();
+        for (k, &(i, _)) in lasts.iter().enumerate().rev() {
+            let gate = self.logits.read::<f32>(4 * (mp * n + k * BLOCK * RANK), BLOCK * RANK);
+            self.sessions[i].drafted = Drafted { cands: cands.split_off(k * BLOCK + 1), gate };
+            cands.pop();
+        }
+        Ok(())
+    }
+
+    fn run_draft(&mut self, d: &Draft, lasts: &[(usize, u32)]) -> Result<()> {
+        let mp = lasts.len() * BLOCK;
+        ensure!((1..=ROWS).contains(&mp), "drafts for {} sessions", lasts.len());
+        let mut spans = Vec::with_capacity(lasts.len());
+        for (k, &(session, last)) in lasts.iter().enumerate() {
+            let mut block = [d.mask; BLOCK];
+            block[0] = last;
+            self.prepare_embed_rows(&block, k * BLOCK)?;
+            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, parents: CHAIN });
+        }
         let s = &self.s;
         let a8 = (s.a8, s.as8);
-        self.cmd.begin(false)?;
         self.cmd.host_write_barrier();
-        self.embed_gpu(BLOCK, s.x, true);
-        for (i, l) in d.layers.iter().enumerate() {
-            self.conv_in(d, l.attn_norm, &l.conv[0]);
-            self.gemm(&l.qkv, a8, s.y, QKV, BLOCK, 0);
-            self.draft_rope(d, l, s.kv_tmp, self.pos, BLOCK, 0, CHAIN);
-            let part = s.y + (BLOCK * QKV * 4) as u64;
-            let part_ml = d.blocks.parts(part, SPLITS, BLOCK).0;
-            let push = Push::new().u64(s.y).u64(s.kv_tmp).u64(d.ring(i)).u64(part).u64(part_ml).u32(self.pos as u32).u32(SPLITS as u32);
-            self.cmd.dispatch(&d.dattn, [NKV as u32, BLOCK as u32 / 4, SPLITS as u32], &push.0).barrier();
-            d.blocks.merge(s.y, part, SPLITS, a8, BLOCK, BLOCK).record(&self.cmd);
-            self.gemm(&l.o, a8, s.y, D, BLOCK, 0);
-            self.conv(d, 0, l.conv[0].0, 1);
-            self.conv_in(d, l.ffn_norm, &l.conv[1]);
-            self.ffn(&l.gateup, &l.down, BLOCK, BLOCK);
-            self.conv(d, 0, l.conv[1].0, 1);
+        self.embed_gpu(mp, s.x, true);
+        let mut parts = Vec::with_capacity(spans.len());
+        let mut end = s.y + (mp * QKV * 4) as u64;
+        for _ in &spans {
+            let ml = d.blocks.parts(end, SPLITS, BLOCK);
+            parts.push((end, ml.0));
+            end = ml.1.next_multiple_of(256);
         }
-        self.norm(BLOCK, BLOCK, s.x, Some((d.output_norm, d.eps)), a8);
-        self.gemm(&self.head, a8, self.logits.addr, self.head.n(), BLOCK, 0);
-        self.gemm(&d.sel, a8, self.logits.addr + (4 * BLOCK * self.head.n()) as u64, RANK, BLOCK, 0);
+        for (i, l) in d.layers.iter().enumerate() {
+            self.conv_in(d, mp, l.attn_norm, &l.conv[0]);
+            self.gemm(&l.qkv, a8, s.y, QKV, mp, 0);
+            let new = |x: &Span| s.kv_tmp + (x.r0 * KV_STRIDE) as u64;
+            spans.iter().for_each(|x| self.draft_rope(d, l, x, new(x), 0));
+            self.cmd.barrier();
+            let y = |x: &Span| s.y + (x.r0 * QKV * 4) as u64;
+            for (x, &(part, ml)) in spans.iter().zip(&parts) {
+                let push = Push::new().u64(y(x)).u64(new(x)).u64(self.draft_ring(x.session, i)).u64(part).u64(ml).u32(x.pos0 as u32).u32(SPLITS as u32);
+                self.cmd.dispatch(&d.dattn, [NKV as u32, BLOCK as u32 / 4, SPLITS as u32], &push.0);
+            }
+            self.cmd.barrier();
+            for (x, &(part, _)) in spans.iter().zip(&parts) {
+                d.blocks.merge(y(x), part, SPLITS, (s.a8 + (x.r0 * HQ) as u64, s.as8 + 4 * x.r0 as u64), BLOCK, mp, BLOCK).push(&self.cmd);
+            }
+            self.cmd.barrier();
+            self.gemm(&l.o, a8, s.y, D, mp, 0);
+            self.conv(d, mp, 0, l.conv[0].0, 1);
+            self.conv_in(d, mp, l.ffn_norm, &l.conv[1]);
+            self.ffn(&l.gateup, &l.down, mp, mp);
+            self.conv(d, mp, 0, l.conv[1].0, 1);
+        }
+        self.norm(mp, mp, s.x, Some((d.output_norm, d.eps)), a8);
+        self.gemm(&self.head, a8, self.logits.addr, self.head.n(), mp, 0);
+        self.gemm(&d.sel, a8, self.logits.addr + (4 * mp * self.head.n()) as u64, RANK, mp, 0);
         self.cmd.host_barrier().end()?;
         self.cmd.submit_wait()
     }
 
     /// A sublayer's input: the normed residual through the convolution's first side.
-    fn conv_in(&self, d: &Draft, norm: u64, (base, proj): &(u64, Lin)) {
+    fn conv_in(&self, d: &Draft, mp: usize, norm: u64, (base, proj): &(u64, Lin)) {
         let a8 = (self.s.a8, self.s.as8);
-        self.norm(BLOCK, BLOCK, self.s.x, Some((norm, d.eps)), a8);
-        self.gemm(proj, a8, self.s.feat, DYN, BLOCK, 0);
-        self.conv(d, norm, *base, 0);
+        self.norm(mp, mp, self.s.x, Some((norm, d.eps)), a8);
+        self.gemm(proj, a8, self.s.feat, DYN, mp, 0);
+        self.conv(d, mp, norm, *base, 0);
     }
 
-    fn conv(&self, d: &Draft, norm: u64, base: u64, side: u32) {
+    fn conv(&self, d: &Draft, mp: usize, norm: u64, base: u64, side: u32) {
         let s = &self.s;
-        let push = Push::new().u64(s.x).u64(s.y).u64(norm).u64(base).u64(s.feat).u64(s.a8).u64(s.as8).f32(d.eps).u32(side);
-        self.cmd.dispatch(&d.conv, [BLOCK as u32, 1, 1], &push.0).barrier();
+        let push = Push::new().u64(s.x).u64(s.y).u64(norm).u64(base).u64(s.feat).u64(s.a8).u64(s.as8).f32(d.eps).u32(side).u32(mp as u32);
+        self.cmd.dispatch(&d.conv, [mp as u32, 1, 1], &push.0).barrier();
     }
 
-    /// Candidates for the `i`th drafted token and their scores (logits, without the target's scale and cap), given the token `prev` before it.
-    pub fn draft_scores(&self, i: usize, prev: u32) -> ([u32; TOP], [f32; TOP]) {
+    /// A session's candidates for the `i`th drafted token and their scores (logits, without the target's scale and cap), given the token `prev` before it.
+    pub fn draft_scores(&self, session: usize, i: usize, prev: u32) -> ([u32; TOP], [f32; TOP]) {
         let d = self.draft.as_ref().expect("no drafter");
-        let (ids, mut scores) = d.cands[i];
-        let gate = self.logits.read::<f32>(4 * (BLOCK * self.head.n() + (i + 1) * RANK), RANK);
+        let (ids, mut scores) = self.sessions[session].drafted.cands[i];
+        let gate = &self.sessions[session].drafted.gate[(i + 1) * RANK..][..RANK];
         let code = |table: &[u8], id: u32, j: usize| {
             let o = (id as usize * RANK + j) * 2;
             bf16_to_f32(u16::from_le_bytes([table[o], table[o + 1]]))
@@ -256,11 +293,5 @@ impl Engine {
             *s += from.iter().enumerate().map(|(j, f)| f * code(&d.next, id, j)).sum::<f32>();
         }
         (ids, scores)
-    }
-}
-
-impl Draft {
-    pub(super) fn ring(&self, layer: usize) -> u64 {
-        self.kv + (layer * RING * KV_STRIDE) as u64
     }
 }

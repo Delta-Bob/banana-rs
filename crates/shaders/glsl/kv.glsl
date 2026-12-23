@@ -1,6 +1,6 @@
 // The KV cache formats of blocks.rs, and helpers of its attention kernels.
 // Assumes common.glsl is included first.
-
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // The up to 16 tokens of a decode step form a tree, 4 bits of `parents` each: the path to token i, a bit per token. Its
 // position is the step's first plus its depth, bitCount(path) - 1.
@@ -15,9 +15,15 @@ const uint MKV_Q8 = 1u;
 const uint MKV_Q4 = 2u;
 
 // Bytes of one K-or-V head vector (128 values) in the cache format: 4 blocks of 32 values, q8 = f32 scale + int8,
-// q4 = f16 scale, f16 minimum + nibbles.
+// q4 = the blocks' headers (16 bits: `q4_range`), then all their nibbles.
 uint kv_head_bytes(uint fmt) {
-    return fmt == MKV_F16 ? 256u : fmt == MKV_Q8 ? 144u : 80u;
+    return fmt == MKV_F16 ? 256u : fmt == MKV_Q8 ? 144u : 72u;
+}
+// A q4 block's (scale, minimum) by its header: the scale's upper 9 bits as f16, and how many eighths of it the minimum is
+// below zero.
+vec2 q4_range(uint h) {
+    float s = unpackHalf2x16((h >> 1) & 0x7FC0u).x;
+    return vec2(s, s * -0.125 * float(h & 127u));
 }
 
 // Two values as int8 (scale 1 / inv) in the low 16 bits.
@@ -44,14 +50,17 @@ void kv_store4(uint64_t base, uint fmt, uint lane, vec4 v) {
         mn = min(mn, subgroupShuffleXor(mn, m));
     }
     if (fmt == MKV_Q4) {
-        uint sm = pack16(max((mx - mn) / 15.0, 5.9604644775390625e-8), mn);
-        vec2 u = unpackHalf2x16(sm);
+        // a value out of range by the rounding of these is off by a fraction of a step
+        float lo = min(mn, 0.0);
+        uint h = min(((packHalf2x16(vec2(max((mx - lo) / 15.0, 6.2e-5), 0.0)) + 32u) & 0x7FC0u) << 1, 0xF700u);
+        h |= uint(clamp(round(lo * -8.0 / q4_range(h).x), 0.0, 127.0));
+        vec2 u = q4_range(h);
         uvec4 q = uvec4(clamp(round((v - vec4(u.y)) / u.x), vec4(0.0), vec4(15.0)));
         uint packed = q.x | (q.y << 4u) | (q.z << 8u) | (q.w << 12u);
-        uint64_t hb = base + uint64_t(block) * 20ul;
-        if (sub == 0u) RwU32(hb).v[0] = sm;
+        uint hs = h | (subgroupShuffleXor(h, 8u) << 16);
+        if (sub == 0u && (block & 1u) == 0u) RwU32(base + uint64_t(2u * block)).v[0] = hs;
         uint nb = subgroupShuffleXor(packed, 1u);
-        if ((sub & 1u) == 0u) RwU32(hb + 4ul + uint64_t(sub >> 1u) * 4ul).v[0] = packed | (nb << 16u);
+        if ((sub & 1u) == 0u) RwU32(base + 8ul + uint64_t(16u * block + 2u * sub)).v[0] = packed | (nb << 16u);
     } else {
         float amax = max(abs(mn), abs(mx));
         float scale = max(amax / 127.0, 5.9604644775390625e-8);
@@ -65,38 +74,72 @@ void kv_store4(uint64_t base, uint fmt, uint lane, vec4 v) {
     }
 }
 
-// A 32-value block of a cached head: load_raw reads it (q4: 5 words, q8: 9, f16: 16), unpack_raw writes it as 32
-// halves to four uvec4 of shared memory (the includer defines KV_STAGE, its array).
-#ifdef KV_STAGE
+// 32-value block `b` of the cached head at `at`: load_raw reads it (q4: the header and 4 words, q8: 9 words, f16: 16).
 struct Raw { uvec4 a, b, c, d; };
-Raw load_raw(uint64_t a, uint fmt) {
+Raw load_raw(uint64_t at, uint b, uint fmt) {
     Raw r;
     r.a = r.b = r.c = r.d = uvec4(0u);
-    RwU32 q = RwU32(a);
-    r.a = uvec4(q.v[0], q.v[1], q.v[2], q.v[3]); r.b.x = q.v[4];
-    if (fmt != MKV_Q4) { r.b.yzw = uvec3(q.v[5], q.v[6], q.v[7]); r.c.x = q.v[8]; }
+    if (fmt == MKV_Q4) {
+        RwU32 q = RwU32(at + uint64_t(8u + 16u * b));
+        r.b.x = RwU32(at + uint64_t(4u * (b >> 1))).v[0] >> (16u * (b & 1u)) & 0xFFFFu;
+        r.a = uvec4(q.v[0], q.v[1], q.v[2], q.v[3]);
+        return r;
+    }
+    RwU32 q = RwU32(at + uint64_t(b * (kv_head_bytes(fmt) >> 2)));
+    r.a = uvec4(q.v[0], q.v[1], q.v[2], q.v[3]); r.b = uvec4(q.v[4], q.v[5], q.v[6], q.v[7]); r.c.x = q.v[8];
     if (fmt == MKV_F16) { r.c.yzw = uvec3(q.v[9], q.v[10], q.v[11]); r.d = uvec4(q.v[12], q.v[13], q.v[14], q.v[15]); }
     return r;
 }
-void unpack_raw(Raw r, uint fmt, uint at) {
-    if (fmt == MKV_F16) {
-        KV_STAGE[at] = r.a; KV_STAGE[at + 1u] = r.b; KV_STAGE[at + 2u] = r.c; KV_STAGE[at + 3u] = r.d;
-    } else if (fmt == MKV_Q8) {
-        float sc = uintBitsToFloat(r.a.x) * 127.0;
-        uint w[8] = uint[](r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w, r.c.x);
-        [[unroll]] for (uint j = 0u; j < 4u; j++) {
-            vec4 x = unpackSnorm4x8(w[2u * j]) * sc, y = unpackSnorm4x8(w[2u * j + 1u]) * sc;
-            KV_STAGE[at + j] = uvec4(packHalf2x16(x.xy), packHalf2x16(x.zw), packHalf2x16(y.xy), packHalf2x16(y.zw));
-        }
-    } else {
-        vec2 u = unpackHalf2x16(r.a.x);
-        vec4 sc = vec4(u.x * 255.0), mn = vec4(u.y);
-        uint w[4] = uint[](r.a.y, r.a.z, r.a.w, r.b.x);
-        [[unroll]] for (uint j = 0u; j < 4u; j++) {
-            vec4 e = fma(unpackUnorm4x8(w[j] & 0x0F0F0F0Fu), sc, mn), o = fma(unpackUnorm4x8((w[j] >> 4u) & 0x0F0F0F0Fu), sc, mn);
-            KV_STAGE[at + j] = uvec4(packHalf2x16(vec2(e.x, o.x)), packHalf2x16(vec2(e.y, o.y)), packHalf2x16(vec2(e.z, o.z)), packHalf2x16(vec2(e.w, o.w)));
-        }
+// Its largest magnitude.
+float raw_max(Raw r, uint fmt) {
+    if (fmt == MKV_Q8) return uintBitsToFloat(r.a.x) * 127.0;
+    if (fmt == MKV_Q4) {
+        vec2 u = q4_range(r.b.x);
+        return max(-u.y, u.y + 15.0 * u.x);
     }
+    uvec4 q[4] = uvec4[](r.a, r.b, r.c, r.d);
+    float m = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        vec2 v = abs(unpackHalf2x16(q[i >> 2][i & 3u]));
+        m = max(m, max(v.x, v.y));
+    }
+    return m;
+}
+// 8 values as int8 (scale 1 / inv), those of even index first: the order the 4-bit codes unpack to.
+uvec2 pack8_group(vec4 a, vec4 b, float inv) {
+    return uvec2(pack8(a.x, a.z, inv) | (pack8(b.x, b.z, inv) << 16u), pack8(a.y, a.w, inv) | (pack8(b.y, b.w, inv) << 16u));
+}
+// The block as int8 (scale 1 / inv, which no value exceeds), a `pack8_group` per 8 values.
+uint[8] unpack_raw8(Raw r, uint fmt, float inv) {
+    uint o[8];
+    if (fmt == MKV_Q4) {
+        // code * step + minimum in 8.8 fixed point, offset by 128
+        vec2 u = q4_range(r.b.x) * inv * 256.0;
+        u16vec2 st = u16vec2(uint(round(u.x))), mn = u16vec2(uint(max(u.y + 128.5 * 256.0, 0.0)));
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint x = r.a[i >> 1] >> (4u * (i & 1u));
+            uint lo = packUint2x16(unpackUint2x16(x & 0x000F000Fu) * st + mn), hi = packUint2x16(unpackUint2x16((x >> 8) & 0x000F000Fu) * st + mn);
+            o[i] = (((lo >> 8) & 0x00FF00FFu) | (hi & 0xFF00FF00u)) ^ 0x80808080u;
+        }
+        return o;
+    }
+    uvec4 q[4] = uvec4[](r.a, r.b, r.c, r.d);
+    [[unroll]] for (uint i = 0u; i < 8u; i += 2u) {
+        vec4 a, b;
+        if (fmt == MKV_Q8) {
+            uint n = i + 1u;
+            float s = uintBitsToFloat(r.a.x) * 127.0;
+            a = unpackSnorm4x8(q[n >> 2][n & 3u]) * s;
+            b = unpackSnorm4x8(q[(n + 1u) >> 2][(n + 1u) & 3u]) * s;
+        } else {
+            uvec4 v = q[i >> 1];
+            a = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+            b = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));
+        }
+        uvec2 x = pack8_group(a, b, inv);
+        o[i] = x.x; o[i + 1u] = x.y;
+    }
+    return o;
 }
 // max / sum over the 16 lanes that hold a row of a 16 x 16 accumulator
 float rowmax16(float x) {
@@ -108,4 +151,3 @@ float rowsum16(float x) {
     return x;
 }
 void wave_sync() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
-#endif

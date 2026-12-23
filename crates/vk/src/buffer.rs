@@ -131,8 +131,23 @@ pub struct SparseBuffer {
     pub size: u64,
     pub addr: u64,
     pub page: u64,
-    memory_type: u32,
-    pages: Vec<Option<vk::DeviceMemory>>,
+    /// Memory types of VRAM and of system RAM (write-combined).
+    types: [u32; 2],
+    pages: Vec<Option<Arc<Page>>>,
+}
+
+/// Memory of one or more sparse buffers.
+struct Page {
+    ctx: Arc<Context>,
+    mem: vk::DeviceMemory,
+    /// in system RAM
+    host: bool,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        unsafe { self.ctx.device.free_memory(self.mem, None) }
+    }
 }
 
 impl SparseBuffer {
@@ -147,14 +162,19 @@ impl SparseBuffer {
         let buffer = unsafe { d.create_buffer(&info, None)? };
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         ensure!(page % req.alignment == 0, "page {page} is not a multiple of the sparse block {}", req.alignment);
-        let memory_type = ctx.memory_type(vk::MemoryPropertyFlags::DEVICE_LOCAL, req.memory_type_bits)?;
+        let types = [ctx.memory_type(Mem::Device.flags(), req.memory_type_bits)?, ctx.memory_type(Mem::Upload.flags(), req.memory_type_bits)?];
         let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let n = size.div_ceil(page) as usize;
-        Ok(Self { ctx: ctx.clone(), buffer, size, addr, page, memory_type, pages: vec![None; n] })
+        Ok(Self { ctx: ctx.clone(), buffer, size, addr, page, types, pages: vec![None; n] })
     }
 
     /// Makes `[0, bytes)` resident, allocating and binding pages that are missing. Blocks until bound.
     pub fn ensure_resident(&mut self, bytes: u64) -> Result<()> {
+        self.ensure_in(bytes, false)
+    }
+
+    /// `ensure_resident`, the missing pages in system RAM if `host`.
+    pub fn ensure_in(&mut self, bytes: u64, host: bool) -> Result<()> {
         let d = &self.ctx.device;
         let want = bytes.div_ceil(self.page) as usize;
         let mut binds = Vec::new();
@@ -166,23 +186,61 @@ impl SparseBuffer {
             let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(self.page)
-                .memory_type_index(self.memory_type)
+                .memory_type_index(self.types[host as usize])
                 .push_next(&mut flags)
                 .push_next(&mut prio);
             let mem = unsafe { d.allocate_memory(&info, None) }.context("allocating a sparse page")?;
-            self.pages[i] = Some(mem);
-            let off = i as u64 * self.page;
-            binds.push(
-                vk::SparseMemoryBind::default()
-                    .resource_offset(off)
-                    .size(self.page)
-                    .memory(mem),
-            );
+            self.pages[i] = Some(Arc::new(Page { ctx: self.ctx.clone(), mem, host }));
+            binds.push(self.slot(i).memory(mem));
         }
+        self.bind(&binds)
+    }
+
+    /// The bytes that are bound, and how many of them, from the start, are in VRAM.
+    pub fn bound(&self) -> (u64, u64) {
+        let n = |vram: bool| self.pages.iter().take_while(|p| p.as_ref().is_some_and(|p| !(vram && p.host))).count() as u64 * self.page;
+        (n(false), n(true))
+    }
+
+    fn slot(&self, i: usize) -> vk::SparseMemoryBind {
+        vk::SparseMemoryBind::default().resource_offset(i as u64 * self.page).size(self.page)
+    }
+
+    /// Takes the whole pages of `[0, bytes)` from `of`: the same memory. This buffer has none yet.
+    pub fn share(&mut self, of: &Self, bytes: u64) -> Result<()> {
+        let n = (bytes / self.page) as usize;
+        self.pages[..n].clone_from_slice(&of.pages[..n]);
+        self.bind(&(0..n).map(|i| self.slot(i).memory(self.pages[i].as_ref().unwrap().mem)).collect::<Vec<_>>())
+    }
+
+    /// The bytes, from the start, whose memory is also `of`'s.
+    pub fn common(&self, of: &Self) -> u64 {
+        self.pages.iter().zip(&of.pages).take_while(|p| matches!(p, (Some(a), Some(b)) if Arc::ptr_eq(a, b))).count() as u64 * self.page
+    }
+
+    /// Whether the page of byte `at` is another buffer's too.
+    pub fn shared(&self, at: u64) -> bool {
+        self.pages.get((at / self.page) as usize).is_some_and(|p| p.as_ref().is_some_and(|p| Arc::strong_count(p) > 1))
+    }
+
+    /// The bytes in VRAM, a shared page's divided among its buffers.
+    pub fn vram(&self) -> u64 {
+        self.pages.iter().flatten().filter(|p| !p.host).map(|p| self.page / Arc::strong_count(p) as u64).sum()
+    }
+
+    /// Frees the pages past `[0, bytes)`. Nothing submitted may still use them.
+    pub fn trim(&mut self, bytes: u64) -> Result<()> {
+        let from = (bytes.div_ceil(self.page) as usize).min(self.pages.len());
+        let gone: Vec<(usize, Arc<Page>)> = (from..self.pages.len()).filter_map(|i| Some((i, self.pages[i].take()?))).collect();
+        self.bind(&gone.iter().map(|(i, _)| self.slot(*i)).collect::<Vec<_>>())
+    }
+
+    fn bind(&self, binds: &[vk::SparseMemoryBind]) -> Result<()> {
         if binds.is_empty() {
             return Ok(());
         }
-        let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let d = &self.ctx.device;
+        let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(binds)];
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
         let info = [vk::BindSparseInfo::default().buffer_binds(&bb)];
         unsafe {
@@ -200,9 +258,6 @@ impl Drop for SparseBuffer {
         unsafe {
             let _ = d.queue_wait_idle(self.ctx.queue);
             d.destroy_buffer(self.buffer, None);
-            for m in self.pages.iter().flatten() {
-                d.free_memory(*m, None);
-            }
         }
     }
 }

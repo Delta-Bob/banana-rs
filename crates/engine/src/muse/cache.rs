@@ -1,11 +1,11 @@
 //! The prompt cache. The global layers' KV is append-only, so going back to an earlier position only needs the ring
-//! buffers of that time: `save` keeps some (`Snap`s). A conversation another one replaces moves to host memory
-//! (`Parked`), and `resume` continues whichever shares the most with a prompt.
+//! buffers of that time: `save` keeps some (`Snap`s). `resume` puts a prompt into one of the sessions: one it goes on
+//! from, or a copy of what it shares with any other. A conversation another one replaces moves to host memory (`Parked`).
 
 use anyhow::{Context as _, Result};
 use vk::{Buffer, Mem};
 
-use super::Engine;
+use super::{Engine, KV_PAGE, Session};
 use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Snapshots per conversation (~70 MB each).
@@ -45,6 +45,13 @@ fn thin(snaps: &mut Vec<Snap>, keep: usize) -> Snap {
     snaps.remove(i)
 }
 
+impl Session {
+    /// How much of the conversation a prompt can keep.
+    fn keeps(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
+        reusable(&self.tokens, &self.images, ends(&self.snaps, self.tokens.len()), ids, images)
+    }
+}
+
 impl Engine {
     /// Snapshots the current position.
     pub fn save(&mut self) -> Result<()> {
@@ -53,20 +60,22 @@ impl Engine {
 
     /// `save`, without dropping the snapshot at `keep` to make room.
     fn save_keeping(&mut self, keep: usize) -> Result<()> {
-        if self.saved() == Some(self.pos) {
+        let at = self.on().pos;
+        if self.saved() == Some(at) {
             return Ok(());
         }
-        let rings = if self.snaps.len() < SNAPS { Buffer::new(&self.ctx, self.kv.size, Mem::Readback)? } else { thin(&mut self.snaps, keep).rings };
-        self.cmd.begin(false)?;
-        self.cmd.copy(&self.kv, 0, &rings, 0, rings.size).end()?;
+        let size = self.on().rings.size;
+        let rings = if self.on().snaps.len() < SNAPS { Buffer::new(&self.ctx, size, Mem::Readback)? } else { thin(&mut self.on_mut().snaps, keep).rings };
+        self.begin()?;
+        self.cmd.copy(&self.on().rings, 0, &rings, 0, size).end()?;
         self.cmd.submit_wait()?;
-        self.snaps.push(Snap { at: self.pos, rings });
+        self.on_mut().snaps.push(Snap { at, rings });
         Ok(())
     }
 
     /// The last snapshot's position.
     pub fn saved(&self) -> Option<usize> {
-        self.snaps.last().map(|s| s.at)
+        self.on().snaps.last().map(|s| s.at)
     }
 
     /// Goes back to the last snapshot.
@@ -79,71 +88,124 @@ impl Engine {
         if at == 0 {
             return self.reset();
         }
-        self.snaps.retain(|s| s.at <= at);
-        let rings = &self.snaps.last().filter(|s| s.at == at).context("no snapshot there")?.rings;
-        self.cmd.begin(false)?;
-        self.cmd.copy(rings, 0, &self.kv, 0, rings.size).end()?;
+        self.stage.settle()?;
+        self.on_mut().snaps.retain(|s| s.at <= at);
+        self.begin()?;
+        let s = self.on();
+        let rings = &s.snaps.last().filter(|s| s.at == at).context("no snapshot there")?.rings;
+        self.cmd.copy(rings, 0, &s.rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
-        self.pos = at;
-        self.tokens.truncate(at);
-        self.images.retain(|im| im.start < at);
-        Ok(())
+        let bytes = (at * self.stride) as u64;
+        let s = self.on_mut();
+        s.pos = at;
+        s.tokens.truncate(at);
+        s.images.retain(|im| im.start < at);
+        s.global.iter_mut().try_for_each(|b| b.trim(bytes))
     }
 
     /// The most tokens `resume` could keep.
     pub fn reusable(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
-        self.parked.iter().map(|p| p.reusable(ids, images)).fold(self.keeps(ids, images), usize::max)
+        self.parked.iter().map(|p| p.reusable(ids, images)).chain(self.sessions.iter().map(|s| s.keeps(ids, images))).max().unwrap_or(0)
     }
 
-    /// ... of the active conversation.
-    fn keeps(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
-        reusable(&self.tokens, &self.images, ends(&self.snaps, self.tokens.len()), ids, images)
-    }
-
-    /// Makes the conversation that shares the most with a prompt the active one, cut to what they share; the prompt
-    /// goes on from the returned position. The one it replaces is parked.
-    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
-        let at = self.keeps(ids, images);
-        let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1);
-        if let Some((i, best)) = parked.filter(|p| p.1 > at) {
-            let p = self.parked.remove(i);
-            self.park(0)?;
-            self.unpark(p, best)?;
-            return Ok(best);
+    /// Makes a session not in `busy` (a bit each) the current one, with as much of a prompt as any known conversation
+    /// shares with it; the prompt goes on from the returned position. What it replaces is parked.
+    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32) -> Result<usize> {
+        let free = |i: &usize| busy >> i & 1 == 0;
+        let keeps: Vec<usize> = self.sessions.iter().map(|s| s.keeps(ids, images)).collect();
+        let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > 0);
+        let at = self.reusable(ids, images);
+        // a session that goes on, losing little; else the emptiest or longest unused one
+        let goes_on = (0..keeps.len()).filter(free).find(|&i| keeps[i] == at && self.sessions[i].pos - at < WORTH);
+        let i = goes_on.or_else(|| (0..keeps.len()).filter(free).min_by_key(|&i| (self.sessions[i].pos >= WORTH, self.sessions[i].used)));
+        let i = i.context("every session is busy")?;
+        self.select(i);
+        if goes_on.is_none() && self.on().pos - keeps[i] >= WORTH {
+            self.park(keeps[i])?;
         }
-        if self.pos - at >= WORTH {
-            self.park(at)?;
-        }
-        if at < self.pos {
-            self.back_to(at)?;
+        if keeps[i] == at {
+            if at < self.on().pos {
+                self.back_to(at)?;
+            }
+        } else if let Some((p, _)) = parked.filter(|p| p.1 == at) {
+            // `park` may have put another one behind it, or dropped the oldest
+            let p = p.min(self.parked.len() - 1);
+            let p = if self.parked[p].reusable(ids, images) == at { p } else {
+                match self.parked.iter().position(|p| p.reusable(ids, images) == at) {
+                    Some(p) => p,
+                    None => { self.reset()?; return Ok(0) }
+                }
+            };
+            let p = self.parked.remove(p);
+            self.unpark(p, at)?;
+        } else {
+            let from = keeps.iter().position(|&k| k == at).unwrap();
+            self.fork(from, at)?;
         }
         Ok(at)
     }
 
-    /// Copies the active conversation to host memory, if it is worth it; it can still go `back_to(at)`.
+    /// Copies to the current session what another one has read by now of a prompt without images, if that is more than its
+    /// own start of it. Returns where the prompt goes on.
+    pub fn catch_up(&mut self, ids: &[u32]) -> Result<usize> {
+        let (at, from) = self.sessions.iter().enumerate().map(|(i, s)| (s.keeps(ids, &[]), i)).max().unwrap();
+        if at > self.on().pos {
+            self.fork(from, at)?;
+        }
+        Ok(self.on().pos)
+    }
+
+    /// Makes the first `at` tokens of session `from` the current one's too. They share the caches' whole pages.
+    fn fork(&mut self, from: usize, at: usize) -> Result<()> {
+        let bytes = (at * self.stride) as u64;
+        self.reset()?;
+        let [a, b] = self.sessions.get_disjoint_mut([from, self.cur]).unwrap();
+        a.global.iter().zip(&mut b.global).try_for_each(|(x, y)| y.share(x, bytes))?;
+        b.pos = at;
+        self.make_room(self.cur, at)?;
+        self.begin()?;
+        let (a, b) = (&self.sessions[from], self.on());
+        let whole = bytes / KV_PAGE * KV_PAGE;
+        if whole < bytes {
+            a.global.iter().zip(&b.global).for_each(|(x, y)| { self.cmd.copy(x, whole, y, whole, bytes - whole); });
+        }
+        let rings = a.snaps.iter().find(|s| s.at == at).map_or(&a.rings, |s| &s.rings);
+        self.cmd.copy(rings, 0, &b.rings, 0, rings.size).end()?;
+        self.cmd.submit_wait()?;
+        let (tokens, images) = (a.tokens[..at].to_vec(), a.images.iter().filter(|im| im.start < at).cloned().collect());
+        let s = self.on_mut();
+        (s.tokens, s.images) = (tokens, images);
+        self.save()
+    }
+
+    /// Copies the current conversation to host memory, if it is worth it; it can still go `back_to(at)`.
     fn park(&mut self, at: usize) -> Result<()> {
-        if self.pos < WORTH {
+        let pos = self.on().pos;
+        if pos < WORTH {
             return Ok(());
         }
         self.save_keeping(at)?;
-        let bytes = (self.pos * self.stride) as u64;
-        let kv = Buffer::new(&self.ctx, bytes * self.kv_global.len() as u64, Mem::Readback)?;
-        self.cmd.begin(false)?;
-        for (i, b) in self.kv_global.iter().enumerate() {
+        let bytes = (pos * self.stride) as u64;
+        self.begin()?;
+        let s = self.on();
+        let kv = Buffer::new(&self.ctx, bytes * s.global.len() as u64, Mem::Readback)?;
+        for (i, b) in s.global.iter().enumerate() {
             self.cmd.copy(b, 0, &kv, i as u64 * bytes, bytes);
         }
         let mut snaps = Vec::new();
-        for s in self.snaps.iter().filter(|s| s.at <= at) {
+        for s in s.snaps.iter().filter(|s| s.at <= at) {
             let rings = Buffer::new(&self.ctx, s.rings.size, Mem::Readback)?;
             self.cmd.copy(&s.rings, 0, &rings, 0, rings.size);
             snaps.push(Snap { at: s.at, rings });
         }
         self.cmd.end()?;
         self.cmd.submit_wait()?;
-        let snaps = std::mem::replace(&mut self.snaps, snaps);
+        let s = self.on_mut();
+        let snaps = std::mem::replace(&mut s.snaps, snaps);
+        let p = Parked { tokens: s.tokens.clone(), images: s.images.clone(), snaps, kv };
         // an older copy of the same conversation is of no more use
-        self.parked.retain(|p| !self.tokens.starts_with(&p.tokens));
-        self.keep(Parked { tokens: self.tokens.clone(), images: self.images.clone(), snaps, kv });
+        self.parked.retain(|q| !p.tokens.starts_with(&q.tokens));
+        self.keep(p);
         Ok(())
     }
 
@@ -155,29 +217,31 @@ impl Engine {
         }
     }
 
-    /// Makes the first `at` tokens of `p` active. If that leaves much of it out, it also stays parked.
+    /// Makes the first `at` tokens of `p` the current conversation. If that leaves much of it out, it also stays parked.
     fn unpark(&mut self, mut p: Parked, at: usize) -> Result<()> {
         let (all, bytes) = ((p.tokens.len() * self.stride) as u64, (at * self.stride) as u64);
-        for b in &mut self.kv_global {
-            b.ensure_resident(bytes)?;
-        }
+        self.reset()?;
+        self.make_room(self.cur, at)?;
+        self.begin()?;
+        let s = self.on();
         let rings = &p.snaps.iter().find(|s| s.at == at).context("no snapshot there")?.rings;
-        self.cmd.begin(false)?;
-        for (i, b) in self.kv_global.iter().enumerate() {
+        for (i, b) in s.global.iter().enumerate() {
             self.cmd.copy(&p.kv, i as u64 * all, b, 0, bytes);
         }
-        self.cmd.copy(rings, 0, &self.kv, 0, rings.size).end()?;
+        self.cmd.copy(rings, 0, &s.rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
-        self.pos = at;
-        self.tokens = p.tokens[..at].to_vec();
-        self.images = p.images.iter().filter(|im| im.start < at).cloned().collect();
-        self.snaps.clear();
+        let s = self.on_mut();
+        s.pos = at;
+        s.tokens = p.tokens[..at].to_vec();
+        s.images = p.images.iter().filter(|im| im.start < at).cloned().collect();
+        s.snaps.clear();
+        s.global.iter_mut().try_for_each(|b| b.trim(bytes))?;
         if p.tokens.len() - at >= WORTH {
             self.keep(p);
             return self.save();
         }
         p.snaps.retain(|s| s.at <= at);
-        self.snaps = p.snaps;
+        self.on_mut().snaps = p.snaps;
         Ok(())
     }
 }

@@ -49,7 +49,7 @@ impl MuseParser {
         let body = String::from_utf8_lossy(&self.tool).into_owned();
         self.tool.clear();
         let MuseMode::Tool(recipient) = &self.mode else { return };
-        if let Some((name, args)) = parse_atem(&body, recipient, stream.tools) {
+        if let Some((name, args)) = parse_atem(&body, recipient, &stream.tools) {
             stream.tool(name, args, out);
         } else if !body.trim().is_empty() {
             // Malformed tool markup: keep it as visible text rather than dropping it.
@@ -205,7 +205,7 @@ mod tests {
 
     const IDS: MuseTokens = MuseTokens { eom: 10, eot: 11, start: 12, message: 13 };
 
-    fn new_parser(tools: &[Value]) -> Parser<'_> {
+    fn new_parser(tools: &[Value]) -> Parser {
         Parser::new(true, &[], tools, Some(IDS))
     }
     fn ev_detail(ev: Ev) -> (String, String) {

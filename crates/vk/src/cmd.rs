@@ -32,20 +32,25 @@ pub struct Cmd {
 
 impl Cmd {
     pub fn new(ctx: &Arc<Context>) -> Result<Self> {
-        Self::on(ctx, ctx.queue)
+        Self::on(ctx, ctx.queue, ctx.queue_family)
     }
 
     /// A command buffer for the second queue (`Context::queue2`).
     pub fn new2(ctx: &Arc<Context>) -> Result<Self> {
-        Self::on(ctx, ctx.queue2)
+        Self::on(ctx, ctx.queue2, ctx.queue_family)
     }
 
-    fn on(ctx: &Arc<Context>, queue: vk::Queue) -> Result<Self> {
+    /// One for the DMA engine (`Context::dma`): copies only.
+    pub fn dma(ctx: &Arc<Context>) -> Result<Self> {
+        Self::on(ctx, ctx.dma.0, ctx.dma.1)
+    }
+
+    fn on(ctx: &Arc<Context>, queue: vk::Queue, family: u32) -> Result<Self> {
         let d = &ctx.device;
         let pool = unsafe {
             d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(ctx.queue_family)
+                    .queue_family_index(family)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?

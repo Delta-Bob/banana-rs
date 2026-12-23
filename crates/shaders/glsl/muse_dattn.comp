@@ -26,8 +26,9 @@ const uint T = 16u, WINDOW = 2048u, STRIDE = 4096u;
 // in uvec4: a staging tile [16][17] (Q, then K / V of 16 keys) and P [16][3]
 const uint TS = 17u, PO = 16u * TS;
 shared uvec4 sh[PO + 48u];
-#define KV_STAGE sh
 #include "kv.glsl"
+// 32 f16 values
+void stage(Raw r, uint at) { sh[at] = r.a; sh[at + 1u] = r.b; sh[at + 2u] = r.c; sh[at + 3u] = r.d; }
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -61,10 +62,10 @@ void main() {
         wave_sync();
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             uint kp = min(start + t * 16u + kq + 8u * h, end - 1u);
-            uint64_t a = (kp < p.pos0 ? p.kv_ring + uint64_t(kp % RING * STRIDE) : p.kv_new + uint64_t((kp - p.pos0) * STRIDE)) + uint64_t(kh * 256u + 64u * bq);
-            Raw rk = load_raw(a, MKV_F16);
-            rv[h] = load_raw(a + uint64_t(2048u), MKV_F16);
-            unpack_raw(rk, MKV_F16, (kq + 8u * h) * TS + 4u * bq);
+            uint64_t a = (kp < p.pos0 ? p.kv_ring + uint64_t(kp % RING * STRIDE) : p.kv_new + uint64_t((kp - p.pos0) * STRIDE)) + uint64_t(kh * 256u);
+            Raw rk = load_raw(a, bq, MKV_F16);
+            rv[h] = load_raw(a + uint64_t(2048u), bq, MKV_F16);
+            stage(rk, (kq + 8u * h) * TS + 4u * bq);
         }
         wave_sync();
         ACC s = ACC(0.0);
@@ -74,7 +75,7 @@ void main() {
             s = coopMatMulAdd(qa[d], kb, s);
         }
         wave_sync();
-        [[unroll]] for (uint h = 0u; h < 2u; h++) unpack_raw(rv[h], MKV_F16, (kq + 8u * h) * TS + 4u * bq);
+        [[unroll]] for (uint h = 0u; h < 2u; h++) stage(rv[h], (kq + 8u * h) * TS + 4u * bq);
         uint kp = start + t * 16u + col;
         bool grow = false;
         [[unroll]] for (uint i = 0u; i < 8u; i++) {

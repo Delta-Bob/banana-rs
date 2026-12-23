@@ -45,6 +45,17 @@ impl<'a> Packer<'a> {
         off as u64
     }
 
+    /// A plane whose rows alternate, 16 at a time, every `step` bytes.
+    fn tiles(&mut self, row: usize, step: usize, rows: usize, fill: Fill<'a>) -> u64 {
+        self.plane(16 * row, rows / 16, Box::new(move |i, o| {
+            let mut v = vec![0; row];
+            for r in 0..16 {
+                fill(16 * i + r, &mut v);
+                v.chunks_exact(step).zip(o.chunks_exact_mut(16 * step)).for_each(|(v, o)| o[r * step..(r + 1) * step].copy_from_slice(v));
+            }
+        }))
+    }
+
     pub fn f32s(&mut self, v: &[f32]) -> u64 {
         let v: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.plane(v.len(), 1, Box::new(move |_, o| o.copy_from_slice(&v)))
@@ -65,7 +76,7 @@ impl<'a> Packer<'a> {
         let (nb, n) = (rows[0].len() / Q4K, rows.len().next_multiple_of(256));
         let rows = Arc::new(rows);
         let r = rows.clone();
-        let w = self.plane(nb * 128, n, Box::new(move |i, o| {
+        let w = self.tiles(nb * 128, 32, n, Box::new(move |i, o| {
             for (o, b) in o.chunks_exact_mut(128).zip(r[i.min(r.len() - 1)].chunks_exact(Q4K)) {
                 o.copy_from_slice(&b[16..]);
             }
@@ -99,7 +110,7 @@ impl<'a> Packer<'a> {
             let s: Vec<u16> = v.chunks(256).map(|b| f32_to_f16(b.iter().fold(1e-6, |m, x| x.abs().max(m)) / 127.0)).collect();
             (v, s)
         };
-        let w = self.plane(k, n, Box::new(move |i, o| {
+        let w = self.tiles(k, 64, n, Box::new(move |i, o| {
             let (v, s) = scaled(i);
             for (j, (o, x)) in o.iter_mut().zip(v).enumerate() {
                 *o = (x / f16_to_f32(s[j / 256])).round().clamp(-127.0, 127.0) as i8 as u8;

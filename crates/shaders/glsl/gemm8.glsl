@@ -1,7 +1,7 @@
 // Shared by gemm8 (prefill) and vgemm8 (decode): y [m][ldy] = a [m][k] * W^T.
 // a is int8 with a scale per row and 256 columns (as [k / 256][m] f32). W [n][k] is Meta's INT4 scheme (gemm8 also
 // takes Q8_0): 4-bit codes c
-// [n][k / 2] (per 64 values 32 bytes, low nibbles first) and a header h [n][k / 256] of two halves per 256 values:
+// [n / 16][k / 64][16][64] (per 64 values 32 bytes, low nibbles first: the kernels' loads take whole cache lines) and a header h [n][k / 256] of two halves per 256 values:
 // weight = c * h.x - h.y. The products are exact in integers; h.y only needs the sums of a.
 layout(push_constant) uniform P { uint64_t a; uint64_t as; uint64_t w; uint64_t h; uint64_t y; uint n; uint k; uint ldy; uint m; uint flags; uint ka; } p;   // ka: columns of a whole row of a and W (gemm8: k may be a part of them)
 const uint F_F16 = 1u, F_ADD = 2u;   // y is f16; add to y (f32)

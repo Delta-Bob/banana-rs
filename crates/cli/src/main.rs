@@ -7,6 +7,7 @@ mod repeats;
 mod speculate;
 mod hub;
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -42,6 +43,9 @@ enum Cmd {
         /// KV cache format.
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
+        /// Requests to work on at once, each with its own context of --ctx-size (Muse only).
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+        parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8080)]
@@ -112,6 +116,7 @@ fn base_model(g: &model::gguf::Gguf) -> Result<String> {
 struct Settings {
     ctx: usize,
     kv: String,
+    parallel: usize,
     spec: bool,
     vision: bool,
     ablate: Option<Option<PathBuf>>,
@@ -185,7 +190,7 @@ impl Router {
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec)?;
+        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec, s.parallel)?;
         let sp = m.sampling;
         eprintln!("  context   {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
@@ -325,9 +330,9 @@ fn fail(api: Api, req: Option<Request>, out: Out, msg: &str) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { model, ctx_size, kv, host, port, spec_off, vision_off, ngram_ram, ablate } => {
+        Cmd::Serve { model, ctx_size, kv, parallel, host, port, spec_off, vision_off, ngram_ram, ablate } => {
             engine::NGRAM_RAM.store(ngram_ram, std::sync::atomic::Ordering::Relaxed);
-            let s = Settings { ctx: ctx_size, kv, spec: !spec_off, vision: !vision_off, ablate };
+            let s = Settings { ctx: ctx_size, kv, parallel: parallel as usize, spec: !spec_off, vision: !vision_off, ablate };
             serve(model, host, port, s)
         }
         Cmd::Models => {
@@ -416,30 +421,101 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
         }
     });
 
+    work(router, rx, pinned)
+}
+
+/// Serves the jobs: Qwen4 one after the other, Muse as many at once as it has sessions.
+fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()> {
     let mut id = 0;
-    for job in rx {
-        id += 1;
-        if !pinned
-            && let Some(b) = wants(router.build, &job.body)
-            && let Err(e) = router.select(b)
-        {
-            reject(id, job, &e);
-            continue;
+    let mut waiting: VecDeque<Job> = VecDeque::new();
+    let mut active: Vec<(JobReply, chat::Run)> = Vec::new();
+    // time that decoding is owed for a long prompt's chunks
+    let mut owed = std::time::Duration::ZERO;
+    loop {
+        if active.is_empty() && waiting.is_empty() {
+            match rx.recv() {
+                Ok(job) => waiting.push_back(job),
+                Err(_) => return Ok(()),
+            }
         }
-        let m = match router.model() {
-            Ok(m) => m,
-            Err(e) => {
+        waiting.extend(rx.try_iter());
+        while let Some(job) = waiting.front() {
+            let other = wants(router.build, &job.body).filter(|_| !pinned);
+            // another model has to wait for the sessions to end, and everything after it for that model
+            if !active.is_empty() && (other.is_some() || active.len() >= router.model()?.sessions()) {
+                break;
+            }
+            let job = waiting.pop_front().unwrap();
+            id += 1;
+            if let Some(b) = other
+                && let Err(e) = router.select(b)
+            {
                 reject(id, job, &e);
                 continue;
             }
-        };
-        if let Some((mut reply, g)) = prepare_job(m, id, job) {
-            let result = m.generate(&g, &mut |ev| reply.out.ev(ev));
-            reply.finish(result);
+            let m = match router.model() {
+                Ok(m) => m,
+                Err(e) => {
+                    reject(id, job, &e);
+                    continue;
+                }
+            };
+            let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
+            if m.sessions() == 0 {
+                let result = m.generate(&g, &mut |ev| reply.out.ev(ev));
+                reply.finish(result);
+                continue;
+            }
+            match m.start(&g, id, &mut active.iter_mut().map(|(_, r)| r).collect::<Vec<_>>()) {
+                Ok(run) => active.push((reply, run)),
+                Err(e) => reply.finish(Err(e)),
+            }
         }
+        if active.is_empty() {
+            continue;
+        }
+        let m = router.model()?;
+        let t = std::time::Instant::now();
+        // prompts first, the shortest one before the others: rounds pay with many sessions. Only a long prompt shares the
+        // time with those that already decode
+        let prompt = (0..active.len()).filter(|&i| active[i].1.left() > 0 && !active[i].1.waits(active.iter().map(|a| &a.1))).min_by_key(|&i| active[i].1.left());
+        let decoding = active.iter().any(|(_, r)| r.left() == 0);
+        if let Some(i) = prompt.filter(|_| !decoding || owed.is_zero()) {
+            let (reply, run) = &mut active[i];
+            let long = run.left() > LONG;
+            let r = m.prefill(run);
+            if long && decoding {
+                owed = t.elapsed();
+            }
+            if r.is_err() || !run.alive(&mut |ev| reply.out.ev(ev)) {
+                let (reply, run) = active.remove(i);
+                reply.finish(r.map(|_| run.stopped()));
+            }
+            continue;
+        }
+        let (mut at, mut outs, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (reply, run)) in active.iter_mut().enumerate().filter(|(_, (_, r))| r.left() == 0) {
+            at.push(i);
+            outs.push(&mut reply.out);
+            runs.push(run);
+        }
+        match m.round(&mut runs, &mut |i, ev| outs[i].ev(ev)) {
+            Ok(done) => for (i, d) in done.into_iter().rev() {
+                active.remove(at[i]).0.finish(Ok(d));
+            },
+            // the engine's state is unknown: none of them can go on
+            Err(e) => for i in at.into_iter().rev() {
+                active.remove(i).0.finish(Err(anyhow::anyhow!("{e:#}")));
+            },
+        }
+        owed = owed.saturating_sub(t.elapsed());
+        // a prompt that waits also needs signs of life
+        active.iter_mut().filter(|(_, r)| r.left() > 0).for_each(|(reply, r)| { r.alive(&mut |ev| reply.out.ev(ev)); });
     }
-    Ok(())
 }
+
+/// Prompts longer than this take turns with decoding.
+const LONG: usize = 8192;
 
 fn not_found(req: Request, path: &str) {
     eprintln!("404 {} {path}", req.method());

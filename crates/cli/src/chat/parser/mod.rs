@@ -12,13 +12,13 @@ enum Format {
     Muse(muse::MuseParser),
 }
 
-pub(super) struct Parser<'a> {
+pub(super) struct Parser {
     format: Format,
-    stream: Stream<'a>,
+    stream: Stream,
 }
 
-impl<'a> Parser<'a> {
-    pub(super) fn new(thinking: bool, stop: &'a [String], tools: &'a [Value], muse: Option<MuseTokens>) -> Self {
+impl Parser {
+    pub(super) fn new(thinking: bool, stop: &[String], tools: &[Value], muse: Option<MuseTokens>) -> Self {
         let format = match muse {
             Some(ids) => Format::Muse(muse::MuseParser::new(ids)),
             None => Format::Qwen4(qwen4::Qwen::new(thinking)),
@@ -53,20 +53,20 @@ enum Channel {
     MuseThink,
 }
 
-struct Stream<'a> {
+struct Stream {
     bytes: Vec<u8>,
     held: String,
-    stop: &'a [String],
+    stop: Vec<String>,
     keep: usize,
-    tools: &'a [Value],
+    tools: Vec<Value>,
     tools_called: bool,
     alive: bool,
 }
 
-impl<'a> Stream<'a> {
-    fn new(stop: &'a [String], tools: &'a [Value]) -> Self {
+impl Stream {
+    fn new(stop: &[String], tools: &[Value]) -> Self {
         let keep = stop.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
-        Self { bytes: Vec::new(), held: String::new(), stop, keep, tools, tools_called: false, alive: true }
+        Self { bytes: Vec::new(), held: String::new(), stop: stop.to_vec(), keep, tools: tools.to_vec(), tools_called: false, alive: true }
     }
 
     /// Keep incomplete UTF-8 for the next token. Replace malformed bytes immediately.

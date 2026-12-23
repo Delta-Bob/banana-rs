@@ -54,6 +54,7 @@ cargo build --release
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | context in tokens |
+| `--parallel <n>` | `1` | conversations muse decodes at the same time, up to 4, each with the full context |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or, for Qwen4, `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
@@ -69,6 +70,17 @@ cargo build --release
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
 
 all of them do chat, reasoning, tools and images over openai/anthropic apis.
+
+## Several agents at once
+`--parallel 4` lets muse decode up to 4 conversations together, each with its own 262k context. what they have in common is read and stored once.
+
+| 4 agents | decode, all together |
+|---|---:|
+| 8k context each | 295 tok/s |
+| 254k each, all different | 184 tok/s |
+| 254k each, the same code base | 195 tok/s |
+
+one agent alone gets 93 tok/s at 254k. four different 254k contexts don't fit in 16 GB, so the rest goes to system ram (32 GB is enough) and is streamed in. prompts are read one after another, about 3 minutes for each 254k.
 
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.

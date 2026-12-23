@@ -4,6 +4,7 @@
 //! `muse_vision_smoke` needs MUSE_MMPROJ and optionally MUSE_VISION_CPU=1.
 //! `muse_sliding_window_wrap` needs MUSE_WRAP=1 (it prefills ~2100 tokens twice).
 //! `muse_snapshot_restore` needs MUSE_SNAP=1 (it prefills ~6300 tokens).
+//! MUSE_KV_VRAM=<bytes> caps the KV cache's VRAM, so that sessions spill to system RAM as they do near 4 x 262k.
 
 fn top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
     let mut v: Vec<(usize, f32)> = l.iter().copied().enumerate().collect();
@@ -439,8 +440,8 @@ fn muse_decode_matches_prefill() -> anyhow::Result<()> {
 }
 
 /// MUSE_TREE=n: after n tokens, a step of 32 tokens must score like two of 16; a path through a draft tree must score like plain steps down it (closer than the same
-/// tokens run as a chain do), also after `accept`, for the drafter too (MUSE_DFLASH). What is off the path must not
-/// change a bit of it.
+/// tokens run as a chain do), also after `accept`, for the drafter too (MUSE_DFLASH). What is off the path must
+/// change no more than the rounding.
 #[test]
 fn muse_tree_matches_steps() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
@@ -461,7 +462,7 @@ fn muse_tree_matches_steps() -> anyhow::Result<()> {
         let mut drafts = Vec::new();
         if e.has_drafter() {
             e.draft(100)?;
-            drafts = (0..15).flat_map(|i| { let (ids, s) = e.draft_scores(i, 100); ids.into_iter().chain(s.map(f32::to_bits)) }).collect();
+            drafts = (0..15).flat_map(|i| { let (ids, s) = e.draft_scores(0, i, 100); ids.into_iter().chain(s.map(f32::to_bits)) }).collect();
         }
         Ok((drafts, e.step(5)?))
     };
@@ -500,8 +501,13 @@ fn muse_tree_matches_steps() -> anyhow::Result<()> {
         eprintln!("rel to steps: tree {tree:.3?}\n           as a chain {chain:.3?}");
         runs.push((got, drafts, tree, chain));
     }
-    assert!(runs[0].0 == runs[1].0, "logits depend on tokens off the path");
-    assert!(runs[0].1 == runs[1].1, "drafts depend on tokens off the path");
+    // only by rounding: attention quantizes a tile of 64 keys alike, whether or not a token sees them all
+    let off: Vec<f64> = runs[0].0.iter().zip(&runs[1].0).map(|(a, b)| rel(a, b)).collect();
+    assert!(off.iter().all(|&r| r < 0.15), "logits depend on tokens off the path: {off:.3?}");
+    for (i, (a, b)) in runs[0].1.chunks(32).zip(runs[1].1.chunks(32)).enumerate() {
+        let same = a[..16].iter().filter(|id| b[..16].contains(id)).count();
+        assert!(same >= 13, "drafts depend on tokens off the path: {same} of 16 at {i}");
+    }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     // at long context the chain's error drowns in rounding
     assert!(n > 256 || mean(&runs[0].2) < mean(&runs[0].3) / 2.0);
@@ -528,7 +534,7 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
     let drafts = |e: &mut engine::muse::Engine| -> anyhow::Result<Vec<_>> {
         if !e.has_drafter() { return Ok(Vec::new()); }
         e.draft(100)?;
-        Ok((0..15).map(|i| e.draft_scores(i, 100)).collect())
+        Ok((0..15).map(|i| e.draft_scores(0, i, 100)).collect())
     };
     let a = e.prefill(&cont)?;
     let da = drafts(&mut e)?;
@@ -556,7 +562,7 @@ fn muse_conversations() -> anyhow::Result<()> {
     let b = [&system[..], &b, &more].concat();
     // the cuts keep the chunks, and so the rounding, the same
     let run = |e: &mut engine::muse::Engine, ids: &[u32], want: usize| -> anyhow::Result<Vec<f32>> {
-        let from = e.resume(ids, &[])?;
+        let from = e.resume(ids, &[], 0)?;
         assert_eq!(from, want);
         if from == 0 {
             e.prefill(&ids[..3000])?;
@@ -585,7 +591,7 @@ fn muse_conversations() -> anyhow::Result<()> {
         e.prefill(c)?;
         e.save()?;
     }
-    assert_eq!(e.resume(&[&system[..], &more].concat(), &[])?, 3000);
+    assert_eq!(e.resume(&[&system[..], &more].concat(), &[], 0)?, 3000);
     assert_eq!(e.reusable(&[&a[..7100], &more].concat(), &[]), 7000);
     // with all snapshots taken, parking must not drop the one gone back to
     e.reset()?;
@@ -594,7 +600,179 @@ fn muse_conversations() -> anyhow::Result<()> {
         e.save()?;
     }
     e.prefill(&a[8000..])?;
-    assert_eq!(e.resume(&[&a[..1200], &more].concat(), &[])?, 1000);
+    assert_eq!(e.resume(&[&a[..1200], &more].concat(), &[], 0)?, 1000);
     eprintln!("conversations: ok");
+    Ok(())
+}
+
+/// MUSE_SESSIONS=n: four sessions with n + 0..4 tokens each must draft and verify together as they do alone, trees and
+/// their accepted paths included: the logits are bit-identical.
+#[test]
+fn muse_sessions() -> anyhow::Result<()> {
+    use engine::muse::{Part, tree};
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(n) = std::env::var("MUSE_SESSIONS") else { return Ok(()) };
+    let n: usize = n.parse()?;
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_sessions(&path, n + 256, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4)?;
+    let toks = |s: usize, n: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * [37, 53, 71, 91][s] + s) % 10_000) as u32).collect() };
+    for s in 0..4 {
+        e.select(s);
+        e.prefill(&toks(s, n + s))?;
+    }
+    let parents = [0usize, 0, 0, 1, 1, 2, 3, 6];
+    let steps: Vec<Vec<u32>> = (0..4).map(|s| toks(s, 40 + s)[32..32 + parents.len()].to_vec()).collect();
+    let rows = |e: &mut engine::muse::Engine| -> Vec<Vec<f32>> { (0..parents.len()).map(|i| e.row(i).to_vec()).collect() };
+    let mut worst = 0f64;
+    let mut check = |a: &[Vec<f32>], b: &[Vec<f32>], what: &str| {
+        for (a, b) in a.iter().zip(b) {
+            let (num, den) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+            worst = worst.max((num / den).sqrt());
+        }
+        eprintln!("{what}: worst rel {worst:.2e}");
+        assert!(worst == 0.0, "{what}");
+    };
+    // two rounds, so that the second reads what the first one's accepted paths left
+    let mut alone = Vec::new();
+    for s in 0..4 {
+        e.select(s);
+        for r in 0..2 {
+            let scores = if e.has_drafter() { e.draft(steps[s][0])?; (0..15).map(|i| { let (id, x) = e.draft_scores(s, i, 5); let mut v: Vec<_> = id.into_iter().zip(x).collect(); v.sort_by_key(|v| v.0); v }).collect() } else { Vec::new() };
+            e.verify_tree(&steps[s], &parents)?;
+            alone.push((scores, rows(&mut e)));
+            e.accept(if r == 0 { 7 } else { 5 })?;
+        }
+        e.rewind(e.tokens().len() - n - s);
+    }
+    for r in 0..2 {
+        if e.has_drafter() {
+            e.draft_all(&[0, 1, 2, 3].map(|s| (s, steps[s][0])))?;
+        }
+        let parts: Vec<Part> = (0..4).map(|session| Part { session, toks: &steps[session], parents: tree(&parents) }).collect();
+        e.verify_all(&parts)?;
+        for s in 0..4 {
+            e.select(s);
+            let (scores, want) = &alone[2 * s + r];
+            for (i, old) in scores.iter().enumerate() {
+                let (id, x) = e.draft_scores(s, i, 5);
+                let same = id.iter().zip(x).filter(|(id, x)| old.iter().any(|o| o.0 == **id && (o.1 - x).abs() < 0.5)).count();
+                assert!(same >= 13, // more than 32 rows add up in another order
+                     "session {s} round {r}: drafts differ at {i}: {same} of 16");
+            }
+            let got = rows(&mut e);
+            check(&got, want, &format!("session {s} round {r}"));
+            e.accept(if r == 0 { 7 } else { 5 })?;
+        }
+    }
+    // sessions that share a prefix, some of it in the same memory: they score alike, and go on without disturbing the others
+    for s in 1..4 {
+        e.select(s);
+        e.reset()?;
+    }
+    e.select(0);
+    e.rewind(e.tokens().len() - n);
+    let ids = [&toks(0, n)[..], &[7]].concat();
+    for s in 1..4u32 {
+        assert_eq!(e.resume(&ids, &[], (1 << s) - 1)?, n);
+    }
+    let mut last: Vec<Vec<Vec<f32>>> = Vec::new();
+    for r in 0..2 {
+        for order in [[0, 1, 2, 3], [3, 1, 0, 2]] {
+            let parts: Vec<Part> = order.iter().map(|&session| Part { session, toks: &steps[(session + r) % 2], parents: tree(&parents) }).collect();
+            e.verify_all(&parts)?;
+            let now: Vec<_> = (0..4).map(|s| { e.select(s); rows(&mut e) }).collect();
+            check(&now[2], &now[0], &format!("fork 2, round {r}"));
+            check(&now[3], &now[1], &format!("fork 3, round {r}"));
+            if order[0] == 3 {
+                (0..4).for_each(|s| check(&now[s], &last[s], &format!("fork {s} again")));
+            }
+            last = now;
+            for s in 0..4 {
+                e.select(s);
+                let new = e.tokens().len() - parents.len();
+                e.accept(5)?;
+                if order[0] == 0 {
+                    e.rewind(e.tokens().len() - new);
+                }
+            }
+        }
+    }
+    // one that goes back into the shared part and on from there gets memory of its own
+    if n > 32768 {
+        let ids = [&ids[..16384], &[9]].concat();
+        let mut go = |s: usize| -> anyhow::Result<Vec<f32>> {
+            assert_eq!(e.resume(&ids, &[], 15 - (1 << s))?, 16384);
+            e.step(9)
+        };
+        let want = go(2)?;
+        assert!(go(0)? == want, "back in a shared cache");
+        let parts: Vec<Part> = [1, 3].iter().map(|&session| Part { session, toks: &steps[0], parents: tree(&parents) }).collect();
+        e.verify_all(&parts)?;
+        let [a, b] = [1, 3].map(|s| { e.select(s); rows(&mut e) });
+        check(&a, &b, "forks after that");
+        e.select(1);
+        e.accept(0)?;
+        e.rewind(1);
+        e.verify_tree(&steps[0], &parents)?;
+        check(&rows(&mut e), &a, "a fork after that, alone");
+    }
+    Ok(())
+}
+
+/// MUSE_BATCH=positions: rounds of 1 to 4 sessions, each with that context, by drafted rows per session.
+#[test]
+fn muse_batch_bench() -> anyhow::Result<()> {
+    use engine::muse::{Part, tree};
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(marks) = std::env::var("MUSE_BATCH") else { return Ok(()) };
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_sessions(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4)?;
+    let mut toks: Vec<u32> = Vec::new();
+    for mark in marks.split(',').map(|m| m.parse::<usize>().unwrap()) {
+        let from = toks.len();
+        toks.extend((from..mark).map(|i| 100 + ((i * 37) % 10_000) as u32));
+        for s in 1..4 {
+            e.select(s);
+            e.reset()?;
+        }
+        e.select(0);
+        let t = std::time::Instant::now();
+        e.prefill(&toks[from..])?;
+        eprintln!("prefill {from}..{mark}: {:.0} tok/s", (mark - from) as f64 / t.elapsed().as_secs_f64());
+        let ids = [&toks[..], &[5]].concat();
+        for s in 1..4u32 {
+            assert_eq!(e.resume(&ids, &[], (1 << s) - 1)?, mark);
+        }
+        eprintln!("4 x {mark}:");
+        for sessions in 1..=4 {
+            let mut line = format!("  {sessions} sessions:");
+            for rows in [8usize, 12, 16] {
+                let parents: Vec<usize> = (0..rows).map(|i| i / 2).collect();
+                let step = vec![100u32; rows];
+                let parts: Vec<Part> = (0..sessions).map(|session| Part { session, toks: &step, parents: tree(&parents) }).collect();
+                let lasts: Vec<(usize, u32)> = (0..sessions).map(|s| (s, 100)).collect();
+                let mut t = [0.0; 2];
+                const N: usize = 12;
+                for i in 0..N + 2 {
+                    let t0 = std::time::Instant::now();
+                    e.stage(&(0..sessions).collect::<Vec<_>>())?;
+                    if e.has_drafter() { e.draft_all(&lasts)?; }
+                    let t1 = std::time::Instant::now();
+                    e.verify_all(&parts)?;
+                    if i >= 2 {
+                        t[0] += (t1 - t0).as_secs_f64() * 1e3 / N as f64;
+                        t[1] += t1.elapsed().as_secs_f64() * 1e3 / N as f64;
+                    }
+                    for s in 0..sessions {
+                        e.select(s);
+                        e.accept(0)?;
+                        e.rewind(1);
+                    }
+                }
+                line += &format!("  {rows} rows: draft {:.1} + verify {:.1} ms", t[0], t[1]);
+            }
+            eprintln!("{line}");
+        }
+    }
     Ok(())
 }

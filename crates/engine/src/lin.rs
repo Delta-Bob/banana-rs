@@ -15,7 +15,7 @@ use super::{Pack, ty_id};
 
 const WAVE: u32 = 32;
 /// Rows the decode GEMM (vgemm8) takes at once.
-pub const FEW: usize = 32;
+pub const FEW: usize = 64;
 
 /// `gemm` flags: y is f16 instead of f32; add to y (f32). Only for weights that take int8 input.
 pub const HALF: u32 = 1;
@@ -137,7 +137,12 @@ pub struct Op {
 impl Op {
     /// Records it, and a barrier.
     pub fn record(&self, cmd: &Cmd) {
-        cmd.dispatch(&self.pl, self.groups, &self.push.0).barrier();
+        self.push(cmd);
+        cmd.barrier();
+    }
+    /// Records it alone.
+    pub fn push(&self, cmd: &Cmd) {
+        cmd.dispatch(&self.pl, self.groups, &self.push.0);
     }
 }
 
@@ -198,7 +203,8 @@ impl Kernels {
                     // narrow and deep shapes need more workgroups to keep the memory busy: measured ones get a k split
                     let (bits, split) = match (p.fmt, k) {
                         (Fmt::Int8, _) => (8, 1),
-                        (_, 4096) => (4, 4),
+                        (_, 4096) if m <= 32 => (4, 4),
+                        (_, 4096) => (4, 2), // all that fits shared memory
                         (_, 19968) => (4, 2),
                         _ => (4, 1),
                     };
@@ -299,3 +305,62 @@ pub fn gpu_row_bytes(t: GgmlType, k: usize) -> usize {
     t.row_bytes(k) / t.block_bytes() * (t.block_bytes() + pad)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::quant::{f16_to_f32, f32_to_f16};
+
+    /// The decode GEMM at every row count and split against the CPU (no model needed).
+    #[test]
+    fn few_rows() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        let p = Kernels::new(&ctx)?;
+        let (n, bytes) = (512, |fmt, k| if fmt == Fmt::Int4 { k / 2 } else { k });
+        for (fmt, k) in [(Fmt::Int4, 6656), (Fmt::Int4, 4096), (Fmt::Int4, 19968), (Fmt::Int8, 6656)] {
+            for m in [16, 32, 48, 64] {
+                let byte = |i: usize| (i.wrapping_mul(2654435761) >> 11) as u8;
+                let a: Vec<u8> = (0..m * k).map(|i| byte(i + 3)).collect();
+                let w: Vec<u8> = (0..n * bytes(fmt, k)).map(byte).collect();
+                let (b, kb) = (|i: usize| byte(i) as f32 / 256.0 + 0.5, k / 256);
+                let sa: Vec<f32> = (0..kb * m).map(b).collect();
+                let h: Vec<u16> = (0..2 * n * kb).map(|i| f32_to_f16(b(i) * [1.0, 4.0][i % 2])).collect();
+                let (w_at, sa_at) = (a.len(), a.len() + w.len());
+                let h_at = sa_at + 4 * sa.len();
+                let y_at = (h_at + 2 * h.len()).next_multiple_of(256);
+                let buf = Buffer::new(&ctx, (y_at + 4 * m * n) as u64, Mem::Readback)?;
+                buf.write(0, &a);
+                buf.write(w_at, &w);
+                buf.write(sa_at, &sa);
+                buf.write(h_at, &h);
+                let at = |o: usize| buf.addr + o as u64;
+                let cmd = Cmd::new(&ctx)?;
+                cmd.begin(false)?;
+                let x = Input { f16: 0, a8: at(0), scales: at(sa_at) };
+                p.gemm(&Lin::one(fmt, at(w_at), at(h_at), n, k), x, m, at(y_at), n, 0).for_each(|op| op.record(&cmd));
+                cmd.host_barrier().end()?;
+                cmd.submit_wait()?;
+                let y = buf.read::<f32>(y_at, m * n);
+                let (mut err, mut all) = (0f64, 0f64);
+                for i in 0..m * n {
+                    let (r, c) = (i / n, i % n);
+                    let want: f64 = (0..kb).map(|b| {
+                        let (mut dot, mut sum) = (0i64, 0i64);
+                        for j in 0..256 {
+                            let code = if fmt == Fmt::Int8 { w[c / 16 * 16 * k + (4 * b + j / 64) * 1024 + c % 16 * 64 + j % 64] as i8 as i64 } else { (w[c / 16 * 8 * k + (4 * b + j / 64) * 512 + c % 16 * 32 + j % 32] >> (j / 32 % 2 * 4) & 15) as i64 };
+                            let v = a[r * k + 256 * b + j] as i8 as i64;
+                            dot += v * code;
+                            sum += v;
+                        }
+                        let h = |i: usize| f16_to_f32(h[2 * (c * kb + b) + i]) as f64;
+                        sa[b * m + r] as f64 * (h(0) * dot as f64 - h(1) * sum as f64)
+                    }).sum();
+                    err += (y[i] as f64 - want).powi(2);
+                    all += want * want;
+                }
+                assert!(err < 1e-10 * all, "{m} rows, k {k}: relative error {:.1e}", (err / all).sqrt());
+            }
+        }
+        Ok(())
+    }
+}

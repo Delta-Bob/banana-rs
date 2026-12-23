@@ -189,12 +189,12 @@ impl Model {
     }
 
     /// Resume the best matching conversation and encode only images outside the cached prefix.
-    pub(super) fn prepare_prompt(&mut self, g: &Gen) -> Result<(Vec<u32>, bool, usize)> {
+    pub(super) fn prepare_prompt(&mut self, g: &Gen, busy: u32) -> Result<(Vec<u32>, bool, usize)> {
         let arch = self.e.arch();
         let imgs = g.images.iter().map(|b| load_img(b, arch)).collect::<Result<Vec<_>>>()?;
         let sizes: Vec<_> = imgs.iter().map(|img| (img.w / arch.cell(), img.h / arch.cell())).collect();
         let Prompt { ids, images, thinking } = self.cached_prompt(g, &imgs, &sizes)?;
-        let from = self.e.resume(&ids, &images)?;
+        let from = self.e.resume(&ids, &images, busy)?;
         for (i, &(start, _)) in images.iter().enumerate() {
             if start >= from {
                 self.e.add_image(start, &imgs[i], sizes[i])?;

@@ -73,6 +73,8 @@ pub struct Context {
     pub queue: vk::Queue,
     /// a second queue of the family (or `queue` again if it has one): its work runs alongside `queue`'s
     pub queue2: vk::Queue,
+    /// The DMA engine's queue and its family (else `queue2`): copies at full PCIe speed beside the shaders
+    pub dma: (vk::Queue, u32),
     pub queue_family: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -88,6 +90,13 @@ impl Context {
     /// Opens the first AMD RDNA4 GPU. Uses the async-compute queue family so the desktop's graphics queue
     /// does not sit in front of the engine's work. `validation` enables the Khronos validation layer.
     pub fn new(validation: bool) -> Result<Self> {
+        // RADV hides the DMA engine's queue by default
+        let mut flags = std::env::var("RADV_PERFTEST").unwrap_or_default();
+        if !flags.contains("transfer_queue") {
+            flags += if flags.is_empty() { "transfer_queue" } else { ",transfer_queue" };
+            // SAFETY: nothing else in the process changes the environment, and other threads read it through std
+            unsafe { std::env::set_var("RADV_PERFTEST", flags) };
+        }
         let entry = unsafe { ash::Entry::load()? };
         let app = vk::ApplicationInfo::default()
             .application_name(c"banana")
@@ -219,7 +228,13 @@ impl Context {
 
         let n_queues = families[queue_family as usize].queue_count.min(2) as usize;
         let prios = [1.0f32, 0.5];
-        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prios[..n_queues])];
+        // copies only: the DMA engine
+        let dma_family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
+            .map(|i| i as u32);
+        let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prios[..n_queues])];
+        qinfo.extend(dma_family.map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prios[..1])));
         let exts: Vec<*const i8> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
@@ -239,6 +254,7 @@ impl Context {
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let queue2 = unsafe { device.get_device_queue(queue_family, n_queues as u32 - 1) };
+        let dma = dma_family.map_or((queue2, queue_family), |f| (unsafe { device.get_device_queue(f, 0) }, f));
         let ext_cond = ash::ext::conditional_rendering::Device::new(&instance, &device);
 
         let cache_path = std::env::var_os("HOME")
@@ -257,6 +273,7 @@ impl Context {
             device,
             queue,
             queue2,
+            dma,
             queue_family,
             props,
             mem_props,

@@ -28,7 +28,7 @@ shared vec2 sas[2][256], sws[2][128];
 // the thread's 4-bit codes, or 16 int8 (blocks of 34 bytes: those of an even block start at half a word) of step s
 struct Raw { uvec4 a; uint b; };
 Raw load_w(uint wq, uint s) {
-    if (!Q8) return Raw(uvec4(GQ(32u * s), 0u, 0u), 0u);
+    if (!Q8) return Raw(uvec4(GQ(512u * s), 0u, 0u), 0u);
     RwU32 r = GW(68u * s);
     return Raw(uvec4(r.v[0], r.v[1], r.v[2], r.v[3]), r.v[4]);
 }
@@ -46,7 +46,7 @@ void main() {
     uint ar = tid >> 1, ah = tid & 1u, br = tid >> 2, bh = tid & 3u;
     uint nb = p.k >> 8, steps = p.k >> 6;
     uint wn = min(n0 + br, p.n - 1u), wrow = wn * (p.ka / 32u * 34u);
-    uint ao = (m0 + ar) * p.ka + 16u * ah, wq = Q8 ? wrow + 16u * bh : wn * (p.ka / 2u) + 8u * bh;
+    uint ao = (m0 + ar) * p.ka + 16u * ah, wq = Q8 ? wrow + 16u * bh : (wn & ~15u) * (p.ka / 2u) + 32u * (wn & 15u) + 8u * bh;
     uint so = (m0 + ar) * 4u, ho = wn * nb * 4u, hq = wrow + 68u * bh;
     ACF f[8];
     [[unroll]] for (uint i = 0u; i < 8u; i++) {
