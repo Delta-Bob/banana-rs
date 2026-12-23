@@ -102,8 +102,7 @@ const REFUSAL: &[(&str, &[u8])] = &[
 ];
 
 /// The base model a GGUF says it is (general.basename, else general.name).
-fn base_model(path: &Path) -> Result<String> {
-    let g = model::gguf::Gguf::open(path)?;
+fn base_model(g: &model::gguf::Gguf) -> Result<String> {
     let name = g.str("general.basename").or_else(|_| g.str("general.name"))?;
     Ok(name.replace(' ', "-"))
 }
@@ -157,7 +156,8 @@ impl Router {
         let (s, path) = (&self.s, &self.path);
         let mmproj = find_beside(path, "mmproj").filter(|_| s.vision);
         let t0 = std::time::Instant::now();
-        let arch = model::gguf::Gguf::open(path)?.str("general.architecture")?.to_string();
+        let g = model::gguf::Gguf::open(path)?;
+        let arch = g.str("general.architecture")?;
         let fallback: String = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf").to_string();
         eprintln!("banana: loading {}", self.build.map_or(fallback.as_str(), |b| b.name));
         eprintln!("  file      {}", path.display());
@@ -166,7 +166,7 @@ impl Router {
             None => None,
             Some(Some(f)) => Some(std::fs::read(f).map_err(|e| anyhow::anyhow!("--ablate {}: {e}", f.display()))?),
             Some(None) => {
-                let base = base_model(path)?;
+                let base = base_model(&g)?;
                 let (_, rows) = REFUSAL.iter().find(|(b, _)| b.eq_ignore_ascii_case(&base))
                     .ok_or_else(|| anyhow::anyhow!("--ablate: no built-in refusal subspace for {base} (give a file)"))?;
                 Some(rows.to_vec())
@@ -176,7 +176,7 @@ impl Router {
             eprintln!("  ablate    {} KiB of directions ({})", r.len() >> 10, s.ablate.as_ref().unwrap().as_ref().map_or("built-in refusal subspace".into(), |f| f.display().to_string()));
         }
         engine::set_ablation(rows);
-        let (drafter, draft) = match arch.as_str() {
+        let (drafter, draft) = match arch {
             "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),
             _ => ("MTP", self.build.and_then(|b| b.draft_from())),
         };
@@ -184,7 +184,7 @@ impl Router {
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let m = chat::Model::load(path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec)?;
+        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec)?;
         let sp = m.sampling;
         eprintln!("  context   {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
@@ -267,10 +267,49 @@ fn reply(req: Request, status: u16, body: &Value) {
     let _ = req.respond(r);
 }
 
-/// A request for the model thread: a stream's connection already has its headers (so queued and prefilling
-/// requests do not time out waiting for them).
+/// Streaming headers are sent before queueing so the client can wait through prefill.
+enum Connection {
+    Buffered(Request),
+    Stream(Box<dyn Write + Send>),
+}
+
+impl Connection {
+    fn reply_to(self, api: Api, name: &str, body: &Value) -> (Option<Request>, Out) {
+        match self {
+            Self::Buffered(req) => (Some(req), Out::new(api, name, None, body)),
+            Self::Stream(w) => (None, Out::new(api, name, Some(w), body)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    Chat,
+    Messages,
+    CountTokens,
+}
+
+impl Endpoint {
+    fn post(path: &str) -> Option<Self> {
+        match path {
+            "/v1/chat/completions" | "/chat/completions" => Some(Self::Chat),
+            "/v1/messages" => Some(Self::Messages),
+            "/v1/messages/count_tokens" => Some(Self::CountTokens),
+            _ => None,
+        }
+    }
+
+    fn api(self) -> Api {
+        match self {
+            Self::Chat => Api::OpenAi,
+            Self::Messages | Self::CountTokens => Api::Anthropic,
+        }
+    }
+}
+
 struct Job {
-    req: Result<Request, Box<dyn Write + Send>>,
+    connection: Connection,
+    endpoint: Endpoint,
     path: String,
     body: Value,
 }
@@ -344,22 +383,26 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
                     reply(req, 200, &json!({"object": "list", "data": data}));
                 }
                 (Method::Get, "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
-                (Method::Post, "/v1/chat/completions" | "/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens") => {
+                (Method::Post, _) => {
+                    let Some(endpoint) = Endpoint::post(&path) else {
+                        not_found(req, &path);
+                        continue;
+                    };
                     let mut s = String::new();
                     let body = req.as_reader().read_to_string(&mut s).ok().and_then(|_| serde_json::from_str::<Value>(&s).ok());
                     match body {
                         Some(body) => {
-                            let req = if body["stream"] == true && !path.ends_with("count_tokens") {
+                            let connection = if body["stream"] == true && endpoint != Endpoint::CountTokens {
                                 let mut w = req.into_writer();
                                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
                                 if w.write_all(head.as_bytes()).and_then(|_| w.flush()).is_err() {
                                     continue;
                                 }
-                                Err(w)
+                                Connection::Stream(w)
                             } else {
-                                Ok(req)
+                                Connection::Buffered(req)
                             };
-                            let _ = tx.send(Job { req, path, body });
+                            let _ = tx.send(Job { connection, endpoint, path, body });
                         }
                         None => {
                             eprintln!("400 {path}: the body is not JSON");
@@ -367,10 +410,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
                         }
                     }
                 }
-                _ => {
-                    eprintln!("404 {} {path}", req.method());
-                    reply(req, 404, &json!({"error": {"message": format!("no endpoint {path}"), "type": "not_found_error"}}));
-                }
+                _ => not_found(req, &path),
             }
         }
     });
@@ -400,19 +440,16 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     Ok(())
 }
 
-/// A request's reply ends: its connection, or the stream's writer.
-fn reply_to(api: Api, name: &str, req: Result<Request, Box<dyn Write + Send>>, body: &Value) -> (Option<Request>, Out) {
-    match req {
-        Ok(req) => (Some(req), Out::new(api, name, None, body)),
-        Err(w) => (None, Out::new(api, name, Some(w), body)),
-    }
+fn not_found(req: Request, path: &str) {
+    eprintln!("404 {} {path}", req.method());
+    reply(req, 404, &json!({"error": {"message": format!("no endpoint {path}"), "type": "not_found_error"}}));
 }
 
 /// Fails a request that no model could take.
-fn reject(id: usize, Job { req, path, body }: Job, e: &anyhow::Error) {
-    let api = if path.starts_with("/v1/messages") { Api::Anthropic } else { Api::OpenAi };
+fn reject(id: usize, Job { connection, endpoint, path, body }: Job, e: &anyhow::Error) {
+    let api = endpoint.api();
     eprintln!("#{id} {path}: error: {e}");
-    let (req, out) = reply_to(api, body["model"].as_str().unwrap_or(""), req, &body);
+    let (req, out) = connection.reply_to(api, body["model"].as_str().unwrap_or(""), &body);
     fail(api, req, out, &e.to_string());
 }
 
@@ -452,12 +489,12 @@ impl JobReply {
     }
 }
 
-fn prepare_job(m: &chat::Model, id: usize, Job { req, path, body }: Job) -> Option<(JobReply, chat::Gen)> {
-    let api = if path.starts_with("/v1/messages") { Api::Anthropic } else { Api::OpenAi };
+fn prepare_job(m: &chat::Model, id: usize, Job { connection, endpoint, path, body }: Job) -> Option<(JobReply, chat::Gen)> {
+    let api = endpoint.api();
     // the model name the client asked for comes back
     let name = body["model"].as_str().map_or_else(|| m.name.clone(), String::from);
     let alias = if name == m.name { String::new() } else { format!(" as \"{name}\"") };
-    let (req, out) = reply_to(api, &name, req, &body);
+    let (req, out) = connection.reply_to(api, &name, &body);
     let g = match api::parse(api, &body, m) {
         Ok(g) => g,
         Err(e) => {
@@ -466,7 +503,7 @@ fn prepare_job(m: &chat::Model, id: usize, Job { req, path, body }: Job) -> Opti
             return None;
         }
     };
-    if path.ends_with("count_tokens") {
+    if endpoint == Endpoint::CountTokens {
         match (m.count(&g), req) {
             (Ok(n), Some(req)) => {
                 eprintln!("#{id} {path}{alias}: {n} tokens");
@@ -495,4 +532,14 @@ fn prepare_job(m: &chat::Model, id: usize, Job { req, path, body }: Job) -> Opti
     let mode = if req.is_some() { "" } else { ", stream" };
     eprintln!("#{id} {path}{alias}{mode}: {}", what.join(", "));
     Some((JobReply { api, id, req, out }, g))
+}
+
+#[test]
+fn post_routes() {
+    for path in ["/v1/chat/completions", "/chat/completions"] {
+        assert!(Endpoint::post(path).unwrap().api() == Api::OpenAi);
+    }
+    assert!(Endpoint::post("/v1/messages").unwrap().api() == Api::Anthropic);
+    assert!(Endpoint::post("/v1/messages/count_tokens") == Some(Endpoint::CountTokens));
+    assert!(Endpoint::post("/v1/messages/other").is_none());
 }

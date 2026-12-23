@@ -1,0 +1,173 @@
+//! Each model interprets its own control tokens. Both stream UTF-8, stops and tool events the same way.
+
+mod muse;
+mod qwen4;
+
+use serde_json::Value;
+
+use super::{Ev, Finish, MuseTokens};
+
+enum Format {
+    Qwen4(qwen4::Qwen),
+    Muse(muse::MuseParser),
+}
+
+pub(super) struct Parser<'a> {
+    format: Format,
+    stream: Stream<'a>,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn new(thinking: bool, stop: &'a [String], tools: &'a [Value], muse: Option<MuseTokens>) -> Self {
+        let format = match muse {
+            Some(ids) => Format::Muse(muse::MuseParser::new(ids)),
+            None => Format::Qwen4(qwen4::Qwen::new(thinking)),
+        };
+        Self { format, stream: Stream::new(stop, tools) }
+    }
+
+    pub(super) fn alive(&self) -> bool {
+        self.stream.alive
+    }
+
+    pub(super) fn push(&mut self, tok: &text::Tokenizer, t: u32, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        match &mut self.format {
+            Format::Qwen4(p) => p.push(tok, t, &mut self.stream, out),
+            Format::Muse(p) => p.push(tok, t, &mut self.stream, out),
+        }
+    }
+
+    pub(super) fn end(&mut self, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        match &mut self.format {
+            Format::Qwen4(p) => p.end(&mut self.stream, out),
+            Format::Muse(p) => p.end(&mut self.stream, out),
+        }
+        self.stream.tools_called.then_some(Finish::Tools)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Text,
+    QwenThink,
+    MuseThink,
+}
+
+struct Stream<'a> {
+    bytes: Vec<u8>,
+    held: String,
+    stop: &'a [String],
+    keep: usize,
+    tools: &'a [Value],
+    tools_called: bool,
+    alive: bool,
+}
+
+impl<'a> Stream<'a> {
+    fn new(stop: &'a [String], tools: &'a [Value]) -> Self {
+        let keep = stop.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
+        Self { bytes: Vec::new(), held: String::new(), stop, keep, tools, tools_called: false, alive: true }
+    }
+
+    /// Keep incomplete UTF-8 for the next token. Replace malformed bytes immediately.
+    fn decode(&mut self) -> Option<String> {
+        let n = match std::str::from_utf8(&self.bytes) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => self.bytes.len(),
+        };
+        if n == 0 {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&self.bytes[..n]).into_owned();
+        self.bytes.drain(..n);
+        Some(s)
+    }
+
+    fn text(&mut self, s: &str, channel: Channel, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        if s.is_empty() {
+            return None;
+        }
+        self.held += s;
+        if let Some((i, st)) = self.stop.iter().filter_map(|st| self.held.find(st.as_str()).map(|i| (i, st))).min_by_key(|x| x.0) {
+            let st = st.clone();
+            self.held.truncate(i);
+            self.flush(channel, out);
+            return Some(Finish::StopSeq(st));
+        }
+        // Hold back enough bytes for a stop spanning two or more tokens.
+        let mut cut = self.held.len().saturating_sub(self.keep);
+        while !self.held.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            let rest = self.held.split_off(cut);
+            let s = std::mem::replace(&mut self.held, rest);
+            self.emit(s, channel, out);
+        }
+        None
+    }
+
+    fn flush(&mut self, channel: Channel, out: &mut dyn FnMut(Ev) -> bool) {
+        let mut s = std::mem::take(&mut self.held);
+        if matches!(channel, Channel::QwenThink) {
+            s.truncate(s.trim_end().len());
+        }
+        self.emit(s, channel, out);
+    }
+
+    fn emit(&mut self, s: String, channel: Channel, out: &mut dyn FnMut(Ev) -> bool) {
+        if !s.is_empty() {
+            self.alive &= out(match channel {
+                Channel::Text => Ev::Text(s),
+                Channel::QwenThink | Channel::MuseThink => Ev::Think(s),
+            });
+        }
+    }
+
+    fn tool(&mut self, name: String, args: Value, out: &mut dyn FnMut(Ev) -> bool) {
+        self.tools_called = true;
+        self.alive &= out(Ev::Tool { name, args });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_utf8_and_overlapping_stops() {
+        let stops = ["END".to_string(), "EN".to_string()];
+        let mut stream = Stream::new(&stops, &[]);
+        let mut text = String::new();
+        let mut out = |ev| {
+            let Ev::Text(s) = ev else { panic!() };
+            text += &s;
+            true
+        };
+        for bytes in [b"ok\xe2".as_slice(), b"\x82", b"\xacE"] {
+            stream.bytes.extend(bytes);
+            if let Some(s) = stream.decode() {
+                assert_eq!(stream.text(&s, Channel::Text, &mut out), None);
+            }
+        }
+        assert_eq!(stream.text("NDmore", Channel::Text, &mut out), Some(Finish::StopSeq("END".into())));
+        assert_eq!(text, "ok€");
+    }
+
+    #[test]
+    fn only_qwen_trims_pending_reasoning_at_a_stop() {
+        let stops = ["STOP".to_string()];
+        for (channel, expected) in [(Channel::QwenThink, "x"), (Channel::MuseThink, "x  ")] {
+            let mut stream = Stream::new(&stops, &[]);
+            let mut answer = String::new();
+            let mut out = |ev| {
+                let Ev::Think(s) = ev else { panic!() };
+                answer += &s;
+                false
+            };
+            assert_eq!(stream.text("x  STOP", channel, &mut out), Some(Finish::StopSeq("STOP".into())));
+            assert_eq!(answer, expected);
+            assert!(!stream.alive);
+        }
+    }
+}

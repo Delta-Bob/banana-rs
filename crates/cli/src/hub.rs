@@ -14,8 +14,11 @@ pub struct Build {
     pub name: &'static str,
     pub about: &'static str,
     repo: &'static str,
-    /// the model (first part first; Muse: then its drafter), then the mmproj: repo paths, linked the same in the snapshot
-    files: &'static [&'static str],
+    /// Repo paths are mirrored in the snapshot. The primary file is passed to the engine.
+    model: &'static str,
+    /// Additional shards or a bundled drafter, required even with vision disabled.
+    required: &'static [&'static str],
+    mmproj: &'static str,
     /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
     alias: Option<(&'static str, &'static str)>,
     /// a build whose MTP block drafts for this one when it is cached (never downloaded for it)
@@ -28,7 +31,9 @@ pub const BUILDS: &[Build] = &[
         name: "unsloth:UD-Q4_K_M",
         about: "Unsloth Dynamic 4-bit (23.7 GB + 11.5 GB n-gram table): closer to the full model, experts partly in host memory",
         repo: "unsloth/Qwen4-35B-A3B-GGUF",
-        files: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "mmproj-BF16.gguf"],
+        model: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        required: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
+        mmproj: "mmproj-BF16.gguf",
         alias: None,
         draft: None,
     },
@@ -38,7 +43,9 @@ pub const BUILDS: &[Build] = &[
         repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
         // the n-gram table in Q8_0, not the repo's BF16 one (41 GB): a 4-bit copy of it already costs only 0.4%
         // perplexity
-        files: &["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf"],
+        model: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        required: &["ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+        mmproj: "mmproj-Qwen4-35B-A3B-BF16.gguf",
         alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")),
         // GSQ keeps the MTP block at Q4_K, unsloth at Q5_K: with unsloth's, 75-81% of the drafts verify instead
         // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
@@ -48,7 +55,9 @@ pub const BUILDS: &[Build] = &[
         name: "muse:Q4_K",
         about: "Muse Glimmer 1.5 30B dense multimodal, INT4 Q4_K (14.6 GB + 1.9 GB drafter + 1.5 GB vision)",
         repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
-        files: &["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"],
+        model: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        required: &["dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+        mmproj: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
         alias: None,
         draft: None,
     },
@@ -69,14 +78,14 @@ impl Build {
     /// Whether a request's model name means this build: its name, its maker's ("unsloth"), or its file name
     /// ("Qwen4-35B-A3B-UD-Q4_K_M").
     pub fn matches(&self, want: &str) -> bool {
-        let file = self.files[0].rsplit('/').next().unwrap_or("").trim_end_matches(".gguf");
+        let file = self.model.rsplit('/').next().unwrap_or("").trim_end_matches(".gguf");
         let file = file.split("-00001-of-").next().unwrap_or(file);
         [self.name, self.name.split(':').next().unwrap_or(""), file].iter().any(|n| n.eq_ignore_ascii_case(want))
     }
 
     /// The build's files, without the mmproj unless `vision`.
-    fn files(&self, vision: bool) -> &'static [&'static str] {
-        if vision { self.files } else { &self.files[..self.files.len() - 1] }
+    fn files(&self, vision: bool) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.model).chain(self.required.iter().copied()).chain(vision.then_some(self.mmproj))
     }
 
     /// The first model file in a snapshot holding all the build's files (the mmproj only if `vision`; refs/main's
@@ -86,8 +95,8 @@ impl Build {
         let main = std::fs::read_to_string(root.join("refs/main")).unwrap_or_default();
         let mut snaps: Vec<PathBuf> = std::fs::read_dir(root.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
         snaps.sort_by_key(|s| s.file_name().is_none_or(|n| n != main.trim()));
-        let all = |s: &Path| self.files(vision).iter().chain(self.alias.iter().map(|a| &a.0)).all(|f| s.join(f).exists());
-        snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.files[0]))
+        let all = |s: &Path| self.files(vision).chain(self.alias.map(|a| a.0)).all(|f| s.join(f).exists());
+        snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.model))
     }
 
     /// The model file whose MTP block drafts for this build, if it has a `draft` build and that is cached.
@@ -143,7 +152,7 @@ impl Build {
         }
         std::fs::create_dir_all(root.join("refs"))?;
         std::fs::write(root.join("refs/main"), &sha)?;
-        Ok(snap.join(self.files[0]))
+        Ok(snap.join(self.model))
     }
 }
 
