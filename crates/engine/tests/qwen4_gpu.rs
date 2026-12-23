@@ -25,13 +25,16 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     (n / d.max(1e-30)).sqrt()
 }
 
+/// Decode against the CPU reference, layer by layer. With f16 KV whatever QWEN4_KV says: the rounding of the others flips
+/// near-ties between experts, a few percent of a layer. Needs QWEN4_DEBUG=1 or QWEN4_LAYERS.
 #[test]
 fn qwen4_gpu_matches_cpu() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("QWEN4_GGUF") else { return Ok(()) };
     let n_tok: usize = std::env::var("QWEN4_TOKENS").ok().map_or(16, |v| v.parse().unwrap());
     // decode is f32: the other tests leave the CPU reference's f16 GEMM rounding on
     cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);
-    let mut gpu = engine::qwen4::Engine::load_with(&path, 256, true, &kv())?;
+    kv(); // (for QWEN4_NGRAM_RAM)
+    let mut gpu = engine::qwen4::Engine::load_with(&path, 256, true, "f16")?;
     let cpu = cpu_ref::qwen4::Model::new(model::qwen4::Weights::load(&path)?);
     let mut st = cpu.new_state();
     // a fixed mix of ordinary tokens, with an EOS (it cuts the PLE n-grams) in the middle
@@ -52,7 +55,7 @@ fn qwen4_gpu_matches_cpu() -> anyhow::Result<()> {
         let lg = if gl.is_empty() { String::new() } else { format!("  logits rel {:.2e}", rel(&gl, &cl)) };
         eprintln!("token {i:2} ({t:6}): layers max rel {e:.2e} {:?}{lg}", errs.iter().map(|x| format!("{x:.1e}")).collect::<Vec<_>>());
     }
-    assert!(worst < 2e-2, "GPU and CPU differ: worst layer rel error {worst:.3e}");
+    assert!(worst < 1e-3, "GPU and CPU differ: worst layer rel error {worst:.3e}");
     Ok(())
 }
 
@@ -138,12 +141,12 @@ fn qwen4_gemm_i8() -> anyhow::Result<()> {
         let y = engine::qwen4::gemm_test(t, r0, n, &x, true)?;
         let xq: Vec<f32> = x.chunks(256).flat_map(|b| {
             let s = b.iter().fold(0f32, |m, v| v.abs().max(m)) / 127.0;
-            b.iter().map(move |v| (v / s).round() * s)
+            b.iter().map(move |v| (v / s).round_ties_even() * s)
         }).collect();
         let wq: Vec<f32> = t.data[r0 * t.ty.row_bytes(k)..].chunks(272).flat_map(|b| {
             let d = |i: usize| model::quant::f16_to_f32(u16::from_le_bytes([b[34 * i], b[34 * i + 1]]));
             let s = (0..8).map(d).fold(0f32, |m, v| v.abs().max(m));
-            (0..256).map(move |i| (b[34 * (i / 32) + 2 + i % 32] as i8 as f32 * d(i / 32) / s).round() * s)
+            (0..256).map(move |i| (b[34 * (i / 32) + 2 + i % 32] as i8 as f32 * d(i / 32) / s).round_ties_even() * s)
         }).collect();
         let yc: Vec<f32> = xq.chunks(k).flat_map(|x| wq.chunks(k).map(move |w| x.iter().zip(w).map(|(a, b)| a * b).sum())).collect();
         let (e, r) = (rel(&y, &yc), rel(&y, &cpu_ref::ops::qlinear(&x, m, t, r0, n)));
@@ -155,9 +158,10 @@ fn qwen4_gemm_i8() -> anyhow::Result<()> {
 
 /// Batched prefill vs the CPU reference: the last token's layers and logits after a prompt of QWEN4_TOKENS
 /// (default 40) tokens, then 4 decode steps (the recurrent states, rings and caches prefill leaves behind). The
-/// CPU rounds matmul inputs and weights to f16 as the GPU GEMMs do. The router of this model has frequent
+/// CPU rounds matmul inputs and weights to f16, or int8 for Q8_0 weights, as the GPU GEMMs do. The router of this model has frequent
 /// near-ties between its 8th and 9th expert, which either side may break differently, after which the two
-/// legitimately diverge: errors are checked up to the first routing difference, which must be such a tie.
+/// legitimately diverge: errors are checked up to the first routing difference, which must be such a tie. Int8
+/// values that round the other way leave about 4e-3 of error in a layer, and 1% in an expert's probability.
 /// QWEN4_CHUNK=7 (say) checks chunk boundaries, QWEN4_IDX_TOP_K=8 QSA selection, QWEN4_SEED picks another token
 /// sequence. Needs QWEN4_DEBUG=1.
 #[test]
@@ -170,7 +174,10 @@ fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
     let base = [9707u32, 11, 1879, 0, 576, 1052, 3974, 13, 248044, 785, 4226, 374, 1430, 11, 1079, 2525, 30, 1207, 525, 3555, 279, 6722, 315, 9625];
     let seed: usize = std::env::var("QWEN4_SEED").ok().map_or(7, |v| v.parse().unwrap());
     let toks: Vec<u32> = (0..n_tok + 4).map(|i| base[(i * seed + i * i / 3 + i / base.len()) % base.len()]).collect();
-    let f16 = |on: bool| cpu_ref::ops::EMULATE_F16_MM.store(on, std::sync::atomic::Ordering::Relaxed);
+    let f16 = |on: bool| {
+        cpu_ref::ops::EMULATE_F16_MM.store(on, std::sync::atomic::Ordering::Relaxed);
+        cpu_ref::ops::EMULATE_I8_MM.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
     let check = |what: &str, gl: &[f32], cl: &[f32], trace: &[Vec<f32>], gpu: &engine::qwen4::Engine, upto: usize| -> f64 {
         let errs: Vec<f64> = (0..upto).map(|l| rel(&gpu.layer_res(l).unwrap(), &trace[l])).collect();
         let e = errs.iter().cloned().fold(0.0, f64::max);
@@ -187,9 +194,13 @@ fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
     f16(true);
     let cl = cpu.forward(&mut st, &toks[..n_tok], &[n_tok - 1]).pop().unwrap();
     f16(false);
-    let diff = first_route_diff(&gpu.prefill_routes(n_tok), &st.route_trace.take().unwrap(), gpu.n_layers, n_tok);
-    // a difference at layer l only shows in layer l's output onwards (for its token and later ones)
-    let upto = diff.map_or(gpu.n_layers, |d| d.0);
+    let (gr, cr) = (gpu.prefill_routes(n_tok), st.route_trace.take().unwrap());
+    let diff = first_route_diff(&gr, &cr, gpu.n_layers, n_tok);
+    // a difference at layer l shows in layer l's output for its own token, and in later layers for later ones too
+    let upto = diff.map_or(gpu.n_layers, |(l, ..)| {
+        let last = l * n_tok + n_tok - 1;
+        l + first_route_diff(&gr[last * 8..], &cr[last..], 1, 1).is_none() as usize
+    });
     let mut worst = check(&format!("prefill {n_tok}"), &gl, &cl, &st.trace.take().unwrap(), &gpu, upto);
     let mut tie = diff.map(|d| d.2);
     // decode after it, while routing agrees
@@ -208,9 +219,9 @@ fn qwen4_prefill_matches_cpu() -> anyhow::Result<()> {
             }
         }
     }
-    assert!(worst < 3e-3, "GPU prefill and CPU differ: worst rel error {worst:.3e}");
+    assert!(worst < 1e-2, "GPU prefill and CPU differ: worst rel error {worst:.3e}");
     if let Some(gap) = tie {
-        assert!(gap < 2e-3, "routing differs where the CPU's 8th and 9th experts are {:.2}% apart", 100.0 * gap);
+        assert!(gap < 2e-2, "routing differs where the CPU's 8th and 9th experts are {:.2}% apart", 100.0 * gap);
     }
     Ok(())
 }

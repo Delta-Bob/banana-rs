@@ -50,12 +50,16 @@ pub fn qlinear(x: &[f32], t: usize, w: &model::gguf::Tensor, row0: usize, n: usi
     let k = w.cols();
     assert_eq!(x.len(), t * k);
     assert!(row0 + n <= w.rows());
-    let xq;
+    let int8 = EMULATE_I8_MM.load(std::sync::atomic::Ordering::Relaxed) && w.ty == model::ggml::GgmlType::Q8_0 && k % 256 == 0;
+    let mut xq;
     let x = if emulate_ggml_act() {
         xq = ggml_act_roundtrip(w.ty, x, k);
         &xq[..]
     } else if emulate_f16_mm() {
         xq = f16_round(x);
+        if int8 {
+            i8_round(&mut xq, |b| b.iter().fold(0f32, |m, v| v.abs().max(m)) / 127.0);
+        }
         &xq[..]
     } else {
         x
@@ -70,7 +74,14 @@ pub fn qlinear(x: &[f32], t: usize, w: &model::gguf::Tensor, row0: usize, n: usi
         for (r, o) in wd.chunks_exact_mut(k).enumerate() {
             model::qwen4::row(w, row0 + n0 + r, o);
         }
-        if emulate_f16_mm() {
+        if int8 {
+            let (rb, r0) = (w.ty.row_bytes(k), row0 + n0);
+            let mut blocks = w.data[r0 * rb..(r0 + nc) * rb].chunks_exact(8 * 34);
+            i8_round(&mut wd, |_| {
+                let b = blocks.next().unwrap();
+                (0..8).map(|i| model::quant::f16_to_f32(u16::from_le_bytes([b[34 * i], b[34 * i + 1]]))).fold(0f32, |m, v| v.abs().max(m))
+            });
+        } else if emulate_f16_mm() {
             wd = f16_round(&wd);
         }
         let yp = yp;
@@ -98,6 +109,18 @@ pub fn emulate_ggml_act() -> bool {
 pub static EMULATE_F16_MM: std::sync::LazyLock<std::sync::atomic::AtomicBool> = std::sync::LazyLock::new(|| {
     std::sync::atomic::AtomicBool::new(std::env::var("QWEN4_F16_MM").is_ok_and(|v| v == "1"))
 });
+
+/// With `EMULATE_F16_MM`: products with Q8_0 weights in int8, as the GPU prefill does them: a scale per row and 256
+/// columns of the input, and the 8 scales of 256 weights brought to the largest.
+pub static EMULATE_I8_MM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rounds every 256 values to multiples of their `scale`.
+fn i8_round(x: &mut [f32], mut scale: impl FnMut(&[f32]) -> f32) {
+    for b in x.chunks_exact_mut(256) {
+        let s = scale(b).max(1e-20);
+        b.iter_mut().for_each(|v| *v = (*v / s).round_ties_even() * s);
+    }
+}
 
 pub fn emulate_f16_mm() -> bool {
     EMULATE_F16_MM.load(std::sync::atomic::Ordering::Relaxed)
