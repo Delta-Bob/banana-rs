@@ -2,7 +2,7 @@
 // Qwen4 attention inputs for token t (workgroup y) at pos = params[0] + t, from proj [t][12352] = [q|gate 16 x 512 | k 512 | v 512 | iq 4 x 128 | ik 128]:
 //  workgroups 0..15:  q head: RMS norm * q_norm, RoPE -> qr[h] (pre-scaled by 1/16)
 //  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both [pos][2][256] as f16 (kvf 0), q8_0 (kvf 1: see q8_put)
-//                     or 4-bit (kvf 2, 3: see q4_put); K, V and pooled
+//                     or 4-bit (kvf 2: see q4_put); K, V and pooled
 //                     keys sit in pages of 1024 positions, pg x 4 KiB apart)
 //  18..21:            indexer q head: RMS norm * iq_norm, RoPE -> iqr[h]
 //  22:                indexer key: raw key -> ik ring [pos % 16384][128]; when pos ends a block of 4, the block's pooled
@@ -23,7 +23,6 @@ layout(push_constant) uniform P {
     uint64_t vc; uint64_t iqr; uint64_t ikc; uint64_t pooled; uint64_t params; uint64_t rpos; float eps; float theta_scale; uint stage; uint pg; uint kvf;
 } p;
 shared float xs[256];
-uint kvf_, sim_;   // kvf_: the format; sim_ (TEMP, kvf 0 only): bit 0 rounds K, bit 1 V through q4r
 shared float q8s[16], cerr[256], csc[256];
 
 // xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): q8_0 KV stores rotated K
@@ -60,7 +59,7 @@ void q8_put(RwU32 r, uint o, uint t) {
     }
 }
 
-// 4-bit KV record (kvf 2: a scale per 32 values, 144 bytes; kvf 3: per 16, 160 bytes) of the 256 rotated values in
+// 4-bit KV record (a scale per 32 values, 144 bytes) of the 256 rotated values in
 // xs at word o of r: the f16 scales (as words of 2), then 256 nibbles (value i in word i / 8, bits 4 (i % 8)), each
 // a code into the 16 Lloyd-Max levels of a unit Gaussian (KV_LEVELS): after the rotation the values are close to
 // Gaussian. A block's scale is the best of 16 candidates amax / c (one thread each) by squared error, refit by least squares to the
@@ -70,7 +69,7 @@ uint q4_code(float x, float inv) {
     uint m = uint(a > 0.25825) + uint(a > 0.52245) + uint(a > 0.79960) + uint(a > 1.09930) + uint(a > 1.43715) + uint(a > 1.84355) + uint(a > 2.40080);
     return x >= 0.0 ? 8u + m : 7u - m;
 }
-void q4_put(RwU32 r, uint o, uint t, uint bs, bool sim) {
+void q4_put(RwU32 r, uint o, uint t, uint bs) {
     // thread (block t / 16, candidate t % 16): the candidate scale amax / (1.5 + 0.1 c), refit, its squared error
     uint nb = 256u / bs, b0 = bs * (t / 16u);
     if (t < nb * 16u) {
@@ -91,14 +90,6 @@ void q4_put(RwU32 r, uint o, uint t, uint bs, bool sim) {
         q8s[t] = unpackHalf2x16(pack16(csc[k], 0.0)).x;
     }
     barrier();
-    if (sim) {
-        float sc = q8s[t / bs];
-        float v = sc * KV_LEVELS[q4_code(xs[t], sc > 0.0 ? 1.0 / sc : 0.0)];
-        barrier();
-        xs[t] = v;
-        barrier();
-        return;
-    }
     uint nsw = nb / 2u;
     if (t < nsw) r.v[o + t] = pack16(q8s[2u * t], q8s[2u * t + 1u]);
     if (t < 32u) {
@@ -130,13 +121,12 @@ float norm_rope(float x, uint n, uint64_t w, uint pos) {
 }
 
 void main() {
-    kvf_ = p.kvf & 255u; sim_ = p.kvf >> 8;
     uint t = gl_LocalInvocationID.x, g = p.stage == 2u ? 22u : gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
     uint pos = RwU32(p.params).v[0] + tok;
     F32 pr = F32(p.proj + uint64_t(tok * 12352u) * 4ul);
     if (g < 16u) {
         float y = norm_rope(pr.v[g * 512u + t], 256u, p.q_norm, pos);
-        if (kvf_ != 0u) { xs[t] = y; barrier(); fwht(t); y = xs[t]; }
+        if (p.kvf != 0u) { xs[t] = y; barrier(); fwht(t); y = xs[t]; }
         F32(p.qr).v[tok * 4096u + g * 256u + t] = y * 0.0625;
     } else if (g < 18u) {
         uint h = g - 16u;
@@ -144,24 +134,23 @@ void main() {
         xs[t] = y;
         barrier();
         uint64_t pa = uint64_t(pos >> 10) * (uint64_t(p.pg) << 12);
-        if (kvf_ == 0u) {
+        if (p.kvf == 0u) {
             uint o = ((pos & 1023u) * 2u + h) * 128u + t;   // f16 pairs
-            if ((sim_ & 1u) != 0u) { fwht(t); q4_put(RwU32(p.kc), 0u, t, 32u, true); fwht(t); }
             if (t < 128u) RwU32(p.kc + pa).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
             barrier();
             xs[t] = pr.v[8704u + h * 256u + t];
             barrier();
-            if ((sim_ & 2u) != 0u) { fwht(t); q4_put(RwU32(p.vc), 0u, t, 32u, true); fwht(t); }
             if (t < 128u) RwU32(p.vc + pa).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
         } else {
-            uint bs = kvf_ == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (kvf_ == 1u ? 68u : 128u / bs + 32u);   // record words
+            // Keep the block size dynamic. Constant folding changed Q4R output on RADV.
+            uint bs = p.kvf == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (p.kvf == 1u ? 68u : 128u / bs + 32u);   // record words
             fwht(t);
-            if (kvf_ == 1u) q8_put(RwU32(p.kc + pa), o, t); else q4_put(RwU32(p.kc + pa), o, t, bs, false);
+            if (p.kvf == 1u) q8_put(RwU32(p.kc + pa), o, t); else q4_put(RwU32(p.kc + pa), o, t, bs);
             barrier();
             xs[t] = pr.v[8704u + h * 256u + t];
             barrier();
             fwht(t);
-            if (kvf_ == 1u) q8_put(RwU32(p.vc + pa), o, t); else q4_put(RwU32(p.vc + pa), o, t, bs, false);
+            if (p.kvf == 1u) q8_put(RwU32(p.vc + pa), o, t); else q4_put(RwU32(p.vc + pa), o, t, bs);
         }
     } else if (g < 22u) {
         uint h = g - 18u;
@@ -178,7 +167,7 @@ void main() {
             float y = norm_rope(m * 0.25, 128u, p.ik_norm, pos - 3u);
             uint64_t page = p.pooled + uint64_t(pos >> 10) * (uint64_t(p.pg) << 12);
             uint block = (pos / 4u) & 255u;
-            if (kvf_ >= 2u) {
+            if (p.kvf >= 2u) {
                 if (t < 128u) xs[t] = y;
                 barrier();
                 if (t < 64u) RwU32(page).v[block * 64u + t] = pack16(xs[2u * t], xs[2u * t + 1u]);

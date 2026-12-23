@@ -408,14 +408,6 @@ impl Engine {
         }
     }
 
-    pub fn profile(&self, _prefill: bool) -> Result<Vec<(String, f64, usize)>> {
-        Ok(Vec::new())
-    }
-
-    pub fn cache_hit_rate(&self) -> f64 {
-        0.0
-    }
-
     fn prepare_embeddings(&self, toks: &[u32], pos0: usize) -> Result<()> {
         for &t in toks {
             ensure!((t as usize) < self.vocab, "token {t} out of range");

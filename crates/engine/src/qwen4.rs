@@ -947,7 +947,7 @@ impl Engine {
             }
             Some(tier)
         };
-        let cache = cache::ExpertCache::new(&ctx, outer, n_layers, free - in_vram, Some(kv), ne, PROFILE)?;
+        let cache = cache::ExpertCache::new(&ctx, outer, usage, free - in_vram, kv, ne, PROFILE)?;
         eprintln!("  cache     {:.2} GiB of host experts cached in VRAM", cache.cached_bytes() as f64 / (1u64 << 30) as f64);
 
         let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 8192)).transpose()?;

@@ -84,94 +84,70 @@ pub struct Done {
     pub gen_ms: f64,
 }
 
-enum Vision {
-    Qwen4(engine::qwen4::vision::Vision),
-    Muse(engine::muse::vision::Vision),
-}
-
-impl Vision {
-    fn load(arch: Arch, path: &std::path::Path) -> Result<Self> {
-        Ok(match arch {
-            Arch::Qwen4 => Vision::Qwen4(engine::qwen4::vision::Vision::load(path)?),
-            Arch::Muse => Vision::Muse(engine::muse::vision::Vision::load(path)?),
-        })
-    }
-}
-
 enum Engine {
-    Qwen4(engine::qwen4::Engine),
-    Muse(engine::muse::Engine),
+    Qwen4(engine::qwen4::Engine, Option<engine::qwen4::vision::Vision>),
+    Muse(engine::muse::Engine, Option<engine::muse::vision::Vision>),
 }
 
 impl Engine {
-    fn qwen4_mut(&mut self) -> &mut engine::qwen4::Engine {
-        match self {
-            Engine::Qwen4(e) => e,
-            Engine::Muse(_) => unreachable!("Qwen4-only engine path"),
-        }
+    fn arch(&self) -> Arch {
+        match self { Self::Qwen4(..) => Arch::Qwen4, Self::Muse(..) => Arch::Muse }
+    }
+    fn has_vision(&self) -> bool {
+        matches!(self, Self::Qwen4(_, Some(_)) | Self::Muse(_, Some(_)))
     }
     fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
-        match self { Engine::Qwen4(e) => e.resume(ids, images), Engine::Muse(e) => e.resume(ids, images) }
+        match self { Engine::Qwen4(e, _) => e.resume(ids, images), Engine::Muse(e, _) => e.resume(ids, images) }
     }
     fn save(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.save(), Engine::Muse(e) => e.save() }
+        match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save() }
     }
     fn room(&self) -> usize {
-        match self { Engine::Qwen4(e) => e.room(), Engine::Muse(e) => e.room() }
-    }
-    fn rewind(&mut self, n: usize) {
-        match self { Engine::Qwen4(e) => e.rewind(n), Engine::Muse(e) => e.rewind(n) }
+        match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room() }
     }
     fn can_draft(&self) -> bool {
-        match self { Engine::Qwen4(e) => e.has_mtp(), Engine::Muse(e) => e.has_drafter() }
-    }
-    fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
-        match self { Engine::Qwen4(e) => e.profile(prefill), Engine::Muse(e) => e.profile(prefill) }
-    }
-    fn cache_hit_rate(&self) -> f64 {
-        match self { Engine::Qwen4(e) => e.cache_hit_rate(), Engine::Muse(e) => e.cache_hit_rate() }
+        match self { Engine::Qwen4(e, _) => e.has_mtp(), Engine::Muse(e, _) => e.has_drafter() }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e) => e.prefill(tokens), Engine::Muse(e) => e.prefill(tokens) }
+        match self { Engine::Qwen4(e, _) => e.prefill(tokens), Engine::Muse(e, _) => e.prefill(tokens) }
     }
     /// `progress` returns false to stop (Muse only).
     fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e) => e.prefill_with(tokens, &mut |n| { progress(n); }), Engine::Muse(e) => e.prefill_with(tokens, progress) }
+        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, &mut |n| { progress(n); }), Engine::Muse(e, _) => e.prefill_with(tokens, progress) }
     }
     fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        match self { Engine::Qwen4(e) => e.verify_view(tokens), Engine::Muse(e) => e.verify_view(tokens) }
+        match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens) }
     }
-    fn draft(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.qwen4_mut().draft(tokens)
-    }
-    fn draft_history(&mut self, tokens: &[u32]) -> Result<()> {
-        self.qwen4_mut().draft_history(tokens)
-    }
-    fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
-        match self { Engine::Qwen4(e) => e.add_image(key, start, nx, ny, emb), Engine::Muse(e) => e.add_image(key, start, nx, ny, emb) }
-    }
-    fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
-        match (self, v) {
-            (Engine::Qwen4(e), Vision::Qwen4(v)) => e.encode_image(v, rgb, w, h),
-            (Engine::Muse(e), Vision::Muse(v)) => e.encode_image(v, rgb, w, h),
-            _ => bail!("vision encoder does not match the text model"),
+    fn add_image(&mut self, start: usize, img: &Img, (nx, ny): (usize, usize)) -> Result<()> {
+        let (w, h, emb) = match self {
+            Self::Qwen4(e, Some(v)) => e.encode_image(v, &img.rgb, img.w, img.h)?,
+            Self::Muse(e, Some(v)) => e.encode_image(v, &img.rgb, img.w, img.h)?,
+            _ => bail!("no vision encoder (mmproj) loaded"),
+        };
+        ensure!((w, h) == (nx, ny), "image grid");
+        match self {
+            Self::Qwen4(e, _) => e.add_image(img.key, start, nx, ny, emb),
+            Self::Muse(e, _) => e.add_image(img.key, start, nx, ny, emb),
         }
     }
+}
+
+struct Prompt {
+    ids: Vec<u32>,
+    images: Vec<(usize, u64)>, // first embedding slot and content key, in input order
+    thinking: bool,
 }
 
 pub struct Model {
     pub name: String,
     pub ctx: usize,
     e: Engine,
-    vision: Option<Vision>,
     tok: text::Tokenizer,
     tpl: text::ChatTemplate,
-    arch: Arch,
     muse: Option<MuseTokens>,
     eos: Vec<u32>,
     pad: u32,
-    image_start: Option<u32>,
-    image_end: Option<u32>,
+    image_bounds: Option<(u32, u32)>,
     bos: String,
     pub sampling: Sampling,
     pub spec: bool,
@@ -208,6 +184,25 @@ fn load_img(b: &[u8], arch: Arch) -> Result<Img> {
         image::imageops::resize(&img, w as u32, h as u32, filter)
     };
     Ok(Img { key: image_key(b), rgb: img.into_raw(), w, h })
+}
+
+/// Replace each image placeholder with its grid of embedding slots, optionally wrapped in delimiters.
+fn expand(raw: &[u32], sizes: &[(usize, usize)], pad: u32, bounds: Option<(u32, u32)>) -> Result<(Vec<u32>, Vec<usize>)> {
+    let mut ids = Vec::with_capacity(raw.len());
+    let mut starts = Vec::with_capacity(sizes.len());
+    for &t in raw {
+        if t != pad {
+            ids.push(t);
+            continue;
+        }
+        let &(nx, ny) = sizes.get(starts.len()).ok_or_else(|| anyhow!("more image placeholders than images"))?;
+        if let Some((start, _)) = bounds { ids.push(start); }
+        starts.push(ids.len());
+        ids.extend(std::iter::repeat_n(pad, nx * ny));
+        if let Some((_, end)) = bounds { ids.push(end); }
+    }
+    ensure!(starts.len() == sizes.len(), "{} images but {} placeholders", sizes.len(), starts.len());
+    Ok((ids, starts))
 }
 
 impl Arch {
@@ -271,26 +266,28 @@ impl Model {
         let bos = g.u64("tokenizer.ggml.bos_token_id").ok()
             .map(|id| String::from_utf8_lossy(&tok.token_bytes(id as u32)).into_owned())
             .unwrap_or_default();
-        let (pad, image_start, image_end, muse_ids) = match arch {
+        let (pad, image_bounds, muse_ids) = match arch {
             Arch::Muse => {
-                let patch = tok.special("<|patch|>").ok_or_else(|| anyhow!("Muse tokenizer has no <|patch|> token"))?;
-                let image_start = tok.special("<|image_start|>").ok_or_else(|| anyhow!("Muse tokenizer has no <|image_start|> token"))?;
-                let image_end = tok.special("<|image_end|>").ok_or_else(|| anyhow!("Muse tokenizer has no <|image_end|> token"))?;
                 let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("Muse tokenizer has no {s} token"));
+                let patch = sp("<|patch|>")?;
+                let bounds = (sp("<|image_start|>")?, sp("<|image_end|>")?);
                 let ids = MuseTokens { eom: sp("<|eom|>")?, eot: sp("<|eot|>")?, start: sp("<|start|>")?, message: sp("<|message|>")? };
-                (patch, Some(image_start), Some(image_end), Some(ids))
+                (patch, Some(bounds), Some(ids))
             }
             Arch::Qwen4 => {
                 let pad = g.u64("qwen4exp.ple.image_token_id").unwrap_or(248056) as u32;
-                (pad, None, None, None)
+                (pad, None, None)
             }
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf");
         let name = name.split("-00001-of-").next().unwrap_or(name).to_string();
-        let vision = mmproj.map(|p| Vision::load(arch, p)).transpose()?;
         let e = match arch {
-            Arch::Muse => Engine::Muse(engine::muse::Engine::load_with(path, ctx, draft.filter(|_| spec), kv)?),
+            Arch::Muse => {
+                let vision = mmproj.map(engine::muse::vision::Vision::load).transpose()?;
+                Engine::Muse(engine::muse::Engine::load_with(path, ctx, draft.filter(|_| spec), kv)?, vision)
+            }
             Arch::Qwen4 => {
+                let vision = mmproj.map(engine::qwen4::vision::Vision::load).transpose()?;
                 let load = || match draft {
                     Some(d) if spec => engine::qwen4::Engine::load_drafting(path, d, ctx, kv),
                     _ => engine::qwen4::Engine::load_with(path, ctx, spec, kv),
@@ -303,16 +300,16 @@ impl Model {
                     }
                     r => r?,
                 };
-                Engine::Qwen4(e)
+                Engine::Qwen4(e, vision)
             }
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, vision, tok, tpl, arch, muse: muse_ids, eos, pad, image_start, image_end, bos, sampling, spec, dates: Vec::new() })
+        Ok(Self { name, ctx, e, tok, tpl, muse: muse_ids, eos, pad, image_bounds, bos, sampling, spec, dates: Vec::new() })
     }
 
     /// Maps API reasoning-effort names to the value the model's chat template accepts.
     pub(crate) fn effort_name(&self, e: &str) -> Option<String> {
-        effort_name(self.arch, e)
+        effort_name(self.e.arch(), e)
     }
 
     /// The prompt text, and whether it leaves the model thinking.
@@ -326,7 +323,7 @@ impl Model {
         }
         if let Some(effort) = &g.effort {
             // Muse's template only accepts low/medium/high/xhigh; "off" is approximated by the lightest level.
-            let effort = match (self.arch, effort.as_str()) {
+            let effort = match (self.e.arch(), effort.as_str()) {
                 (Arch::Muse, "off") => "low",
                 _ => effort.as_str(),
             };
@@ -336,7 +333,7 @@ impl Model {
             ctx["tools"] = Value::from(g.tools.clone());
         }
         let text = self.tpl.render(ctx)?;
-        let thinking = match self.arch {
+        let thinking = match self.e.arch() {
             Arch::Qwen4 => text.ends_with("<think>"),
             Arch::Muse => true,
         };
@@ -346,34 +343,9 @@ impl Model {
     /// Size only (for token counts): (nx, ny) merged tokens.
     fn img_grid(&self, b: &[u8]) -> Result<(usize, usize)> {
         let (w, h) = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format()?.into_dimensions()?;
-        let (w, h) = self.arch.target_size(w as usize, h as usize);
-        let c = self.arch.cell();
+        let (w, h) = self.e.arch().target_size(w as usize, h as usize);
+        let c = self.e.arch().cell();
         Ok((w / c, h / c))
-    }
-
-    /// Expands image placeholder tokens in a raw tokenized prompt to the model's per-image token sequence.
-    fn expand(&self, raw: &[u32], sizes: &[(usize, usize)]) -> Result<(Vec<u32>, Vec<(usize, usize, usize, usize)>)> {
-        let mut ids = Vec::with_capacity(raw.len());
-        let mut placed = Vec::new(); // (first embedding slot, image index, nx, ny)
-        for &t in raw {
-            if t != self.pad {
-                ids.push(t);
-                continue;
-            }
-            let k = placed.len();
-            let &(nx, ny) = sizes.get(k).ok_or_else(|| anyhow!("more image placeholders than images"))?;
-            if let (Some(start_tok), Some(end_tok)) = (self.image_start, self.image_end) {
-                ids.push(start_tok);
-                placed.push((ids.len(), k, nx, ny));
-                ids.extend(std::iter::repeat_n(self.pad, nx * ny));
-                ids.push(end_tok);
-            } else {
-                placed.push((ids.len(), k, nx, ny));
-                ids.extend(std::iter::repeat_n(self.pad, nx * ny));
-            }
-        }
-        ensure!(placed.len() == sizes.len(), "{} images but {} placeholders", sizes.len(), placed.len());
-        Ok((ids, placed))
     }
 
     /// The prompt's token count (images by their size alone).
@@ -381,53 +353,54 @@ impl Model {
         let sizes = g.images.iter().map(|b| self.img_grid(b)).collect::<Result<Vec<_>>>()?;
         let (text, _) = self.render(g, None)?;
         let raw = self.tok.encode(&text, true);
-        Ok(self.expand(&raw, &sizes)?.0.len())
+        Ok(expand(&raw, &sizes, self.pad, self.image_bounds)?.0.len())
     }
 
-    fn prompt(&self, g: &Gen, sizes: &[(usize, usize)], date: Option<&str>) -> Result<(Vec<u32>, Vec<(usize, usize, usize, usize)>, bool)> {
+    fn prompt(&self, g: &Gen, imgs: &[Img], sizes: &[(usize, usize)], date: Option<&str>) -> Result<Prompt> {
         let (text, thinking) = self.render(g, date)?;
         let raw = self.tok.encode(&text, true);
-        let (ids, placed) = self.expand(&raw, sizes)?;
+        let (ids, starts) = expand(&raw, sizes, self.pad, self.image_bounds)?;
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(ids.len() < self.ctx, "{TOO_LONG}: {} tokens exceeds the available context size ({} tokens)", ids.len(), self.ctx);
-        ensure!(self.vision.is_some() || sizes.is_empty(), "no vision encoder (mmproj) loaded");
-        Ok((ids, placed, thinking))
+        ensure!(self.e.has_vision() || sizes.is_empty(), "no vision encoder (mmproj) loaded");
+        let images = starts.into_iter().zip(imgs).map(|(start, img)| (start, img.key)).collect();
+        Ok(Prompt { ids, images, thinking })
+    }
+
+    fn cached_prompt(&mut self, g: &Gen, imgs: &[Img], sizes: &[(usize, usize)]) -> Result<Prompt> {
+        let Engine::Muse(e, _) = &self.e else { return self.prompt(g, imgs, sizes, None) };
+        let today = text::strftime_now("%Y-%m-%d");
+        if self.dates.last() != Some(&today) {
+            self.dates.push(today);
+            self.dates.drain(..self.dates.len().saturating_sub(3));
+        }
+        // Prefer today on ties, keeping an older date only if it reuses more tokens.
+        let mut dates = self.dates.iter().rev();
+        let mut best = self.prompt(g, imgs, sizes, dates.next().map(String::as_str))?;
+        let mut reused = e.reusable(&best.ids, &best.images);
+        for date in dates {
+            let prompt = self.prompt(g, imgs, sizes, Some(date))?;
+            let n = e.reusable(&prompt.ids, &prompt.images);
+            if n > reused {
+                best = prompt;
+                reused = n;
+            }
+        }
+        Ok(best)
     }
 
     /// Runs a request; `out` gets the events and returns false to stop (the client is gone).
     pub fn generate(&mut self, g: &Gen, out: &mut dyn FnMut(Ev) -> bool) -> Result<Done> {
         let t0 = Instant::now();
-        let imgs = g.images.iter().map(|b| load_img(b, self.arch)).collect::<Result<Vec<_>>>()?;
-        let sizes: Vec<_> = imgs.iter().map(|img| (img.w / self.arch.cell(), img.h / self.arch.cell())).collect();
-        let (ids, placed, thinking, keys) = if let Engine::Muse(_) = &self.e {
-            let today = text::strftime_now("%Y-%m-%d");
-            if self.dates.last() != Some(&today) {
-                self.dates.push(today);
-                self.dates.drain(..self.dates.len().saturating_sub(3));
+        let arch = self.e.arch();
+        let imgs = g.images.iter().map(|b| load_img(b, arch)).collect::<Result<Vec<_>>>()?;
+        let sizes: Vec<_> = imgs.iter().map(|img| (img.w / arch.cell(), img.h / arch.cell())).collect();
+        let Prompt { ids, images, thinking } = self.cached_prompt(g, &imgs, &sizes)?;
+        let from = self.e.resume(&ids, &images)?;
+        for (i, &(start, _)) in images.iter().enumerate() {
+            if start >= from {
+                self.e.add_image(start, &imgs[i], sizes[i])?;
             }
-            let mut best = None;
-            for d in self.dates.iter().rev() {
-                let (ids, placed, thinking) = self.prompt(g, &sizes, Some(d))?;
-                let keys: Vec<_> = placed.iter().map(|p| (p.0, imgs[p.1].key)).collect();
-                let Engine::Muse(e) = &self.e else { unreachable!() };
-                let n = e.reusable(&ids, &keys);
-                if best.as_ref().is_none_or(|b: &(usize, _, _, _, _)| n > b.0) {
-                    best = Some((n, ids, placed, thinking, keys));
-                }
-            }
-            let (_, ids, placed, thinking, keys) = best.unwrap();
-            (ids, placed, thinking, keys)
-        } else {
-            let (ids, placed, thinking) = self.prompt(g, &sizes, None)?;
-            let keys = placed.iter().map(|p| (p.0, imgs[p.1].key)).collect();
-            (ids, placed, thinking, keys)
-        };
-        let from = self.e.resume(&ids, &keys)?;
-        for &(s, k, nx, ny) in placed.iter().filter(|p| p.0 >= from) {
-            let im = &imgs[k];
-            let (enx, eny, emb) = self.e.encode_image(self.vision.as_ref().unwrap(), &im.rgb, im.w, im.h)?;
-            ensure!((enx, eny) == (nx, ny), "image grid");
-            self.e.add_image(im.key, s, nx, ny, emb)?;
         }
         let n = ids.len();
         if from < n - 1 {
@@ -446,7 +419,7 @@ impl Model {
                     alive = out(Ev::Wait);
                     alive
                 })?;
-                if !alive && self.arch == Arch::Muse {
+                if !alive && arch == Arch::Muse {
                     return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms: t0.elapsed().as_secs_f64() * 1e3, gen_ms: 0.0 });
                 }
                 if end < n - 1 {
@@ -459,13 +432,13 @@ impl Model {
             }
         }
         self.e.save()?;
-        if self.spec && self.arch == Arch::Qwen4 {
+        if self.spec && let Engine::Qwen4(e, _) = &mut self.e {
             // step does not write the MTP row of the token it runs: the draft block's row for the last prompt
             // token (it would read stale memory there, which can hang the GPU)
-            self.e.draft_history(&ids[n - 1..])?;
+            e.draft_history(&ids[n - 1..])?;
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
-        let mut lookahead = (self.spec && self.arch == Arch::Qwen4 && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
+        let mut lookahead = (self.spec && arch == Arch::Qwen4 && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if !out(Ev::Start { prompt: n, cached: from }) {
             return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
@@ -509,43 +482,48 @@ impl Model {
                 }
             }
             let x = *next.last().unwrap();
-            next = if let Some(lookup) = &mut lookahead {
-                lookup.step(self.e.qwen4_mut(), &next, max - generated + 1)?
-            } else if !self.spec || self.e.room() < 2 {
-                let logits = self.e.verify_view(&[x])?;
-                vec![sample(logits, &s, &mut rng)]
-            } else if let Engine::Muse(e) = &mut self.e {
-                let (next, offered) = block_step(e, x, max - generated, &s, &self.eos, &mut rng)?;
-                proposals += offered;
-                accepted += next.len() - 1;
-                next
-            } else {
-                let start_draft = profile_decode.then(Instant::now);
-                self.e.draft(&next)?;
-                let proposal = Distribution::for_draft(self.e.qwen4_mut(), &s);
-                let d = proposal.draw(&mut rng);
-                if let Some(start) = start_draft { draft_time += start.elapsed(); }
-                let start_verify = profile_decode.then(Instant::now);
-                let logits = self.e.verify_view(&[x, d])?;
-                if let Some(start) = start_verify { verify_time += start.elapsed(); }
-                let target = Distribution::new(&logits[..vocab], &s);
-                proposals += 1;
-                let offered = proposal.probability(d);
-                let wanted = target.probability(d);
-                let draw = uniform(&mut rng);
-                if wanted >= offered || draw * offered < wanted {
-                    accepted += 1;
-                    vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
-                } else {
-                    self.e.rewind(1);
-                    vec![target.residual(&proposal).draw(&mut rng)]
+            next = match (&mut self.e, &mut lookahead) {
+                (Engine::Qwen4(e, _), Some(lookup)) => lookup.step(e, &next, max - generated + 1)?,
+                (engine, _) if !self.spec || engine.room() < 2 => {
+                    vec![sample(engine.verify_view(&[x])?, &s, &mut rng)]
+                }
+                (Engine::Muse(e, _), _) => {
+                    let (next, offered) = block_step(e, x, max - generated, &s, &self.eos, &mut rng)?;
+                    proposals += offered;
+                    accepted += next.len() - 1;
+                    next
+                }
+                (Engine::Qwen4(e, _), _) => {
+                    let start_draft = profile_decode.then(Instant::now);
+                    e.draft(&next)?;
+                    let proposal = Distribution::for_draft(e, &s);
+                    let d = proposal.draw(&mut rng);
+                    if let Some(start) = start_draft { draft_time += start.elapsed(); }
+                    let start_verify = profile_decode.then(Instant::now);
+                    let logits = e.verify_view(&[x, d])?;
+                    if let Some(start) = start_verify { verify_time += start.elapsed(); }
+                    let target = Distribution::new(&logits[..vocab], &s);
+                    proposals += 1;
+                    let offered = proposal.probability(d);
+                    let wanted = target.probability(d);
+                    let draw = uniform(&mut rng);
+                    if wanted >= offered || draw * offered < wanted {
+                        accepted += 1;
+                        vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
+                    } else {
+                        e.rewind(1);
+                        vec![target.residual(&proposal).draw(&mut rng)]
+                    }
                 }
             };
         };
         if profile_decode {
-            let kernels = self.e.profile(false)?;
+            let (kernels, hits) = match &self.e {
+                Engine::Qwen4(e, _) => (e.profile(false)?, e.cache_hit_rate()),
+                Engine::Muse(..) => (Vec::new(), 0.0), // preserve the profile log format
+            };
             eprintln!("  decode profile: {accepted}/{proposals} sampled drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
-                100.0 * self.e.cache_hit_rate(), draft_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64,
+                100.0 * hits, draft_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64,
                 verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels);
         }
         Ok(Done { finish, prompt: n, cached: from, generated, prompt_ms, gen_ms: t1.elapsed().as_secs_f64() * 1e3 })
@@ -1197,6 +1175,17 @@ mod tests {
     use serde_json::{Value, json};
 
     const IDS: MuseTokens = MuseTokens { eom: 10, eot: 11, start: 12, message: 13 };
+
+    #[test]
+    fn image_slots_follow_delimiters_and_preserve_order() {
+        let raw = [1, 0, 0, 2];
+        let sizes = [(2, 2), (1, 1)];
+        assert_eq!(super::expand(&raw, &sizes, 0, None).unwrap(), (vec![1, 0, 0, 0, 0, 0, 2], vec![1, 5]));
+        assert_eq!(super::expand(&raw, &sizes, 0, Some((8, 9))).unwrap(),
+            (vec![1, 8, 0, 0, 0, 0, 9, 8, 0, 9, 2], vec![2, 8]));
+        assert!(super::expand(&raw, &sizes[..1], 0, None).is_err());
+        assert!(super::expand(&raw[..2], &sizes, 0, None).is_err());
+    }
 
     fn new_parser(tools: Vec<Value>) -> Parser {
         Parser::new(true, Vec::new(), tools, Some(IDS))

@@ -53,7 +53,7 @@ pub struct ExpertCache {
     cmd: Cmd,
     layers: Vec<OuterLayer>,
     own: Option<Buffer>,
-    kv: Option<Buffer>,
+    kv: Buffer,
     /// slot size per class
     size: Vec<u64>,
     slots: Vec<Slot>,
@@ -102,7 +102,7 @@ fn write_profile(p: &Path, b: &[u8]) {
 impl ExpertCache {
     /// Divides the dedicated cache and unused KV space according to each class's host weight bytes.
     /// Fills the available slots using the expert scores from the profile file `name`.
-    pub fn new(ctx: &Arc<Context>, layers: Vec<OuterLayer>, n_runs: usize, own: u64, kv: Option<Buffer>, n_experts: usize, name: &str) -> Result<Self> {
+    pub fn new(ctx: &Arc<Context>, layers: Vec<OuterLayer>, scores: Vec<Vec<f32>>, own: u64, kv: Buffer, n_experts: usize, name: &str) -> Result<Self> {
         let n_fmt = layers.iter().map(|l| l.fmt + 1).max().unwrap_or(0);
         let size: Vec<u64> = (0..n_fmt).map(|f| layers.iter().filter(|l| l.fmt == f).map(|l| l.blob).max().unwrap_or(1)).collect();
         let mut class_bytes = vec![0; n_fmt];
@@ -124,11 +124,10 @@ impl ExpertCache {
                 }
             }
         }
-        if let Some(b) = kv.as_ref().filter(|_| n_fmt > 0) {
+        if let Some(&min_slot) = size.iter().min() {
             // Interleave classes so each retains a share as the context grows into the buffer.
             // Carry the rounding remainder into the next stripe to avoid wasting KV space.
-            let mut end = b.size;
-            let min_slot = *size.iter().min().unwrap();
+            let mut end = kv.size;
             while end >= min_slot {
                 let bytes = end.min(256 << 20);
                 let before = end;
@@ -136,7 +135,7 @@ impl ExpertCache {
                     let count = share(bytes, weight) / size[fmt];
                     for _ in 0..count {
                         end -= size[fmt];
-                        slots.push(Slot { fmt, kv: true, off: end, addr: b.addr + end, owner: None, usable: true });
+                        slots.push(Slot { fmt, kv: true, off: end, addr: kv.addr + end, owner: None, usable: true });
                     }
                 }
                 if end == before {
@@ -144,11 +143,10 @@ impl ExpertCache {
                 }
             }
         }
-        let mut run_to_layer = vec![None; n_runs];
+        let mut run_to_layer = vec![None; scores.len()];
         for (i, l) in layers.iter().enumerate() {
             run_to_layer[l.run] = Some(i);
         }
-        let scores = load_profile(name, n_runs, n_experts);
         let profile = profile_path(name);
         let mut me = Self {
             pending: None,
@@ -240,10 +238,12 @@ impl ExpertCache {
     /// that leaves room, else the end of the cache buffer; None if neither is big enough.
     pub fn borrow(&mut self, bytes: u64, used: u64) -> Result<Option<u64>> {
         assert!(self.lent.is_none());
-        let at = match (&self.kv, &self.own) {
-            (Some(k), _) if k.size >= used + bytes => k.addr + k.size - bytes,
-            (_, Some(b)) if b.size >= bytes => b.addr + b.size - bytes,
-            _ => return Ok(None),
+        let at = if self.kv.size >= used + bytes {
+            self.kv.addr + self.kv.size - bytes
+        } else if let Some(b) = self.own.as_ref().filter(|b| b.size >= bytes) {
+            b.addr + b.size - bytes
+        } else {
+            return Ok(None);
         };
         self.lent = Some((at, bytes));
         self.kv_used = used;
@@ -260,7 +260,7 @@ impl ExpertCache {
 
     /// The KV buffer.
     pub fn kv(&self) -> &Buffer {
-        self.kv.as_ref().unwrap()
+        &self.kv
     }
 
     pub fn cached_bytes(&self) -> u64 {

@@ -3,7 +3,7 @@
 // four heads and one group of four cells in each 16-cell tile. Decode the 8 dimensions a
 // lane needs directly from the selected record instead of staging full K and V tiles in LDS.
 // Keep the split, lane and reduction order unchanged. Only the final merge uses shared Ks.
-// KVF is fixed at engine creation: f16, q8 or q4r.
+// KVF is fixed at engine creation: f16 or q8.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -15,10 +15,8 @@ layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_
 const uint TC = 16u;
 shared vec4 Ks[TC * 64u];
 shared float ms[4][8], ls[4][8];
-shared float lut[16];
 
-
-const uint REC = KVF == 0u ? 512u : KVF == 1u ? 272u : 144u;
+const uint REC = KVF == 0u ? 512u : 272u;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RawR { uint v[]; };
 
 // Dimensions 4 * idx .. 4 * idx + 3 of the record. Each format uses the same scales,
@@ -30,17 +28,12 @@ vec4 read4(uint64_t addr, uint idx) {
     }
     uint scale = idx / 8u;
     float sc = unpackHalf2x16(row.v[scale / 2u] >> (16u * (scale & 1u))).x;
-    if (KVF == 1u) {
-        uint q = row.v[4u + idx];
-        return vec4(ivec4(int(q) << 24, int(q) << 16, int(q) << 8, int(q)) >> 24) * sc;
-    }
-    uint n = row.v[4u + idx / 2u] >> (16u * (idx & 1u));
-    return vec4(lut[n & 15u], lut[(n >> 4) & 15u], lut[(n >> 8) & 15u], lut[(n >> 12) & 15u]) * sc;
+    uint q = row.v[4u + idx];
+    return vec4(ivec4(int(q) << 24, int(q) << 16, int(q) << 8, int(q)) >> 24) * sc;
 }
 
 void main() {
     uint kvh = gl_WorkGroupID.x, tok = gl_WorkGroupID.z, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, t = gl_LocalInvocationID.x;
-    if (t < 16u) lut[t] = KV_LEVELS[t];
     uint hq = w & 1u, cg = w >> 1, pos = RwU32(p.params).v[0] + tok, nv = (pos + 1u) / 4u;
     bool dense = nv <= p.top;
     uint ncell = dense ? pos + 1u : p.top * 4u + (pos + 1u - 4u * nv);
@@ -54,7 +47,6 @@ void main() {
         q0[k] = qv.v[lane]; q1[k] = qv.v[32u + lane]; a0[k] = vec4(0.0); a1[k] = vec4(0.0); m[k] = -1e30; l[k] = 0.0;
     }
     RwU32 sel = RwU32(p.sel + uint64_t(tok * p.top) * 4ul);
-    barrier();
     for (uint i0 = 0u; i0 < ncell; i0 += TC) {
         // The four selected positions always share a block. Clamp unused values of a
         // partial or inactive final group to a valid position; their scores are masked below.
