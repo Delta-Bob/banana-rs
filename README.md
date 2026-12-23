@@ -9,7 +9,7 @@ super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4 (RX 9070 / 9070 XT). 
 | model | banana decode | banana prefill | llama.cpp decode | llama.cpp prefill | strata decode | strata prefill |
 |---|---:|---:|---:|---:|---:|---:|
 | `Qwen4 35B A3B UD-Q4_K_M` | 185 tok/s | 5,047 tok/s | 50 tok/s | 974 tok/s | 115 tok/s | 2,832 tok/s |
-| `Muse Glimmer 1.5 30B INT4-Q4_K` | 90 tok/s | 1,515 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
+| `Muse Glimmer 1.5 30B INT4-Q4_K` | 101 tok/s | 1,515 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
 
 speeds are the median across the whole context range (8k to 262k)
 
