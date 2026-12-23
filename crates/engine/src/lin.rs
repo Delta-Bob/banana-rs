@@ -15,7 +15,7 @@ use super::{Pack, ty_id};
 
 const WAVE: u32 = 32;
 /// Rows the decode GEMM (vgemm8) takes at once.
-pub const FEW: usize = 16;
+pub const FEW: usize = 32;
 
 /// `gemm` flags: y is f16 instead of f32; add to y (f32). Only for weights that take int8 input.
 pub const HALF: u32 = 1;
@@ -112,7 +112,7 @@ impl Lin {
 const Q8: Fmt = Fmt::Gguf(3);
 
 /// The rows [m][k] that `gemm` multiplies, in the forms there are (0: not there): f16, and int8 with a scale per row
-/// and 256 columns ([k / 256][m rounded up to `FEW` or 256s] f32). `Int4` and `Int8` weights need the int8 form, Q8_0
+/// and 256 columns ([k / 256][m rounded up to 16s or 256s] f32). `Int4` and `Int8` weights need the int8 form, Q8_0
 /// ones prefer it, all others need f16.
 #[derive(Clone, Copy)]
 pub struct Input {
@@ -177,7 +177,7 @@ impl Kernels {
     }
 
     /// y [m][ldy] = x * lin^T, a dispatch per part. They write disjoint columns. Int8 input is worked on (and y written)
-    /// up to the next `FEW` or 256 rows.
+    /// up to the next 16 or 256 rows.
     pub fn gemm(&self, lin: &Lin, x: Input, m: usize, y: u64, ldy: usize, flags: u32) -> impl Iterator<Item = Op> {
         self.gemm_cols(lin, (0, lin.k), x, m, y, ldy, flags)
     }
@@ -202,8 +202,9 @@ impl Kernels {
                         (_, 19968) => (4, 2),
                         _ => (4, 1),
                     };
-                    let pl = self.pipe("vgemm8", shaders::VGEMM8, [bits, split, 0, 0, 0]);
-                    return Op { pl, groups: [n.div_ceil(256) as u32 * split, 1, 1], push: int8(p.w, FEW) };
+                    let m = m.next_multiple_of(16);
+                    let pl = self.pipe("vgemm8", shaders::VGEMM8, [bits, split, (m / 16) as u32, 0, 0]);
+                    return Op { pl, groups: [n.div_ceil(256) as u32 * split, 1, 1], push: int8(p.w, m) };
                 }
                 Fmt::Int8 => panic!("Int8 weights take up to {FEW} rows"),
                 Fmt::Gguf(ty) if p.fmt != Q8 || x.a8 == 0 || kl % 256 != 0 => ty,

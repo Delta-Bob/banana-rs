@@ -8,6 +8,8 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
+use engine::muse::draft::BLOCK;
+use crate::repeats::Repeats;
 use crate::speculate::Lookahead;
 
 mod parser;
@@ -16,7 +18,7 @@ mod sampling;
 
 use parser::Parser;
 pub use sampling::Sampling;
-use sampling::{Distribution, initial_seed, sample, uniform};
+use sampling::{Distribution, initial_seed, sample, sample_capped, uniform};
 
 /// Muse Glimmer special tokens used by its output parser.
 #[derive(Clone, Copy)]
@@ -247,6 +249,7 @@ impl Model {
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
         let mut lookahead = (self.spec && arch == Arch::Qwen4 && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
+        let mut repeats = (self.spec && arch == Arch::Muse).then(|| Repeats::new(&ids));
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if !out(Ev::Start { prompt: n, cached: from }) {
             return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
@@ -296,7 +299,9 @@ impl Model {
                     vec![sample(engine.verify_view(&[x])?, &s, &mut rng)]
                 }
                 (Engine::Muse(e, _), _) => {
-                    let (next, offered) = block_step(e, x, max - generated, &s, &self.eos, &mut rng)?;
+                    let seen = repeats.as_mut().expect("drafting");
+                    seen.extend(&next);
+                    let (next, offered) = block_step(e, seen, x, max - generated, &s, &self.eos, &mut rng)?;
                     proposals += offered;
                     accepted += next.len() - 1;
                     next
@@ -338,16 +343,27 @@ impl Model {
     }
 }
 
-/// A round of Muse's draft tree: runs `x` and up to 15 drafts, and returns the accepted ones with the token after them,
-/// at most `limit` tokens in all, and how many drafts were offered. Every token is sampled from the model's own
-/// distribution; the tree only decides how far a round gets.
-fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, eos: &[u32], rng: &mut u64) -> Result<(Vec<u32>, usize)> {
-    e.draft(x)?;
-    let (toks, parents) = draft_tree(e, x, engine::muse::NT.min(e.room()).min(limit));
-    e.verify_tree(&toks, &parents)?;
+/// A round of Muse's draft tree: runs `x`, the end of `seen`, and up to 15 drafts (31 in a long copy), and returns the
+/// accepted ones with the token after them, at most `limit` tokens in all, and how many drafts were offered. Every token
+/// is sampled from the model's own distribution; the tree only decides how far a round gets.
+fn block_step(e: &mut engine::muse::Engine, seen: &Repeats, x: u32, limit: usize, s: &Sampling, eos: &[u32], rng: &mut u64) -> Result<(Vec<u32>, usize)> {
+    let n = engine::muse::NT.min(e.room()).min(limit);
+    let copy = seen.copy(n - 1);
+    let (toks, parents) = if copy.len() >= BLOCK - 1 {
+        // sure enough to save the drafter's time
+        let toks = [&[x], &copy[..]].concat();
+        e.verify(&toks)?;
+        let parents = (0..toks.len()).map(|i| i.saturating_sub(1)).collect();
+        (toks, parents)
+    } else {
+        e.draft(x)?;
+        let (toks, parents) = draft_tree(e, seen, x, n.min(BLOCK));
+        e.verify_tree(&toks, &parents)?;
+        (toks, parents)
+    };
     let (mut node, mut next) = (0, Vec::new());
     loop {
-        let t = sample(e.row(node), s, rng);
+        let t = sample_capped(e.raw_row(node), |v| e.cap(v), s, rng);
         next.push(t);
         match (node + 1..toks.len()).find(|&c| parents[c] == node && toks[c] == t) {
             Some(c) if !eos.contains(&t) => node = c,
@@ -361,25 +377,36 @@ fn block_step(e: &mut engine::muse::Engine, x: u32, limit: usize, s: &Sampling, 
 /// Flattens the drafter's scores, which are overconfident: 0.6 to 0.7 gives the most tokens per round.
 const DRAFT_BETA: f32 = 0.7;
 
-/// The `n` likeliest nodes of the drafter's tree after `x`, best first: tokens and parents, parents before children.
-fn draft_tree(e: &engine::muse::Engine, x: u32, n: usize) -> (Vec<u32>, Vec<usize>) {
-    let (mut toks, mut parents, mut depth) = (vec![x], vec![0], vec![0]);
+/// The `n` likeliest nodes of the tree after `x` that the drafter and `seen`, which ends in `x`, propose, best first:
+/// tokens and parents, parents before children.
+fn draft_tree(e: &engine::muse::Engine, seen: &Repeats, x: u32, n: usize) -> (Vec<u32>, Vec<usize>) {
+    let (mut toks, mut parents, mut paths) = (vec![x], vec![0], vec![Vec::new()]);
     let mut open: Vec<(f32, usize, u32)> = Vec::new();
-    let mut logp = 0.0;
+    let mut p = 1.0;
     while toks.len() < n {
         let node = toks.len() - 1;
-        if depth[node] < engine::muse::NT - 1 {
-            let (ids, scores) = e.draft_scores(depth[node], toks[node]);
+        let path: &Vec<u32> = &paths[node];
+        if path.len() < BLOCK - 1 {
+            let (ids, scores) = e.draft_scores(path.len(), toks[node]);
             let m = scores.iter().cloned().fold(f32::MIN, f32::max);
-            let z = scores.iter().map(|s| ((s - m) * DRAFT_BETA).exp()).sum::<f32>().ln();
-            open.extend(ids.iter().zip(&scores).map(|(&id, s)| (logp + (s - m) * DRAFT_BETA - z, node, id)));
+            let mut next = scores.map(|s| ((s - m) * DRAFT_BETA).exp());
+            let copy = seen.after(path);
+            let z = p * (1.0 - copy.map_or(0.0, |c| c.1)) / next.iter().sum::<f32>();
+            next.iter_mut().for_each(|q| *q *= z);
+            if let Some((t, q)) = copy {
+                match ids.iter().position(|&id| id == t) {
+                    Some(i) => next[i] += p * q,
+                    None => open.push((p * q, node, t)),
+                }
+            }
+            open.extend(ids.iter().zip(next).map(|(&id, q)| (q, node, id)));
         }
         let Some(best) = (0..open.len()).max_by(|&a, &b| open[a].0.total_cmp(&open[b].0)) else { break };
-        let (p, parent, id) = open.swap_remove(best);
-        logp = p;
+        let (q, parent, id) = open.swap_remove(best);
+        p = q;
+        paths.push([&paths[parent][..], &[id]].concat());
         toks.push(id);
         parents.push(parent);
-        depth.push(depth[parent] + 1);
     }
     (toks, parents)
 }

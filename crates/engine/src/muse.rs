@@ -7,7 +7,7 @@
 //! scale) or q4 (per-32 f16 scale/offset). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
 
 mod cache;
-mod draft;
+pub mod draft;
 pub mod vision;
 
 use std::path::Path;
@@ -45,8 +45,9 @@ const SNAP_EVERY: usize = 16384;
 const KV_PAGE: u64 = 8 << 20;
 /// Key-range splits of prefill attention in global layers: 2 KV heads x 64 token blocks x 3 is a multiple of ~7 x 56 CUs.
 const SPLITS: usize = 3;
-/// ... and at most in a decode step, whose attention is one token block per KV head.
-const MAX_SPLITS: usize = 42;
+/// ... and at most in a decode step of up to 16 tokens, one token block per KV head: 2 x 28 workgroups are two for each of
+/// the 28 WGPs, whose shared memory holds no more.
+const MAX_SPLITS: usize = 28;
 
 struct LayerA {
     attn_norm: u64,
@@ -84,7 +85,7 @@ fn build_pipes(ctx: &Arc<Context>) -> Result<Pipes> {
     })
 }
 
-/// Scratch addresses inside one device buffer. `mp` is the row count a GEMM works on: `NT`, or a multiple of 256.
+/// Scratch addresses inside one device buffer. `mp` is the row count a GEMM works on: 16 or 32, or a multiple of 256.
 struct Scratch {
     x: u64,      // f32 [chunk][D]
     a8: u64,     // int8 [mp][D or HQ], the GEMM input
@@ -399,6 +400,18 @@ impl Engine {
         self.p.blocks.embed(self.embed_host.addr, dst, rows, eps).record(&self.cmd);
     }
 
+    /// `row(i)` before `cap`, if `row(i)` was not called.
+    pub fn raw_row(&self, i: usize) -> &[f32] {
+        assert!(i < NT && self.capped >> i & 1 == 0);
+        // SAFETY: the GPU finished writing the readback buffer, and only `&mut self` changes it.
+        unsafe { std::slice::from_raw_parts((self.logits.ptr() as *const f32).add(i * self.head.n()), self.vocab) }
+    }
+
+    /// The scale and soft cap a logit goes through.
+    pub fn cap(&self, v: f32) -> f32 {
+        softcap(&self.w.cfg, v)
+    }
+
     /// Row `i` of the last step's logits (`verify`: after token `i`; else the only one, 0).
     pub fn row(&mut self, i: usize) -> &[f32] {
         assert!(i < NT);
@@ -438,7 +451,7 @@ impl Engine {
         let new = if layer.local { s.kv_tmp } else { layer.kv_base + (pos0 * self.stride) as u64 };
         b.rope_kv(s.y, (layer.q_norm, layer.k_norm, c.eps), new, self.kv_fmt, layer.local.then_some(c.rope_base), 0, pos0, t, self.parents).record(cmd);
         let keys = if layer.local { (pos0 + t).min(c.sliding_window) } else { pos0 + t };
-        let splits = if mp == NT { keys.div_ceil(256).min(MAX_SPLITS) } else if layer.local { 1 } else { SPLITS };
+        let splits = if mp <= NT { keys.div_ceil(256).min(MAX_SPLITS) } else if layer.local { 1 } else { SPLITS };
         let part = s.y + (mp * NQKV * 4) as u64;
         assert!(b.parts(part, splits, t).1 <= s.kv_tmp);
         let kv = if layer.local {
@@ -466,8 +479,9 @@ impl Engine {
     /// Logits of `rows` rows of `x` from row `first` on.
     fn head(&mut self, first: usize, rows: usize) {
         let a8 = (self.s.a8, self.s.as8);
-        self.norm(rows, NT, self.s.x + (first * D * 4) as u64, Some((self.output_norm, self.w.cfg.eps)), a8);
-        self.gemm(&self.head, a8, self.logits.addr, self.head.n(), NT, 0);
+        let mp = rows.next_multiple_of(16);
+        self.norm(rows, mp, self.s.x + (first * D * 4) as u64, Some((self.output_norm, self.w.cfg.eps)), a8);
+        self.gemm(&self.head, a8, self.logits.addr, self.head.n(), mp, 0);
         self.cmd.host_barrier();
         self.capped = 0;
     }
@@ -478,7 +492,7 @@ impl Engine {
         for b in &mut self.kv_global {
             b.ensure_resident(((pos0 + t) * self.stride) as u64)?;
         }
-        let mp = if t <= NT { NT } else { t.next_multiple_of(256) };
+        let mp = if t <= NT { t.next_multiple_of(16) } else { t.next_multiple_of(256) };
         let gpu_embed = self.images.is_empty() && self.w.tok_embd.ty == GgmlType::Q4K;
         if gpu_embed {
             self.prepare_embed_rows(toks)?;
@@ -572,10 +586,10 @@ impl Engine {
         self.run_chunk(tokens, tokens.len())
     }
 
-    /// `verify` of a tree of drafts: token i follows token `parents[i]`, an earlier one (the first, the context).
-    /// `accept` must come next.
+    /// `verify` of a tree of drafts: token i follows token `parents[i]`, an earlier one (the first, the context);
+    /// 16 at most. `accept` must come next.
     pub fn verify_tree(&mut self, tokens: &[u32], parents: &[usize]) -> Result<()> {
-        assert!(parents.len() == tokens.len() && parents.iter().enumerate().all(|(i, &p)| p < i.max(1)));
+        assert!(parents.len() == tokens.len() && parents.len() <= 16 && parents.iter().enumerate().all(|(i, &p)| p < i.max(1)));
         self.parents = parents.iter().enumerate().fold(0, |m, (i, &p)| m | (p as u64) << (4 * i));
         let r = self.verify(tokens);
         if r.is_err() {
@@ -584,17 +598,17 @@ impl Engine {
         r
     }
 
-    /// Keeps the last tree's tokens up to `node`, and drops those not on the way to it.
+    /// Keeps the last step's tokens up to `node`, and drops those not on the way to it.
     pub fn accept(&mut self, mut node: usize) -> Result<()> {
         let parents = std::mem::replace(&mut self.parents, CHAIN);
         let (pos0, mut path) = (self.pos - self.last_nt, 1u32 << node);
         while node > 0 {
-            node = (parents >> (4 * node)) as usize & 15;
+            node = if self.last_nt > 16 { node - 1 } else { (parents >> (4 * node)) as usize & 15 };
             path |= 1 << node;
         }
         let n = path.count_ones() as usize;
         let kept: Vec<u32> = (0..self.last_nt).filter(|i| path >> i & 1 == 1).map(|i| self.tokens[pos0 + i]).collect();
-        if path != (1 << n) - 1 {
+        if path as u64 != (1u64 << n) - 1 {
             self.cmd.begin(false)?;
             let gather = |kv, slots, stride| self.p.blocks.gather(kv, slots, stride, pos0, path).record(&self.cmd);
             for l in &self.layers {

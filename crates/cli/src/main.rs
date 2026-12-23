@@ -3,6 +3,7 @@
 
 mod api;
 mod chat;
+mod repeats;
 mod speculate;
 mod hub;
 

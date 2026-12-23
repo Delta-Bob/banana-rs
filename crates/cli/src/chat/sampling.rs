@@ -12,6 +12,13 @@ pub struct Sampling {
     pub seed: Option<u64>,
 }
 
+impl Sampling {
+    /// How many of `n` tokens stay candidates.
+    fn kept(&self, n: usize) -> usize {
+        if self.top_k == 0 { MAX_CANDIDATES } else { self.top_k.min(MAX_CANDIDATES) }.min(n)
+    }
+}
+
 pub(super) fn initial_seed(sampling: Sampling) -> u64 {
     sampling.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)) | 1
@@ -23,6 +30,16 @@ pub(super) fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
         return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
     }
     Distribution::new(l, s).draw(rng)
+}
+
+/// `sample` from logits that still have to go through `cap`, which keeps their order: only the candidates do.
+pub(super) fn sample_capped(raw: &[f32], cap: impl Fn(f32) -> f32, s: &Sampling, rng: &mut u64) -> u32 {
+    if s.temp <= 0.0 {
+        return candidates(raw, 1)[0];
+    }
+    let ix = candidates(raw, s.kept(raw.len()));
+    let l: Vec<f32> = ix.iter().map(|&i| cap(raw[i as usize])).collect();
+    Distribution::from_ranked(&l, s, &(0..ix.len() as u32).collect::<Vec<_>>(), |i| ix[i as usize]).draw(rng)
 }
 
 fn select_candidates(logits: &[f32], k: usize) -> Vec<u32> {
@@ -115,6 +132,11 @@ fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
     distinct_heap_candidates(logits, k).unwrap_or_else(|| select_candidates(logits, k))
 }
 
+/// The `k` largest logits, best first.
+fn candidates(l: &[f32], k: usize) -> Vec<u32> {
+    if k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) }
+}
+
 pub(super) struct Distribution {
     tokens: Vec<u32>,
     weights: Vec<f32>,
@@ -123,9 +145,7 @@ pub(super) struct Distribution {
 
 impl Distribution {
     pub(super) fn new(l: &[f32], s: &Sampling) -> Self {
-        let k = if s.top_k == 0 { MAX_CANDIDATES } else { s.top_k.min(MAX_CANDIDATES) }.min(l.len());
-        let ix = if k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) };
-        Self::from_ranked(l, s, &ix, |i| i)
+        Self::from_ranked(l, s, &candidates(l, s.kept(l.len())), |i| i)
     }
 
     /// A drafter can return scores for the full vocabulary or a subset with explicit token IDs.
@@ -218,6 +238,20 @@ mod tests {
         for token in [5, 9, 12, 21] {
             let accepted = target.probability(token).min(proposal.probability(token));
             assert_eq!(accepted + residual.total * residual.probability(token), target.probability(token));
+        }
+    }
+
+    #[test]
+    fn capping_candidates_samples_like_capping_all() {
+        let (mut rng, cap) = (99, |v: f32| 30.0 * (v * 0.2 / 30.0).tanh());
+        let raw: Vec<f32> = (0..5000).map(|_| super::uniform(&mut rng) * 60.0 - 20.0).collect();
+        let capped: Vec<f32> = raw.iter().map(|&v| cap(v)).collect();
+        for (temp, top_k) in [(0.0, 64), (1.0, 64), (0.7, 0), (1.0, 3)] {
+            let s = super::Sampling { temp, top_k, top_p: 0.95, min_p: 0.0, seed: None };
+            let (mut a, mut b) = (rng, rng);
+            for _ in 0..200 {
+                assert_eq!(super::sample(&capped, &s, &mut a), super::sample_capped(&raw, cap, &s, &mut b));
+            }
         }
     }
 

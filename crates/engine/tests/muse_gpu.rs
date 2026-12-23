@@ -438,7 +438,7 @@ fn muse_decode_matches_prefill() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// MUSE_TREE=n: after n tokens, a path through a draft tree must score like plain steps down it (closer than the same
+/// MUSE_TREE=n: after n tokens, a step of 32 tokens must score like two of 16; a path through a draft tree must score like plain steps down it (closer than the same
 /// tokens run as a chain do), also after `accept`, for the drafter too (MUSE_DFLASH). What is off the path must not
 /// change a bit of it.
 #[test]
@@ -465,6 +465,21 @@ fn muse_tree_matches_steps() -> anyhow::Result<()> {
         }
         Ok((drafts, e.step(5)?))
     };
+    let wide: Vec<u32> = (0..32).map(|i| tok(n + 1000 + 91 * i)).collect();
+    e.verify(&wide)?;
+    let all: Vec<Vec<f32>> = (0..32).map(|i| e.row(i).to_vec()).collect();
+    e.accept(20)?;
+    assert_eq!(&e.tokens()[n..], &wide[..21]);
+    let on = e.step(wide[21])?;
+    e.rewind(22);
+    for (c, half) in wide.chunks(16).enumerate() {
+        e.verify(half)?;
+        let off: Vec<f64> = (0..16).map(|i| rel(&all[16 * c + i], e.row(i))).collect();
+        eprintln!("32 tokens to 16: {off:.3?}");
+        assert!(off.iter().all(|&r| r < 0.15));
+        if c == 1 { assert!(rel(&on, e.row(5)) < 0.15); }
+    }
+    e.rewind(32);
     let mut want: Vec<Vec<f32>> = way.iter().map(|&i| e.step(tok(n + 1000 + 91 * i))).collect::<Result<_, _>>()?;
     want.push(after(&mut e)?.1);
     e.rewind(way.len() + 1);
