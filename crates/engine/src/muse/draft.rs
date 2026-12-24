@@ -173,7 +173,7 @@ impl Engine {
     /// Q (in `y`) and K normed and rotated, K/V to `kv`.
     fn draft_rope(&self, d: &Draft, l: &Layer, x: &Span, kv: u64, ring: usize) {
         let y = self.s.y + (x.r0 * QKV * 4) as u64;
-        d.blocks.rope_kv(y, (l.q_norm, l.k_norm, d.eps), kv, KV_F16, Some(d.rope_base), ring, x.pos0, x.t, x.parents).push(&self.cmd);
+        d.blocks.rope_kv(y, (l.q_norm, l.k_norm, d.eps), d.blocks.joint(kv, KV_F16), KV_F16, Some(d.rope_base), ring, x.pos0, x.t, x.parents).push(&self.cmd);
     }
 
     /// Drafts the 15 tokens after `last`, the token the next step runs first.

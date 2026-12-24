@@ -108,11 +108,25 @@ pub type A8 = (u64, u64);
 pub enum Keys {
     /// Of a window (positions): from `pos0` on at `new`, older ones in the ring at `ring`.
     Window { new: u64, ring: u64, window: usize },
-    /// Of all positions, at `at`; but from `from` on two runs, up to a position each, are elsewhere.
-    All { at: u64, from: usize, staged: [(u64, usize); 2] },
+    /// Of all positions: K at `at`, but from `from` on two runs, up to a position each, are elsewhere; V at `values`.
+    All { at: u64, from: usize, staged: [(u64, usize); 2], values: u64 },
+}
+
+/// How attention goes over the keys: once, or first over the keys alone to find which tiles of 64 matter (what it needs to
+/// know goes to the address), then over those.
+#[derive(Clone, Copy)]
+pub enum Step {
+    All,
+    Scan(u64),
+    Pick(u64),
 }
 
 impl Blocks {
+    /// Bytes at `Step::Scan`'s address for `keys` keys.
+    pub fn mass(&self, splits: usize, t: usize, keys: usize) -> u64 {
+        ((2 * splits + keys.div_ceil(64)) * t * self.shape.heads * 4) as u64
+    }
+
     pub fn new(ctx: &Arc<Context>, s: Shape) -> Result<Self> {
         ensure!(s.d % 512 == 0 && s.d <= 8192 && s.ff % 512 == 0, "blocks: unsupported width {} or FFN width {}", s.d, s.ff);
         ensure!(s.heads % 8 == 0 && s.heads % s.kv_heads == 0 && matches!(s.heads / s.kv_heads, 1 | 2 | 4 | 8 | 16), "blocks: unsupported heads {} / {}", s.heads, s.kv_heads);
@@ -169,11 +183,18 @@ impl Blocks {
     }
 
     /// Q (in place in `qkv` [t][qkv]) and K normed by weights `qn`, `kn` and turned by `rope` (base), K/V in format `fmt` to
-    /// `kv`: token i to slot i, or of a ring (its slots, else 0) to slot pos0 + i. `parents`: the tokens' tree.
+    /// `k` and `v`, a slot every `stride` bytes: token i to slot i, or of a ring (its slots, else 0) to slot pos0 + i.
+    /// `parents`: the tokens' tree.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: Tree) -> Op {
-        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]);
+    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), (k, v, stride): (u64, u64, usize), fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: Tree) -> Op {
+        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(k).u64(v).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(stride as u32);
         Op { pl: self.rope_kv.clone(), groups: [t as u32, 1, 1], push }
+    }
+
+    /// A cache with a position's V right after its K, for `rope_kv`.
+    pub fn joint(&self, kv: u64, fmt: u32) -> (u64, u64, usize) {
+        let stride = self.shape.kv_stride(fmt);
+        (kv, kv + stride as u64 / 2, stride)
     }
 
     /// Where `attend` leaves the splits' (max, sum) when their outputs are at `part`, and the end of it all.
@@ -184,14 +205,15 @@ impl Blocks {
 
     /// Causal attention of the t tokens at `pos0`, a workgroup per (KV head, tokens that share 16 waves, split of the key
     /// range): partial outputs at `part`, for `merge`. `parents`: the tokens' tree.
-    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, part: u64, splits: usize, pos0: usize, t: usize, parents: Tree) -> Op {
+    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, part: u64, splits: usize, step: Step, pos0: usize, t: usize, parents: Tree) -> Op {
         let s = &self.shape;
-        let (new, ring, local, window, mid, (ring2, staged)) = match *k {
-            Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0)),
-            Keys::All { at, from, staged: [(ring, mid), rest] } => (at, ring, 0, from, mid, rest),
+        let (new, ring, local, window, mid, (ring2, staged), values) = match *k {
+            Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0), 0),
+            Keys::All { at, from, staged: [(ring, mid), rest], values } => (at, ring, 0, from, mid, rest, values),
         };
+        let (mode, mass) = match step { Step::All => (0, 0), Step::Scan(m) => (1, m), Step::Pick(m) => (2, m) };
         let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(self.parts(part, splits, t).0)
-            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32);
+            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32).u32(mode).u64(mass).u64(values);
         Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
     }
 
@@ -246,14 +268,18 @@ mod tests {
                 let part_at = ring_at + bytes(s.ring * stride);
                 let a_at = part_at + bytes(splits * t * (s.hq() + 2 * s.heads) + 64);
                 let sc_at = a_at + mp * s.hq();
-                let buf = Buffer::new(&ctx, (sc_at + mp * s.hq() / 64) as u64, Mem::Readback)?;
+                let mass_at = sc_at + bytes(mp * s.hq() / 256);
+                let buf = Buffer::new(&ctx, mass_at as u64 + b.mass(splits, t, n), Mem::Readback)?;
                 buf.write(0, &q);
                 for p in 0..n {
                     let row = &kv[p * stride..(p + 1) * stride];
                     match window {
-                        None if (20..50).contains(&p) => buf.write(ring_at + 2 * (p + 100) * stride, row),
-                        None if (50..84).contains(&p) => buf.write(ring_at + 2 * (p - 50) * stride, row),
-                        None => buf.write(kv_at + 2 * p * stride, row),
+                        None => {
+                            // K, some of it where a ring would be, then all V
+                            let (k, v) = row.split_at(stride / 2);
+                            buf.write(match p { 20..50 => ring_at + (p + 100) * stride, 50..84 => ring_at + (p - 50) * stride, _ => kv_at + p * stride }, k);
+                            buf.write(kv_at + (n + p) * stride, v);
+                        }
                         Some(_) if p >= pos0 => buf.write(kv_at + 2 * (p - pos0) * stride, row),
                         Some(_) => buf.write(ring_at + 2 * (p % s.ring) * stride, row),
                     }
@@ -261,12 +287,14 @@ mod tests {
                 let at = |o: usize| buf.addr + o as u64;
                 let cmd = Cmd::new(&ctx)?;
                 cmd.begin(false)?;
-                // without a window, some keys are where a ring would be
                 let keys = match window {
                     Some(window) => Keys::Window { new: at(kv_at), ring: at(ring_at), window },
-                    None => Keys::All { at: at(kv_at), from: 20, staged: [(at(ring_at + 240 * stride), 50), (at(ring_at), 84)] },
+                    None => Keys::All { at: at(kv_at), from: 20, staged: [(at(ring_at + 120 * stride), 50), (at(ring_at), 84)], values: at(kv_at + n * stride) },
                 };
-                b.attend(at(0), &keys, KV_F16, at(part_at), splits, pos0, t, parents).record(&cmd);
+                let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at))] } else { vec![Step::All] };
+                for step in steps {
+                    b.attend(at(0), &keys, KV_F16, at(part_at), splits, step, pos0, t, parents).record(&cmd);
+                }
                 b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp, mp).record(&cmd);
                 cmd.host_barrier().end()?;
                 cmd.submit_wait()?;

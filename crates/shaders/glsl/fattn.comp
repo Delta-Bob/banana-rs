@@ -28,16 +28,28 @@ layout(push_constant) uniform P {
     uint64_t parents[3];   // of up to 32 tokens (`tree_path`)
     uint mid;           // without a window: keys `window` to `mid` are at kv_ring, from there to `staged` at kv_rest
     uint staged;
+    uint mode;
+    uint64_t mass;      // vec2 [splits][T][NH]: each row's (max, sum); then f32 [tiles][T][NH]: log2 of the tiles' part of the sum
+    uint64_t values;    // without a window: all V, K is on its own in the above
 } p;
 
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Pairs { vec2 v[]; };
 const uint TW = 16u / G, WT = 16u * TW, BC = 64u;
 // Words of a staged row, with padding that spreads a fragment's rows over the LDS banks: K [64 keys][128 dims], then V^T
 // [128 dims][64 keys]. The Q rows, half of the dims at a time, use both tiles before the loop.
-const uint KS = 34u, VS = 18u, V0 = BC * KS;
-const uint TILE = V0 + HD * VS;
-shared uint sh[2u * TILE];
-shared float smax[2][8][5];
+const uint KS = 34u, VS = 18u, V0 = 2u * BC * KS;
+shared uint sh[V0 + HD * VS];
+shared float kmax[2][8], vmax[8][4];
+shared uint wanted;   // the last tile, + 1, whose values some wave needs
+// A long context takes a decode step two dispatches: SCAN reads only the keys and finds `mass` and its sums, then PICK works on
+// the tiles that matter. Longer chunks go by the sums so far, from the newest tile on (ALL).
+const uint ALL = 0u, SCAN = 1u, PICK = 2u, MOST = 512u;
+shared uint list[MOST], listed;   // a tile, and a bit from the 16th on for each wave it matters to
+// A wave leaves out a tile to which none of its rows gives this share of its attention. PICK needs a finer one: ALL overrates
+// the tiles, and in a long context many small ones add up.
+#define SHARE (p.mode == ALL ? 1.0 / 64.0 : 1.0 / 256.0)
 
+// Where the K heads of a position are, its V heads right behind them if there is a window.
 uint64_t kv_addr(uint kp, uint stride) {
     if (p.local == 0u) {
         if (kp < p.window || kp >= p.staged) return p.kv_new + uint64_t(kp * stride);
@@ -77,7 +89,7 @@ void stage_v(uint at, uint key, Raw r, float inv) {
 void main() {
     uint kh = gl_WorkGroupID.x, first = gl_WorkGroupID.y * WT, sp = gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, r = lane & 15u, half8 = (lane >> 4) * 8u;
-    uint hb = kv_head_bytes(p.fmt), stride = 2u * NKV * hb;
+    uint hb = kv_head_bytes(p.fmt), stride = (1u + p.local) * NKV * hb;
     bool tree = p.t <= 32u;
     uint tw = first + w * TW, ti = min(tw + r / G, p.t - 1u), path = tree ? tree_path(p.parents, ti) : 0u;   // the lane's token
     // its position, and the keys it sees: lo to hi, and those on its path
@@ -86,7 +98,42 @@ void main() {
     uint pfirst = p.pos0 + (tree ? 0u : first), kend = p.pos0 + min(first + WT, p.t);
     uint kstart = p.local != 0u && pfirst + 1u > p.window ? pfirst + 1u - p.window : 0u;
     uint ntiles = (kend - kstart + BC - 1u) / BC;
-    uint t0 = sp * ntiles / p.splits, t1 = (sp + 1u) * ntiles / p.splits;
+    // splits take turns: tiles that matter are often neighbours
+    uint t1 = (ntiles + p.splits - 1u - sp) / p.splits;
+#define TILE(x) (p.mode == PICK ? list[x] & 0xFFFFu : ntiles - 1u - sp - (x) * p.splits)
+    uint row = ti * NH + kh * G + r % G;
+#define SUMS(s) Pairs(p.mass).v[(s) * p.t * NH + row]
+#define MASS(tile) F32(p.mass).v[(2u * p.splits + (tile)) * p.t * NH + row]
+    float m = -1e30, l = 0.0, e = 0.0;   // the row's maximum, the sum over this lane's keys, and about that over all of the row's
+    if (p.mode == PICK) {
+        for (uint x = 0u; x < p.splits; x += 8u) {
+            vec2 v[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) v[i] = x + i < p.splits ? SUMS(x + i) : vec2(-1e30, 0.0);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                float mn = max(m, v[i].x);
+                e = e * exp2(m - mn) + v[i].y * exp2(v[i].x - mn);
+                m = mn;
+            }
+        }
+        if (tid < MOST) list[tid] = 0u;
+        barrier();
+        // a wave's 32 lanes look at two tiles at a time, 8 pairs at once
+        float least = m + log2(e * SHARE);
+        if (tw < p.t) for (uint x = lane >> 4; x < t1; x += 16u) {
+            float v[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) v[i] = MASS(ntiles - 1u - sp - min(x + 2u * i, t1 - 1u) * p.splits);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) if (v[i] > least) atomicOr(list[min(x + 2u * i, t1 - 1u)], 0x10000u << w);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint n = 0u;
+            for (uint x = 0u; x < t1; x++) if (list[x] != 0u) list[n++] = list[x] | (ntiles - 1u - sp - x * p.splits);
+            listed = n;
+        }
+        barrier();
+        t1 = listed;
+        barrier();
+    }
 
     // Q: this wave's 16 rows, a lane half a row
     IB qb[8];
@@ -115,116 +162,145 @@ void main() {
 
     ACF o[8];
     [[unroll]] for (uint j = 0u; j < 8u; j++) o[j] = ACF(0.0);
-    vec4 off = vec4(0.0);
-    float m = -1e30, l = 0.0;   // the row's maximum, and the sum over this lane's keys
 
-    // a thread stages one 32-value block of the tile, half of the waves K and half V: key (tid >> 2) & 63, block tid & 3
-    uint key = (tid >> 2) & 63u, kv = w >> 3, bq = tid & 3u;
-#define FETCH(t) load_raw(kv_addr(min(kstart + (t) * BC + key, kend - 1u), stride) + uint64_t((NKV * kv + kh) * hb), bq, p.fmt)
+    // half of the waves stage K, a thread one 32-value block of the tile: key (tid >> 2) & 63, block tid & 3; the others V
+    uint key = (tid >> 2) & 63u, bq = tid & 3u;
+    bool kw = w < 8u;
+#define KEY(t) min(kstart + TILE(t) * BC + key, kend - 1u)
+#define FETCH(t) load_raw(kv_addr(KEY(t), stride) + uint64_t(kh * hb), bq, p.fmt)
     Raw raw;
-    float sv[5], next[5];
-    // the largest values of the tile in `raw`: of V's four blocks, of K
-#define REDUCE(b) { float a = raw_max(raw, p.fmt); \
-        [[unroll]] for (uint x = kv == 0u ? 1u : 4u; x < 32u; x <<= 1u) a = max(a, subgroupShuffleXor(a, x)); \
-        if (lane < 4u) smax[b][w & 7u][kv == 0u ? 4u : lane] = a; }
+    float sk, next;
+    // the largest value of K's tile in `raw`
+#define REDUCE(b) if (kw) { float a = subgroupMax(raw_max(raw, p.fmt)); if (lane == 0u) kmax[b][w] = a; }
     // ... and the tile to buffer `b` as int8, after a barrier
-#define STAGE(b) { \
-        [[unroll]] for (uint i = 0u; i < 5u; i++) { \
-            next[i] = smax[b][lane & 7u][i]; \
-            [[unroll]] for (uint x = 1u; x < 8u; x <<= 1u) next[i] = max(next[i], subgroupShuffleXor(next[i], x)); \
-            next[i] = max(next[i], 1e-20) / 127.0; \
-        } \
-        if (kv == 0u) stage_k((b) * TILE + key * KS + 8u * bq, raw, 1.0 / next[4]); \
-        else stage_v((b) * TILE + V0 + 32u * bq * VS, key, raw, 1.0 / (bq < 2u ? (bq == 0u ? next[0] : next[1]) : (bq == 2u ? next[2] : next[3]))); }
-    if (t0 < t1) {
-        raw = FETCH(t0);
+#define STAGE(b) { next = max(subgroupMax(kmax[b][lane & 7u]), 1e-20) / 127.0; if (kw) stage_k((b) * BC * KS + key * KS + 8u * bq, raw, 1.0 / next); }
+    if (0u < t1) {
+        if (kw) raw = FETCH(0u);
         REDUCE(0)
         barrier();
         STAGE(0)
-        if (t0 + 1u < t1) raw = FETCH(t0 + 1u);
+        if (kw && 1u < t1) raw = FETCH(1u);
     }
-    for (uint tx = t0; tx < t1; tx++) {
+    for (uint tx = 0u; tx < t1; tx++) {
         // tile tx is staged; the next one is while this one is computed, and the one after that is loaded
-        uint buf = (tx - t0) & 1u, sb = buf * TILE;
+        uint buf = tx & 1u, sb = buf * BC * KS;
         if (tx + 1u < t1) REDUCE(buf ^ 1u)
         barrier();
-        sv = next;
+        sk = next;
         if (tx + 1u < t1) {
             STAGE(buf ^ 1u)
-            if (tx + 2u < t1) raw = FETCH(tx + 2u);
+            if (kw && tx + 2u < t1) raw = FETCH(tx + 2u);
         }
-        if (tw >= p.t) continue;   // no token: the wave only loads
-        // S^T = K Q^T: 16 keys x 16 rows each
-        float s[32], mt = -1e30;
-        uint k0 = kstart + tx * BC;
-        bool edge = subgroupAny(k0 < lo || k0 + BC > hi);
-        [[unroll]] for (uint f = 0u; f < 4u; f++) {
-            ACC c = sum0();
-            [[unroll]] for (uint d = 0u; d < 8u; d++) {
-                IA ka;
-                coopMatLoad(ka, sh, sb + 16u * f * KS + 4u * d, KS, gl_CooperativeMatrixLayoutRowMajor);
-                c = coopMatMulAdd(ka, qb[d], c);
-            }
-            [[unroll]] for (uint i = 0u; i < 8u; i++) s[8u * f + i] = intBitsToFloat(c[i]);
-            if (edge) [[unroll]] for (uint i = 0u; i < 8u; i++) {
-                uint kp = k0 + 16u * f + half8 + i;
-                bool seen = kp < hi || (kp < p.pos0 + p.t && (path >> (kp - p.pos0) & 1u) != 0u);
-                if (!seen || kp < lo) s[8u * f + i] = -1e30;
-            }
-            [[unroll]] for (uint i = 0u; i < 8u; i++) mt = max(mt, s[8u * f + i]);
-        }
-        mt = max(mt, subgroupShuffleXor(mt, 16u));
-        float qs = qm * sv[4], top = (mt - MAGIC) * qs;
-        // a new maximum is rare once the context is long
-        if (subgroupAny(top > m)) {
-            float mn = max(m, top), cr = exp2(m - mn);
-            l *= cr;
-            off *= cr;
-            m = mn;
-            [[unroll]] for (uint j = 0u; j < 8u; j++) [[unroll]] for (uint i = 0u; i < 8u; i++) o[j][i] *= cr;
-        }
-        float wt = exp2(top - m), up = 6.9886846867721655 - mt * qs;   // P is relative to the tile's maximum: 127 at most
         IB pb[4];
-        int ls = 0;
-        [[unroll]] for (uint f = 0u; f < 4u; f++) {
-            // rounded in the low byte of a float, whose other bits go when four are packed
-            uint e[8];
-            [[unroll]] for (uint i = 0u; i < 8u; i++) e[i] = floatBitsToUint(exp2(fma(s[8u * f + i], qs, up)) + 8388608.0);
-            uint x = e[0] + (e[1] << 8) + (e[2] << 16) + (e[3] << 24) - 0x4B000000u, y = e[4] + (e[5] << 8) + (e[6] << 16) + (e[7] << 24) - 0x4B000000u;
-            ls += dotPacked4x8EXT(int(x), 0x01010101) + dotPacked4x8EXT(int(y), 0x01010101);
-            i8vec4 lo = unpack8(int(x)), hi = unpack8(int(y));
-            [[unroll]] for (uint i = 0u; i < 4u; i++) { pb[f][i] = lo[i]; pb[f][i + 4u] = hi[i]; }
-        }
-        l += float(ls) * wt;
-        // O^T += V^T P^T: 16 dims x 16 rows each
-        [[unroll]] for (uint j = 0u; j < 8u; j++) {
-            ACC c = sum0();
+        float wt = 0.0;
+        bool use = false;
+        if (tw < p.t && (p.mode != PICK || (list[tx] >> (16u + w) & 1u) != 0u)) {   // else the wave only loads
+            // S^T = K Q^T: 16 keys x 16 rows each
+            float s[32], best[4], mt = -1e30;
+            uint k0 = kstart + TILE(tx) * BC;
+            bool edge = subgroupAny(k0 < lo || k0 + BC > hi);
             [[unroll]] for (uint f = 0u; f < 4u; f++) {
-                IA va;
-                coopMatLoad(va, sh, sb + V0 + 16u * j * VS + 4u * f, VS, gl_CooperativeMatrixLayoutRowMajor);
-                c = coopMatMulAdd(va, pb[f], c);
+                ACC c = sum0();
+                [[unroll]] for (uint d = 0u; d < 8u; d++) {
+                    IA ka;
+                    coopMatLoad(ka, sh, sb + 16u * f * KS + 4u * d, KS, gl_CooperativeMatrixLayoutRowMajor);
+                    c = coopMatMulAdd(ka, qb[d], c);
+                }
+                [[unroll]] for (uint i = 0u; i < 8u; i++) s[8u * f + i] = intBitsToFloat(c[i]);
+                if (edge) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    uint kp = k0 + 16u * f + half8 + i;
+                    bool seen = kp < hi || (kp < p.pos0 + p.t && (path >> (kp - p.pos0) & 1u) != 0u);
+                    if (!seen || kp < lo) s[8u * f + i] = -1e30;
+                }
+                best[f] = s[8u * f];
+                [[unroll]] for (uint i = 1u; i < 8u; i++) best[f] = max(best[f], s[8u * f + i]);
+                mt = max(mt, best[f]);
             }
-            float sc = wt * sv[j >> 1];
-            [[unroll]] for (uint i = 0u; i < 8u; i++) o[j][i] = fma(intBitsToFloat(c[i]), sc, o[j][i]);
+            mt = max(mt, subgroupShuffleXor(mt, 16u));
+            float qs = qm * sk, top = (mt - MAGIC) * qs;
+            if (subgroupAny(top > m)) {   // a new maximum
+                float mn = max(m, top), cr = exp2(m - mn);
+                l *= cr;
+                e *= cr;
+                m = mn;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) [[unroll]] for (uint i = 0u; i < 8u; i++) o[j][i] *= cr;
+            }
+            // the tile's sum at most: as if every 8 keys scored like their best
+            float te = 0.0;
+            [[unroll]] for (uint f = 0u; f < 4u; f++) te += 8.0 * exp2((best[f] - mt) * qs);
+            te += subgroupShuffleXor(te, 16u);
+            wt = exp2(top - m);
+            bool much = p.mode == PICK || subgroupAny(te * wt > e * SHARE);
+            if (p.mode == SCAN && much) {   // what it is
+                te = 0.0;
+                [[unroll]] for (uint i = 0u; i < 32u; i++) te += exp2((s[i] - mt) * qs);
+                te += subgroupShuffleXor(te, 16u);
+            }
+            if (p.mode != PICK) e += te * wt;
+            if (p.mode == SCAN) {
+                if (half8 == 0u) MASS(TILE(tx)) = top + log2(te);
+            } else if (much) {
+                use = true;
+                wanted = tx + 1u;
+                float up = 6.9886846867721655 - mt * qs;   // P is relative to the tile's maximum: 127 at most
+                int ls = 0;
+                [[unroll]] for (uint f = 0u; f < 4u; f++) {
+                    // rounded in the low byte of a float, whose other bits go when four are packed
+                    uint b[8];
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) b[i] = floatBitsToUint(exp2(fma(s[8u * f + i], qs, up)) + 8388608.0);
+                    uint x = b[0] + (b[1] << 8) + (b[2] << 16) + (b[3] << 24) - 0x4B000000u, y = b[4] + (b[5] << 8) + (b[6] << 16) + (b[7] << 24) - 0x4B000000u;
+                    ls += dotPacked4x8EXT(int(x), 0x01010101) + dotPacked4x8EXT(int(y), 0x01010101);
+                    i8vec4 lo = unpack8(int(x)), hi = unpack8(int(y));
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) { pb[f][i] = lo[i]; pb[f][i + 4u] = hi[i]; }
+                }
+                l += float(ls) * wt;
+            }
         }
-        // now and then, before it costs precision, what MAGIC added
-        off += wt * vec4(sv[0], sv[1], sv[2], sv[3]);
-        if ((tx & 15u) == 15u || tx + 1u == t1) {
-            [[unroll]] for (uint j = 0u; j < 8u; j++) [[unroll]] for (uint i = 0u; i < 8u; i++) o[j][i] -= off[j >> 1] * MAGIC;
-            off = vec4(0.0);
+        if (p.mode == SCAN) continue;
+        barrier();
+        if (wanted == tx + 1u) {
+            Raw v;
+            if (!kw) {
+                v = load_raw((p.local == 0u ? p.values + uint64_t(KEY(tx) * stride) : kv_addr(KEY(tx), stride) + uint64_t(NKV * hb)) + uint64_t(kh * hb), bq, p.fmt);
+                float a = raw_max(v, p.fmt);
+                [[unroll]] for (uint x = 4u; x < 32u; x <<= 1u) a = max(a, subgroupShuffleXor(a, x));
+                if (lane < 4u) vmax[w & 7u][lane] = a;
+            }
+            barrier();
+            float sv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) sv[i] = max(subgroupMax(vmax[lane & 7u][i]), 1e-20) / 127.0;
+            if (!kw) stage_v(V0 + 32u * bq * VS, key, v, 1.0 / (bq < 2u ? (bq == 0u ? sv[0] : sv[1]) : (bq == 2u ? sv[2] : sv[3])));
+            barrier();
+            if (use) {
+                // O^T += V^T P^T: 16 dims x 16 rows each
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    ACC c = sum0();
+                    [[unroll]] for (uint f = 0u; f < 4u; f++) {
+                        IA va;
+                        coopMatLoad(va, sh, V0 + 16u * j * VS + 4u * f, VS, gl_CooperativeMatrixLayoutRowMajor);
+                        c = coopMatMulAdd(va, pb[f], c);
+                    }
+                    float sc = wt * sv[j >> 1];
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) o[j][i] = fma(intBitsToFloat(c[i]) - MAGIC, sc, o[j][i]);
+                }
+            }
         }
     }
     if (tw + r / G >= p.t) return;
+    uint h = sp * p.t * NH + row;
+    if (p.mode == SCAN) {
+        if (half8 == 0u) SUMS(sp) = vec2(m, e);
+        return;
+    }
     l += subgroupShuffleXor(l, 16u);
-    uint h = (sp * p.t + ti) * NH + kh * G + r % G;
+    if (half8 == 0u) {
+        F32(p.part_ml).v[2u * h] = m;
+        F32(p.part_ml).v[2u * h + 1u] = l;
+    }
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         // back from `pack8_group`'s order
         V4 v = V4(p.part + uint64_t((h * HD + 16u * j + half8) * 4u));
         v.v[0] = vec4(o[j][0], o[j][4], o[j][1], o[j][5]);
         v.v[1] = vec4(o[j][2], o[j][6], o[j][3], o[j][7]);
-    }
-    if (half8 == 0u) {
-        F32(p.part_ml).v[2u * h] = m;
-        F32(p.part_ml).v[2u * h + 1u] = l;
     }
 }

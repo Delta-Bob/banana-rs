@@ -1,7 +1,8 @@
-//! Room for more KV than fits in VRAM. The global layers' caches keep what does not fit in system RAM, and the GPU's DMA
-//! engine copies it to VRAM, session by session and layer by layer, ahead of the attention that reads it: PCIe has the time
-//! of a whole step for that, as weights are most of a step's work. The copies go through a ring; the CPU, which has nothing
-//! else to do, passes the word between the queues (`HostEvent`s). What sessions share is copied once.
+//! Room for more KV than fits in VRAM. The global layers' caches keep what does not fit in system RAM. V goes first: attention
+//! reads the little it wants of it there. It needs all of K, which the GPU's DMA engine copies to VRAM, session by session and
+//! layer by layer, ahead of the attention that reads it: PCIe has the time of a whole step for that, as weights are most of a
+//! step's work. The copies go through a ring; the CPU, which has nothing else to do, passes the word between the queues
+//! (`HostEvent`s). What sessions share is copied once.
 
 use std::sync::Arc;
 
@@ -73,17 +74,21 @@ pub(super) struct Stage {
     begun: usize,
     done: usize,
     read: usize,
-    /// How much of the caches may be in VRAM.
+    /// How much of K may be in VRAM, and of each session's V.
     vram: u64,
+    values: u64,
 }
 
 impl Stage {
-    /// For `n` sessions of `layers` global layers each, which keep up to `kv` bytes in all.
+    /// For `n` sessions of `layers` global layers each, which keep up to `kv` bytes of K in all, and as much V.
     pub fn new(ctx: &Arc<Context>, n: usize, layers: usize, kv: u64) -> Result<Self> {
         let free = ctx.memory_budget().iter().filter(|h| h.2).map(|h| h.0.saturating_sub(h.1)).max().unwrap_or(0).saturating_sub(SPARE);
         let free = std::env::var("MUSE_KV_VRAM").ok().and_then(|v| v.parse::<u64>().ok()).map_or(free, |v| v.min(free));
-        // a layer's share is at most a whole cache, or all that is not in VRAM
+        // the first page of V, which every token of a prompt looks at, stays
         let (l, page) = (layers as u64, KV_PAGE);
+        let values = (kv / n as u64).min((free.saturating_sub(kv) / n as u64).max(l * page));
+        let free = free.saturating_sub(n as u64 * values);
+        // a layer's share is at most a whole cache, or all that is not in VRAM
         let share = |vram: u64| (kv / (n as u64 * l)).min((kv - vram) / l) + page;
         let vram = if kv <= free { kv } else { free.saturating_sub(RING * share(0)).max((free * l).saturating_sub(RING * (kv + l * page)) / (l - RING)) };
         let events = || (0..n * layers).map(|_| HostEvent::new(ctx)).collect::<Result<_>>();
@@ -98,6 +103,7 @@ impl Stage {
             done: 0,
             read: 0,
             vram,
+            values,
         })
     }
 
@@ -157,7 +163,7 @@ impl Stage {
 
     /// Waits for `cmd`, submitted with the first `layers` global layers of a step or more of them, and sees to their copies.
     pub fn wait_for(&mut self, cmd: &Cmd, layers: usize, sessions: &[Session], stride: usize) -> Result<()> {
-        while self.done < (layers * self.plan.shares.len()).min(self.at.len()) {
+        while self.done < layers.saturating_mul(self.plan.shares.len()).min(self.at.len()) {
             self.pump(sessions, stride)?;
             std::thread::sleep(std::time::Duration::from_micros(10));
         }
@@ -176,17 +182,17 @@ impl Stage {
         self.at.clear();
     }
 
-    /// Records attention `attend` of global layer `g` of session `i`, whose cache is at `at`: after its copies, which then
-    /// make room.
-    pub fn read(&self, cmd: &Cmd, i: usize, g: usize, at: u64, stride: usize, attend: impl FnOnce(&Keys)) {
-        let Some(k) = self.plan.needs.iter().position(|n| n.session == i) else { return attend(&Keys::All { at, from: 0, staged: [(0, 0); 2] }) };
+    /// Records attention `attend` of global layer `g` of session `i`, whose K is at `at` and V at `values`: after its copies,
+    /// which then make room.
+    pub fn read(&self, cmd: &Cmd, i: usize, g: usize, (at, values): (u64, u64), stride: usize, attend: impl FnOnce(&Keys)) {
+        let Some(k) = self.plan.needs.iter().position(|n| n.session == i) else { return attend(&Keys::All { at, from: 0, staged: [(0, 0); 2], values }) };
         let (n, all) = (&self.plan.needs[k], self.plan.shares.len());
         let [first, rest] = n.shares.map(|c| c.map(|c| {
             cmd.wait_host(&self.ready[g * all + c]);
             (self.ring.as_ref().unwrap().addr + self.at[g * all + c].0, &self.plan.shares[c])
         }));
         let first = first.map_or((0, n.from), |(at, s)| (at + ((n.from - s.from) * stride) as u64, n.mid));
-        attend(&Keys::All { at, from: n.from, staged: [first, rest.map_or((0, first.1), |(at, s)| (at, s.to))] });
+        attend(&Keys::All { at, from: n.from, staged: [first, rest.map_or((0, first.1), |(at, s)| (at, s.to))], values });
         for c in (0..all).filter(|&c| self.plan.shares[c].last == k) {
             cmd.set_host(&self.used[g * all + c]);
         }
@@ -197,7 +203,7 @@ impl Engine {
     /// Gives the global caches of session `i` room for `n` positions, in VRAM as long as there is some, and memory of its own
     /// where it writes next.
     pub(super) fn make_room(&mut self, i: usize, n: usize) -> Result<()> {
-        let (bytes, end) = ((n * self.stride) as u64, (self.sessions[i].pos * self.stride) as u64);
+        let (bytes, end) = ((n * self.stride / 2) as u64, (self.sessions[i].pos * self.stride / 2) as u64);
         let whole = end / KV_PAGE * KV_PAGE;
         let own = if self.sessions[i].global[0].shared(end) {
             // the page it is in the middle of goes through a buffer
@@ -214,15 +220,18 @@ impl Engine {
         } else {
             None
         };
-        loop {
-            let layers = self.sessions[i].global.len() as u64;
-            let (have, vram) = self.sessions[i].global[0].bound();
-            if have >= bytes {
-                break;
+        let layers = self.sessions[i].global.len() / 2;
+        for first in [0, layers] {
+            loop {
+                let (have, vram) = self.sessions[i].global[first].bound();
+                if have >= bytes {
+                    break;
+                }
+                let used = |s: &Session| s.global[first].vram() * layers as u64;
+                let (used, most) = if first == 0 { (self.sessions.iter().map(used).sum(), self.stage.vram) } else { (used(&self.sessions[i]), self.stage.values) };
+                let host = vram < have || used + layers as u64 * KV_PAGE > most;
+                self.sessions[i].global[first..first + layers].iter_mut().try_for_each(|b| b.ensure_in(have + KV_PAGE, host))?;
             }
-            let used: u64 = self.sessions.iter().map(|s| s.global[0].vram() * layers).sum();
-            let host = vram < have || used + layers * KV_PAGE > self.stage.vram;
-            self.sessions[i].global.iter_mut().try_for_each(|b| b.ensure_in(have + KV_PAGE, host))?;
         }
         if let Some((tmp, part)) = own {
             self.cmd.begin(false)?;
@@ -240,13 +249,13 @@ impl Engine {
             // the last step's rows may yet move (`accept`)
             let s = &self.sessions[i];
             let to = self.moves.iter().find(|m| m.0 == i).map_or(s.pos, |m| m.1);
-            let from = s.global[0].bound().1 as usize / self.stride;
+            let from = s.global[0].bound().1 as usize / (self.stride / 2);
             if from + FEW >= to {
                 continue;
             }
             // the longest run it shares with one before it; the rest is its own
             let k = p.needs.len();
-            let common = |c: &Share| (s.global[0].common(&self.sessions[c.session].global[0]) as usize / self.stride).min(c.to).min(to);
+            let common = |c: &Share| (s.global[0].common(&self.sessions[c.session].global[0]) as usize / (self.stride / 2)).min(c.to).min(to);
             let first = (0..p.shares.len()).filter(|&c| p.shares[c].from <= from).max_by_key(|&c| common(&p.shares[c])).filter(|&c| common(&p.shares[c]) > from + FEW);
             let mid = first.map_or(from, |c| common(&p.shares[c]));
             if let Some(c) = first {
@@ -265,8 +274,8 @@ impl Engine {
     /// attention by context and rows; and at least what PCIe needs.
     pub fn round_ms(&self, rows: &[(usize, usize)]) -> f32 {
         const WEIGHTS: [f32; ROWS / 16] = [27.3, 29.7, 31.7, 37.0];
-        let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (11.5 + 1.15 * n as f32)).sum();
-        let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride * self.sessions[0].global.len();
+        let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (15.0 + 1.2 * n as f32)).sum();
+        let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride / 2 * self.sessions[0].global.len() / 2;
         let all: usize = rows.iter().map(|r| r.1).sum();
         let step = 3.9 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
         step.max(5.5 + spilled as f32 / 51e6)
@@ -277,7 +286,7 @@ impl Engine {
     pub fn stage(&mut self, sessions: &[usize]) -> Result<()> {
         self.stage.settle()?;
         let plan = self.plan(sessions);
-        self.stage.start(plan, self.sessions[0].global.len(), &self.sessions, self.stride)
+        self.stage.start(plan, self.sessions[0].global.len() / 2, &self.sessions, self.stride / 2)
     }
 
     /// `stage`, unless that was done for a step of `sessions`.

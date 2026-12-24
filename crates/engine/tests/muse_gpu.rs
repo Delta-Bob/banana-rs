@@ -719,7 +719,8 @@ fn muse_sessions() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// MUSE_BATCH=positions: rounds of 1 to 4 sessions, each with that context, by drafted rows per session.
+/// MUSE_BATCH=positions: rounds of 1 to 4 sessions, each with that context, by drafted rows per session. Attention's time
+/// depends on the text: MUSE_TEXT=<file> has real one.
 #[test]
 fn muse_batch_bench() -> anyhow::Result<()> {
     use engine::muse::{Part, Tree};
@@ -727,10 +728,14 @@ fn muse_batch_bench() -> anyhow::Result<()> {
     let Ok(marks) = std::env::var("MUSE_BATCH") else { return Ok(()) };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
     let mut e = engine::muse::Engine::load_sessions(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4)?;
+    let text = match std::env::var("MUSE_TEXT") {
+        Ok(f) => text::Tokenizer::from_gguf(&model::gguf::Gguf::open(&path)?)?.encode(&std::fs::read_to_string(f)?, false),
+        Err(_) => (0..262_144).map(|i| 100 + ((i * 37) % 10_000) as u32).collect(),
+    };
     let mut toks: Vec<u32> = Vec::new();
     for mark in marks.split(',').map(|m| m.parse::<usize>().unwrap()) {
         let from = toks.len();
-        toks.extend((from..mark).map(|i| 100 + ((i * 37) % 10_000) as u32));
+        toks.extend(&text[from..mark]);
         for s in 1..4 {
             e.select(s);
             e.reset()?;
@@ -747,9 +752,9 @@ fn muse_batch_bench() -> anyhow::Result<()> {
         for sessions in 1..=4 {
             let mut line = format!("  {sessions} sessions:");
             for rows in [8usize, 12, 16, 24, 32].into_iter().filter(|r| r * sessions <= engine::muse::ROWS) {
-                let parents: Vec<usize> = (0..rows).map(|i| i / 2).collect();
-                let step = vec![100u32; rows];
-                let parts: Vec<Part> = (0..sessions).map(|session| Part { session, toks: &step, parents: Tree::new(&parents) }).collect();
+                let parents: Vec<usize> = (0..rows).map(|i| i.saturating_sub(1 + i % 2)).collect();
+                let step = &text[mark..mark + rows];
+                let parts: Vec<Part> = (0..sessions).map(|session| Part { session, toks: step, parents: Tree::new(&parents) }).collect();
                 let lasts: Vec<(usize, u32)> = (0..sessions).map(|s| (s, 100)).collect();
                 let mut t = [0.0; 2];
                 const N: usize = 12;

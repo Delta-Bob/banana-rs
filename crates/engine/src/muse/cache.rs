@@ -95,7 +95,7 @@ impl Engine {
         let rings = &s.snaps.last().filter(|s| s.at == at).context("no snapshot there")?.rings;
         self.cmd.copy(rings, 0, &s.rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
-        let bytes = (at * self.stride) as u64;
+        let bytes = (at * self.stride / 2) as u64;
         let s = self.on_mut();
         s.pos = at;
         s.tokens.truncate(at);
@@ -157,7 +157,7 @@ impl Engine {
 
     /// Makes the first `at` tokens of session `from` the current one's too. They share the caches' whole pages.
     fn fork(&mut self, from: usize, at: usize) -> Result<()> {
-        let bytes = (at * self.stride) as u64;
+        let bytes = (at * self.stride / 2) as u64;
         self.reset()?;
         let [a, b] = self.sessions.get_disjoint_mut([from, self.cur]).unwrap();
         a.global.iter().zip(&mut b.global).try_for_each(|(x, y)| y.share(x, bytes))?;
@@ -185,7 +185,7 @@ impl Engine {
             return Ok(());
         }
         self.save_keeping(at)?;
-        let bytes = (pos * self.stride) as u64;
+        let bytes = (pos * self.stride / 2) as u64;
         self.begin()?;
         let s = self.on();
         let kv = Buffer::new(&self.ctx, bytes * s.global.len() as u64, Mem::Readback)?;
@@ -219,7 +219,7 @@ impl Engine {
 
     /// Makes the first `at` tokens of `p` the current conversation. If that leaves much of it out, it also stays parked.
     fn unpark(&mut self, mut p: Parked, at: usize) -> Result<()> {
-        let (all, bytes) = ((p.tokens.len() * self.stride) as u64, (at * self.stride) as u64);
+        let (all, bytes) = ((p.tokens.len() * self.stride / 2) as u64, (at * self.stride / 2) as u64);
         self.reset()?;
         self.make_room(self.cur, at)?;
         self.begin()?;

@@ -1,7 +1,7 @@
 #version 460
 // Attention preparation: Q/K head RMS norm (QKN), RoPE on adjacent pairs, and K/V cache write.
-// One workgroup (8 warps) per token. Q is written back to its row in place; K/V go to kv_dst as
-// [2 NKV][head_bytes] per token (K heads, V heads).
+// One workgroup (8 warps) per token. Q is written back to its row in place; K/V go to k_dst and
+// v_dst, [NKV][head_bytes] every `stride` bytes.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
@@ -9,9 +9,10 @@
 #include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
-    uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t kv_dst;
-    uint pos0; uint rope; uint fmt; float eps; float rope_base; uint ring;   // ring: K/V slots of kv_dst (0: token t goes to slot t)
+    uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t k_dst; uint64_t v_dst;
+    uint pos0; uint rope; uint fmt; float eps; float rope_base; uint ring;   // ring: slots of k_dst and v_dst (0: token t goes to slot t)
     uint64_t parents[3];   // of up to 32 tokens (`tree_path`)
+    uint stride;
 } p;
 
 vec4 apply_rope_pair(vec4 v, uint pos, uint lane, float base) {
@@ -46,7 +47,7 @@ void main() {
 
     // K heads, then V heads, a warp each
     uint hb = kv_head_bytes(p.fmt);
-    uint64_t dst = p.kv_dst + uint64_t(p.ring != 0u ? (p.pos0 + t) % p.ring : t) * uint64_t(2u * NKV * hb);
+    uint64_t slot = uint64_t(p.ring != 0u ? (p.pos0 + t) % p.ring : t) * uint64_t(p.stride);
     [[unroll]] for (uint u = warp; u < 2u * NKV; u += 8u) {
         vec4 v = V4(p.qkv + uint64_t(t * QKV + HQ + u * HD + d0) * 4ul).v[0];
         if (u < NKV) {
@@ -57,6 +58,6 @@ void main() {
             }
             if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
         }
-        kv_store4(dst + uint64_t(u * hb), p.fmt, lane, v);
+        kv_store4(slot + (u < NKV ? p.k_dst + uint64_t(u * hb) : p.v_dst + uint64_t((u - NKV) * hb)), p.fmt, lane, v);
     }
 }
