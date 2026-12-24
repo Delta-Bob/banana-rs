@@ -20,7 +20,6 @@ rayon = "1"
 ash = "0.38"
 clap = { version = "4", features = ["derive"] }
 matrixmultiply = "0.3"
-tiny_http = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 model = { path = "crates/model" }
 cpu-ref = { path = "crates/cpu-ref" }

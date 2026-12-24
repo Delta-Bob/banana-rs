@@ -3,6 +3,7 @@
 
 mod api;
 mod chat;
+mod http;
 mod repeats;
 mod speculate;
 mod hub;
@@ -12,12 +13,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use api::{Api, Out};
+use http::Request;
 
 #[derive(Parser)]
 #[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
@@ -267,16 +268,8 @@ fn cached_alias_needs_every_file() -> Result<()> {
     Ok(())
 }
 
-fn header(k: &str, v: &str) -> Header {
-    Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
-}
-
 fn reply(req: Request, status: u16, body: &Value) {
-    let r = Response::from_string(body.to_string())
-        .with_status_code(status)
-        .with_header(header("Content-Type", "application/json"))
-        .with_header(header("Access-Control-Allow-Origin", "*"));
-    let _ = req.respond(r);
+    req.respond(status, "", Some(&body.to_string()));
 }
 
 /// Streaming headers are sent before queueing so the client can wait through prefill.
@@ -354,7 +347,7 @@ fn main() -> Result<()> {
 fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<()> {
     anyhow::ensure!(s.ctx >= 4 && s.ctx % 4 == 0, "--ctx-size must be a positive multiple of 4");
     // the port first: a bad --host or a port in use fails before the load
-    let server = Server::http((host.as_str(), port)).map_err(|e| anyhow::anyhow!("{host}:{port}: {e}"))?;
+    let listener = std::net::TcpListener::bind((host.as_str(), port)).with_context(|| format!("{host}:{port}"))?;
     // -m: serve that model alone, no swapping
     let pinned = model.is_some();
     let (path, build) = resolve_model(model, s.vision)?;
@@ -378,54 +371,31 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
     eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
     let (tx, rx) = mpsc::channel::<Job>();
-    std::thread::spawn(move || {
-        for mut req in server.incoming_requests() {
-            let path = req.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
-            match (req.method(), path.as_str()) {
-                (Method::Options, _) => {
-                    let r = Response::empty(204)
-                        .with_header(header("Access-Control-Allow-Origin", "*"))
-                        .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"))
-                        .with_header(header("Access-Control-Allow-Headers", "*"));
-                    let _ = req.respond(r);
-                }
-                (Method::Get, "/health" | "/v1/health") => reply(req, 200, &json!({"status": "ok"})),
-                (Method::Get, "/v1/models" | "/models") => {
-                    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": ctx}})).collect();
-                    reply(req, 200, &json!({"object": "list", "data": data}));
-                }
-                (Method::Get, "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
-                (Method::Post, _) => {
-                    let Some(endpoint) = Endpoint::post(&path) else {
-                        not_found(req, &path);
-                        continue;
-                    };
-                    let mut s = String::new();
-                    let body = req.as_reader().read_to_string(&mut s).ok().and_then(|_| serde_json::from_str::<Value>(&s).ok());
-                    match body {
-                        Some(body) => {
-                            let connection = if body["stream"] == true && endpoint != Endpoint::CountTokens {
-                                let mut w = req.into_writer();
-                                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-                                if w.write_all(head.as_bytes()).and_then(|_| w.flush()).is_err() {
-                                    continue;
-                                }
-                                Connection::Stream(w)
-                            } else {
-                                Connection::Buffered(req)
-                            };
-                            let _ = tx.send(Job { connection, endpoint, path, body });
-                        }
-                        None => {
-                            eprintln!("400 {path}: the body is not JSON");
-                            reply(req, 400, &json!({"error": {"message": "the body is not JSON", "type": "invalid_request_error"}}));
-                        }
-                    }
-                }
-                _ => not_found(req, &path),
-            }
+    std::thread::spawn(move || http::serve(listener, move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("OPTIONS", _) => req.respond(204, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n", None),
+        ("GET", "/health" | "/v1/health") => reply(req, 200, &json!({"status": "ok"})),
+        ("GET", "/v1/models" | "/models") => {
+            let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": ctx}})).collect();
+            reply(req, 200, &json!({"object": "list", "data": data}));
         }
-    });
+        ("GET", "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
+        ("POST", path) => {
+            let Some(endpoint) = Endpoint::post(path) else { return not_found(req) };
+            let path = path.to_string();
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                eprintln!("400 {path}: the body is not JSON");
+                return reply(req, 400, &json!({"error": {"message": "the body is not JSON", "type": "invalid_request_error"}}));
+            };
+            let connection = if body["stream"] == true && endpoint != Endpoint::CountTokens {
+                let Ok(w) = req.stream() else { return };
+                Connection::Stream(w)
+            } else {
+                Connection::Buffered(req)
+            };
+            let _ = tx.send(Job { connection, endpoint, path, body });
+        }
+        _ => not_found(req),
+    }));
 
     work(router, rx, pinned)
 }
@@ -578,9 +548,10 @@ fn runs(active: &mut [(JobReply, chat::Run)]) -> Vec<&mut chat::Run> {
 /// Prompts longer than this take turns with decoding.
 const LONG: usize = 8192;
 
-fn not_found(req: Request, path: &str) {
-    eprintln!("404 {} {path}", req.method());
-    reply(req, 404, &json!({"error": {"message": format!("no endpoint {path}"), "type": "not_found_error"}}));
+fn not_found(req: Request) {
+    eprintln!("404 {} {}", req.method, req.path);
+    let message = format!("no endpoint {}", req.path);
+    reply(req, 404, &json!({"error": {"message": message, "type": "not_found_error"}}));
 }
 
 /// Fails a request that no model could take.

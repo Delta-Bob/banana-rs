@@ -18,5 +18,4 @@ text.workspace = true
 engine.workspace = true
 rayon.workspace = true
 image.workspace = true
-tiny_http.workspace = true
 base64.workspace = true
