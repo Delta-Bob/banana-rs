@@ -237,6 +237,11 @@ impl Model {
         Ok(n == 0 || self.runs() && (n < self.muse().sessions() || self.muse().add_session()?))
     }
 
+    /// How many `Run`s fit at once.
+    pub fn seats(&mut self) -> usize {
+        self.muse().seats()
+    }
+
     /// Tokens in the context pool, of how many.
     pub fn context(&mut self) -> (usize, usize) {
         match &self.e { Engine::Muse(e, _) => (e.held(), e.pool()), Engine::Qwen4(e, _) => (self.ctx - e.room(), self.ctx) }

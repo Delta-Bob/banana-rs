@@ -274,26 +274,42 @@ impl Engine {
         self.sessions.iter_mut().flat_map(|s| &mut s.global).try_for_each(|b| b.replace(&pairs))
     }
 
-    /// Makes another session, if there may be one more and memory for it: they can still fill the pool then.
-    pub fn add_session(&mut self) -> Result<bool> {
-        let (n, layers) = (self.sessions.len() as u64, self.stage.layers);
-        let (rings, mass) = (self.on().rings.size, self.on().mass.size);
+    /// How many sessions there can be at once, by the memory that is free now.
+    pub fn seats(&self) -> usize {
+        let (mut n, mut pool, mut ring) = (self.sessions.len(), self.stage.pool, self.stage.ring_to_come());
+        while self.holds(n, pool, ring) {
+            (n, pool, ring) = (n + 1, pool - self.own() - ring, 0);
+        }
+        n
+    }
+
+    /// VRAM that a session takes whatever its context.
+    fn own(&self) -> u64 {
+        self.on().rings.size + self.on().mass.size
+    }
+
+    /// Whether there may be a session beside `n`, and `pool` of VRAM and the RAM are enough: all can still fill the context pool then.
+    fn holds(&self, n: usize, pool: u64, ring: u64) -> bool {
+        let layers = self.stage.layers;
         let has: u64 = self.sessions.iter().flat_map(|s| &s.global).map(|b| b.bound().0).sum();
-        let snaps: usize = self.sessions.iter().map(|s| SNAPS - s.snaps.len()).sum();
-        let to_come = ((self.pool * self.stride * layers) as u64).saturating_sub(has) + (snaps + SNAPS) as u64 * rings;
-        let (first, own) = (2 * layers as u64 * KV_PAGE, rings + mass);
-        if n as usize == self.most
-            || (n + 1) * first + own + self.stage.ring_to_come() > self.stage.pool
-            || mem_available().is_some_and(|m| m < to_come + RAM_SPARE)
-            || !self.free_up(first, own + self.stage.ring_to_come(), true)?
-        {
+        let snaps = (n + 1) * SNAPS - self.sessions.iter().map(|s| s.snaps.len()).sum::<usize>();
+        let to_come = ((self.pool * self.stride * layers) as u64).saturating_sub(has) + snaps as u64 * self.on().rings.size;
+        n < self.most
+            && (n as u64 + 1) * 2 * layers as u64 * KV_PAGE + self.own() + ring <= pool
+            && mem_available().is_none_or(|m| m >= to_come + RAM_SPARE)
+    }
+
+    /// Makes another session, if there may be one more and memory for it.
+    pub fn add_session(&mut self) -> Result<bool> {
+        let (n, layers, own, ring) = (self.sessions.len(), self.stage.layers, self.own(), self.stage.ring_to_come());
+        if !self.holds(n, self.stage.pool, ring) || !self.free_up(2 * layers as u64 * KV_PAGE, own + ring, true)? {
             return Ok(false);
         }
         self.stage.settle()?;
         self.stage.grow(&self.ctx)?;
         self.stage.pool -= own;
-        self.sessions.push(Session::new(&self.ctx, layers, self.max_ctx, self.stride, rings)?);
-        self.make_room(n as usize, 1)?;
+        self.sessions.push(Session::new(&self.ctx, layers, self.max_ctx, self.stride, self.on().rings.size)?);
+        self.make_room(n, 1)?;
         Ok(true)
     }
 

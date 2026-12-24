@@ -200,9 +200,15 @@ impl Router {
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx.min(MAX_CTX), &s.kv, s.spec, (s.parallel, s.ctx))?;
+        let mut m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx.min(MAX_CTX), &s.kv, s.spec, (s.parallel, s.ctx))?;
         let sp = m.sampling;
-        let ctx = if m.runs() { format!("{} tokens, up to {} per conversation and {} at once", s.ctx, m.ctx, s.parallel) } else { format!("{} tokens", m.ctx) };
+        let ctx = if m.runs() {
+            let (seats, full) = (m.seats(), s.ctx / m.ctx);
+            let fit = if full < seats { format!("{full} at the full {}, or up to {seats} shorter ones", m.ctx) } else { format!("{seats}, each up to the full {}", m.ctx) };
+            format!("{} tokens, conversations at once: {fit}", s.ctx)
+        } else {
+            format!("{} tokens", m.ctx)
+        };
         eprintln!("  context   {ctx}, {} KV, {}", s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
         eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
