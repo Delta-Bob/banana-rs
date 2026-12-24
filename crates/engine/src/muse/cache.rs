@@ -98,6 +98,7 @@ impl Engine {
         let bytes = (at * self.stride / 2) as u64;
         let s = self.on_mut();
         s.pos = at;
+        s.scan = None;
         s.tokens.truncate(at);
         s.images.retain(|im| im.start < at);
         s.global.iter_mut().try_for_each(|b| b.trim(bytes))

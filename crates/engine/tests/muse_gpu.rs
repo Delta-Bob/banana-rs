@@ -693,6 +693,10 @@ fn muse_sessions() -> anyhow::Result<()> {
                 e.accept(5)?;
                 if order[0] == 0 {
                     e.rewind(e.tokens().len() - new);
+                } else {
+                    // the next step scans its keys in any order, too
+                    e.save()?;
+                    e.restore()?;
                 }
             }
         }

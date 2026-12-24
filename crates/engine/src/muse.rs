@@ -20,7 +20,7 @@ use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
 pub use super::blocks::{CHAIN, Tree};
-use super::blocks::{A8, Blocks, HD, KV_F16, KV_Q4, KV_Q8, Keys, Shape, Step};
+use super::blocks::{A8, Blocks, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin};
 use super::pack::Packer;
@@ -54,6 +54,8 @@ const SPLITS: usize = 3;
 const MAX_SPLITS: usize = 28;
 /// From this context on, a decode step's attention in global layers takes two dispatches (`Step`).
 const FAR: usize = 8192;
+/// Steps that a scan serves. With 4, attention misses what a new token looks up: 15% worse perplexity in recall.
+const SCAN_EVERY: usize = 2;
 
 struct LayerA {
     attn_norm: u64,
@@ -86,8 +88,29 @@ struct Session {
     rows: (usize, usize),
     parents: Tree,
     drafted: draft::Drafted,
+    /// What the last scan of the global layers' keys found, one layer after the other, and what it is good for.
+    mass: Buffer,
+    scan: Option<Scan>,
     /// When it last ran, in steps of the engine.
     used: u64,
+}
+
+/// A scan of the keys (`Step::Scan`) serves its own step and those after it.
+#[derive(Clone, Copy)]
+struct Scan {
+    /// The step it was in.
+    pos0: usize,
+    /// The scanned token that stands for each of the last step's.
+    reps: [u8; NT],
+    /// The one for the token the next step begins with.
+    next: u8,
+    steps: usize,
+}
+
+impl Scan {
+    fn bits(&self) -> u64 {
+        self.reps.iter().enumerate().fold(0, |b, (i, &r)| b | (r as u64) << (2 * i))
+    }
 }
 
 /// What a session runs in a step. `parents`: the tokens' tree.
@@ -142,14 +165,14 @@ struct Scratch {
 }
 
 /// `y` holds the qkv rows, the attention partials and their (max, sum), or the gate_up rows (f16).
-fn y_bytes(mp: usize, max_ctx: usize) -> usize {
+fn y_bytes(mp: usize) -> usize {
     let attn = |mp: usize, splits: usize| mp * NQKV * 4 + splits * mp * (HQ + 2 * NHEAD) * 4 + 4096;
-    attn(mp, SPLITS).max(attn(ROWS, MAX_SPLITS) + (2 * MAX_SPLITS + max_ctx.div_ceil(64)) * ROWS * NHEAD * 4).max(mp * N_GU * 2)
+    attn(mp, SPLITS).max(attn(ROWS, MAX_SPLITS)).max(mp * N_GU * 2)
 }
 
 impl Scratch {
     /// At `base`; also returns the bytes it takes.
-    fn new(base: u64, chunk: usize, max_ctx: usize, fmt: u32, draft: bool) -> (Self, u64) {
+    fn new(base: u64, chunk: usize, fmt: u32, draft: bool) -> (Self, u64) {
         let mut off = 0u64;
         let mut al = |bytes: usize| {
             let a = base + off;
@@ -163,12 +186,17 @@ impl Scratch {
             as8: al(mp * D / 256 * 4),
             ff: al(mp * NFF),
             ffs: al(mp * NFF / 256 * 4),
-            y: al(y_bytes(mp, max_ctx)),
+            y: al(y_bytes(mp)),
             kv_tmp: al((mp * SHAPE.kv_stride(fmt)).max(ROWS * draft::KV_STRIDE)),
             feat: if draft { al(mp * D * 4) } else { 0 },
         };
         (s, off)
     }
+}
+
+/// A layer's part of `Session.mass`.
+fn mass_bytes(max_ctx: usize) -> u64 {
+    SHAPE.mass(MAX_SPLITS, max_ctx).next_multiple_of(256)
 }
 
 fn softcap(c: &model::muse::Config, v: f32) -> f32 {
@@ -313,6 +341,8 @@ impl Engine {
             rows: (0, 1),
             parents: CHAIN,
             drafted: Default::default(),
+            mass: Buffer::new(&ctx, n_global * mass_bytes(max_ctx), Mem::Device)?,
+            scan: None,
             used: 0,
         })).collect::<Result<Vec<_>>>()?;
 
@@ -320,11 +350,11 @@ impl Engine {
         // prefill submits a few layers at a time so no submission runs long enough to trip radv's ~2 s queue timeout.
         let chunk = std::env::var("MUSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024);
         ensure!(chunk >= 2, "MUSE_CHUNK must be at least 2");
-        let (_, text_scratch) = Scratch::new(0, chunk, max_ctx, kv_fmt, draft.is_some());
+        let (_, text_scratch) = Scratch::new(0, chunk, kv_fmt, draft.is_some());
         let mut scratch_buf = SparseBuffer::new(&ctx, text_scratch.max(vision::SCRATCH_BYTES as u64), 2 << 20)?;
         scratch_buf.ensure_resident(text_scratch)?;
         let sb = scratch_buf.addr;
-        let (s, _) = Scratch::new(sb, chunk, max_ctx, kv_fmt, draft.is_some());
+        let (s, _) = Scratch::new(sb, chunk, kv_fmt, draft.is_some());
         let embed_host = Buffer::new(&ctx, (4 * D * chunk.max(ROWS)) as u64, Mem::Upload)?;
         let vocab = w.output.rows();
         let logits = Buffer::new(&ctx, (4 * ROWS * (head.n() + draft::RANK)) as u64, Mem::Readback)?;
@@ -401,6 +431,7 @@ impl Engine {
         self.stage.settle()?;
         let s = self.on_mut();
         s.pos = 0;
+        s.scan = None;
         s.snaps.clear();
         s.tokens.clear();
         s.images.clear();
@@ -465,6 +496,7 @@ impl Engine {
         assert!(n <= RING - window || s.pos <= RING, "Muse rewind of {n} tokens at position {}", s.pos);
         if n > 0 {
             s.pos -= n;
+            s.scan = None;
             s.snaps.retain(|x| x.at <= s.pos);
             s.tokens.truncate(s.pos);
             s.images.retain(|im| im.end() <= s.pos);
@@ -585,15 +617,22 @@ impl Engine {
             let keys = if layer.local { (x.pos0 + x.t).min(c.sliding_window) } else { x.pos0 + x.t };
             // regardless of the other sessions: a session's results do not depend on them
             let splits = if mp <= ROWS { keys.div_ceil(256).min(if layer.local { MAX_SPLITS / 4 } else { MAX_SPLITS }) } else if layer.local { 1 } else { SPLITS };
-            let mass = b.parts(part, splits, x.t).1.next_multiple_of(256);
-            let two = mp <= ROWS && !layer.local && keys >= FAR;
-            spots.push((part, splits, two.then_some(mass)));
-            part = mass + if two { b.mass(splits, x.t, keys).next_multiple_of(256) } else { 0 };
+            // a scan of this step, or of one before
+            let ses = &self.sessions[x.session];
+            let scan = ses.scan.filter(|_| !layer.local).map(|c| (ses.mass.addr + layer.kv as u64 * mass_bytes(self.max_ctx), c));
+            spots.push((part, splits, scan));
+            part = b.parts(part, splits, x.t).1.next_multiple_of(256);
         }
-        let attend = |x: &Span, keys: &Keys, part, splits, step| b.attend(y(x), keys, self.kv_fmt, part, splits, step, x.pos0, x.t, x.parents).push(cmd);
-        for (x, &(part, splits, mass)) in spans.iter().zip(&spots) {
+        let attend = |x: &Span, keys: &Keys, part, splits, step| {
+            let t = if let Step::Scan(_) = step { x.t.min(SCANNED) } else { x.t };
+            b.attend(y(x), keys, self.kv_fmt, part, splits, step, x.pos0, t, x.parents).push(cmd)
+        };
+        for (x, &(part, splits, scan)) in spans.iter().zip(&spots) {
+            if scan.is_some_and(|(_, c)| c.steps > 0) {
+                continue;
+            }
             let (at, values, stride) = self.kv_base(x.session, layer);
-            let step = mass.map_or(Step::All, Step::Scan);
+            let step = scan.map_or(Step::All, |(mass, _)| Step::Scan(mass));
             if layer.local {
                 attend(x, &Keys::Window { new: new(x).0, ring: at, window: c.sliding_window }, part, splits, step);
             } else {
@@ -603,11 +642,11 @@ impl Engine {
         if spots.iter().any(|s| s.2.is_some()) {
             cmd.barrier();
         }
-        for (x, &(part, splits, mass)) in spans.iter().zip(&spots) {
-            if let Some(mass) = mass {
+        for (x, &(part, splits, scan)) in spans.iter().zip(&spots) {
+            if let Some((mass, scan)) = scan {
                 // few tiles: read where they are
                 let (at, values, _) = self.kv_base(x.session, layer);
-                attend(x, &Keys::All { at, from: 0, staged: [(0, 0); 2], values }, part, splits, Step::Pick(mass));
+                attend(x, &Keys::All { at, from: 0, staged: [(0, 0); 2], values }, part, splits, Step::Pick(mass, scan.bits(), scan.pos0));
             }
         }
         assert!(part <= s.kv_tmp);
@@ -663,6 +702,16 @@ impl Engine {
         spans.iter().try_for_each(|x| self.make_room(x.session, x.pos0 + x.t))?;
         let t = rows;
         assert!(t <= ROWS || parts.len() == 1);
+        for x in &spans {
+            let s = &mut self.sessions[x.session];
+            s.scan = s.scan.filter(|c| x.t <= NT && c.steps < SCAN_EVERY).map(|c| Scan { reps: [c.next; NT], ..c });
+            if s.scan.is_none() && x.t <= NT && x.pos0 + x.t >= FAR {
+                // the first tokens are the likeliest; the others go by the one before them
+                let mut reps = [0; NT];
+                (0..x.t).for_each(|i| reps[i] = if i < SCANNED { i as u8 } else { reps[x.parents.parent(i)] });
+                s.scan = Some(Scan { pos0: x.pos0, reps, next: 0, steps: 0 });
+            }
+        }
         let mp = if t <= ROWS { t.next_multiple_of(16) } else { t.next_multiple_of(256) };
         let gpu_embed = parts.iter().all(|p| self.sessions[p.session].images.is_empty()) && self.w.tok_embd.ty == GgmlType::Q4K;
         for (p, x) in parts.iter().zip(&spans) {
@@ -724,6 +773,9 @@ impl Engine {
             // rows without logits do not count: with one row of them it is row 0
             s.rows = (if logits == t { x.r0 } else { 0 }, x.t);
             s.used = self.steps;
+            if let Some(c) = &mut s.scan {
+                (c.next, c.steps) = (c.reps[(x.t - 1).min(NT - 1)], c.steps + 1);
+            }
         }
         Ok(())
     }
@@ -807,6 +859,7 @@ impl Engine {
         let s = self.on_mut();
         let parents = std::mem::replace(&mut s.parents, CHAIN);
         let last = s.rows.1;
+        let scan = s.scan.map(|c| Scan { next: c.reps[node], ..c });
         let (pos0, mut path) = (s.pos - last, 1u32 << node);
         while node > 0 {
             node = parents.parent(node);
@@ -818,6 +871,7 @@ impl Engine {
             self.moves.push((cur, pos0, path));
         }
         self.rewind(last - n);
+        self.on_mut().scan = scan;
         self.on_mut().tokens[pos0..].copy_from_slice(&kept);
         Ok(())
     }

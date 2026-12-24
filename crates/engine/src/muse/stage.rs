@@ -248,6 +248,9 @@ impl Engine {
         for &i in sessions {
             // the last step's rows may yet move (`accept`)
             let s = &self.sessions[i];
+            if s.scan.is_some_and(|c| c.steps > 0 && c.steps < super::SCAN_EVERY) {
+                continue;   // no scan
+            }
             let to = self.moves.iter().find(|m| m.0 == i).map_or(s.pos, |m| m.1);
             let from = s.global[0].bound().1 as usize / (self.stride / 2);
             if from + FEW >= to {
@@ -274,7 +277,7 @@ impl Engine {
     /// attention by context and rows; and at least what PCIe needs.
     pub fn round_ms(&self, rows: &[(usize, usize)]) -> f32 {
         const WEIGHTS: [f32; ROWS / 16] = [27.3, 29.7, 31.7, 37.0];
-        let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (15.0 + 1.2 * n as f32)).sum();
+        let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (8.0 + 0.1 * n as f32)).sum();
         let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride / 2 * self.sessions[0].global.len() / 2;
         let all: usize = rows.iter().map(|r| r.1).sum();
         let step = 3.9 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;

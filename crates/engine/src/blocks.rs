@@ -11,6 +11,8 @@ use super::lin::Op;
 
 /// Dimensions of an attention head.
 pub const HD: usize = 128;
+/// Tokens a scan (`Step`) may have.
+pub const SCANNED: usize = 4;
 /// Most key-range splits (fattn_merge.comp).
 const MAX_SPLITS: usize = 48;
 
@@ -81,6 +83,10 @@ impl Shape {
     pub const fn qkv(&self) -> usize {
         self.hq() * (1 + self.gated as usize) + 2 * self.kv_heads * HD
     }
+    /// Bytes at `Step::Scan`'s address for `keys` keys.
+    pub fn mass(&self, splits: usize, keys: usize) -> u64 {
+        ((2 * splits + keys.div_ceil(64)) * SCANNED * self.heads * 4) as u64
+    }
     /// Bytes of a position's K and V in one layer.
     pub fn kv_stride(&self, fmt: u32) -> usize {
         2 * self.kv_heads * head_bytes(fmt)
@@ -118,15 +124,11 @@ pub enum Keys {
 pub enum Step {
     All,
     Scan(u64),
-    Pick(u64),
+    /// With the tokens' stand-ins in the scan (2 bits each), and the scan's first position.
+    Pick(u64, u64, usize),
 }
 
 impl Blocks {
-    /// Bytes at `Step::Scan`'s address for `keys` keys.
-    pub fn mass(&self, splits: usize, t: usize, keys: usize) -> u64 {
-        ((2 * splits + keys.div_ceil(64)) * t * self.shape.heads * 4) as u64
-    }
-
     pub fn new(ctx: &Arc<Context>, s: Shape) -> Result<Self> {
         ensure!(s.d % 512 == 0 && s.d <= 8192 && s.ff % 512 == 0, "blocks: unsupported width {} or FFN width {}", s.d, s.ff);
         ensure!(s.heads % 8 == 0 && s.heads % s.kv_heads == 0 && matches!(s.heads / s.kv_heads, 1 | 2 | 4 | 8 | 16), "blocks: unsupported heads {} / {}", s.heads, s.kv_heads);
@@ -211,9 +213,10 @@ impl Blocks {
             Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0), 0),
             Keys::All { at, from, staged: [(ring, mid), rest], values } => (at, ring, 0, from, mid, rest, values),
         };
-        let (mode, mass) = match step { Step::All => (0, 0), Step::Scan(m) => (1, m), Step::Pick(m) => (2, m) };
+        let (mode, mass, reps, seen) = match step { Step::All => (0, 0, 0, 0), Step::Scan(m) => (1, m, 0, 0), Step::Pick(m, reps, seen) => (2, m, reps, seen) };
+        assert!(!matches!(step, Step::Scan(_)) || t <= SCANNED);
         let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(self.parts(part, splits, t).0)
-            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32).u32(mode).u64(mass).u64(values);
+            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32).u32(mode).u64(mass).u64(values).u64(reps).u32(seen as u32);
         Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
     }
 
@@ -269,7 +272,7 @@ mod tests {
                 let a_at = part_at + bytes(splits * t * (s.hq() + 2 * s.heads) + 64);
                 let sc_at = a_at + mp * s.hq();
                 let mass_at = sc_at + bytes(mp * s.hq() / 256);
-                let buf = Buffer::new(&ctx, mass_at as u64 + b.mass(splits, t, n), Mem::Readback)?;
+                let buf = Buffer::new(&ctx, mass_at as u64 + s.mass(splits, n), Mem::Readback)?;
                 buf.write(0, &q);
                 for p in 0..n {
                     let row = &kv[p * stride..(p + 1) * stride];
@@ -291,8 +294,9 @@ mod tests {
                     Some(window) => Keys::Window { new: at(kv_at), ring: at(ring_at), window },
                     None => Keys::All { at: at(kv_at), from: 20, staged: [(at(ring_at + 120 * stride), 50), (at(ring_at), 84)], values: at(kv_at + n * stride) },
                 };
-                let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at))] } else { vec![Step::All] };
+                let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at), 0b1111_1010_0101_1110_0100, pos0)] } else { vec![Step::All] };
                 for step in steps {
+                    let t = if let Step::Scan(_) = step { SCANNED } else { t };
                     b.attend(at(0), &keys, KV_F16, at(part_at), splits, step, pos0, t, parents).record(&cmd);
                 }
                 b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp, mp).record(&cmd);
