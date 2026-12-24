@@ -66,3 +66,10 @@ mod tests {
         assert_eq!(r(&[9], &[]), 0);
     }
 }
+
+/// Bytes of RAM programs can still take (the page cache included).
+pub fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(kb.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
+}

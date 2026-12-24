@@ -77,13 +77,6 @@ const D: usize = 2048;
 const PROUTES: usize = 512;
 const HC: usize = 4;
 
-/// Bytes of RAM programs can still take (the page cache included).
-fn mem_available() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-    Some(kb.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
-}
-
 struct HcA {
     norm: u64,
     down: Lin,
@@ -714,7 +707,7 @@ impl Engine {
         let room = room_for(chunk);
         // room in RAM for the n-gram table (`PleCache::fill`) and 3 GiB to spare, as far as VRAM takes the experts instead
         let ngram_ram = w.ple_table.as_ref().filter(|_| crate::NGRAM_RAM.load(std::sync::atomic::Ordering::Relaxed)).map(|t| t.data.len() as u64);
-        let ram = ngram_ram.zip(mem_available()).map_or(u64::MAX, |(t, m)| m.saturating_sub(t + gib(3.0)));
+        let ram = ngram_ram.zip(convo::mem_available()).map_or(u64::MAX, |(t, m)| m.saturating_sub(t + gib(3.0)));
         let host_cap = host_cap.min(ram.max(in_ram.saturating_sub(room)));
         let (mut ring, mut slot) = (0u64, 0u64);
         if in_ram.saturating_sub(host_cap) <= room_for(256) {

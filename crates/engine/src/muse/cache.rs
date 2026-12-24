@@ -9,7 +9,7 @@ use super::{Engine, KV_PAGE, Session};
 use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Snapshots per conversation (~70 MB each).
-const SNAPS: usize = 16;
+pub(super) const SNAPS: usize = 16;
 
 pub(super) struct Snap {
     pub at: usize,

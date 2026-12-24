@@ -123,6 +123,8 @@ pub enum Keys {
 #[derive(Clone, Copy)]
 pub enum Step {
     All,
+    /// `All` leaves out the tiles that hardly matter; this does not.
+    Exact,
     Scan(u64),
     /// With the tokens' stand-ins in the scan (2 bits each), and the scan's first position.
     Pick(u64, u64, usize),
@@ -213,7 +215,7 @@ impl Blocks {
             Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0), 0),
             Keys::All { at, from, staged: [(ring, mid), rest], values } => (at, ring, 0, from, mid, rest, values),
         };
-        let (mode, mass, reps, seen) = match step { Step::All => (0, 0, 0, 0), Step::Scan(m) => (1, m, 0, 0), Step::Pick(m, reps, seen) => (2, m, reps, seen) };
+        let (mode, mass, reps, seen) = match step { Step::All => (0, 0, 0, 0), Step::Exact => (3, 0, 0, 0), Step::Scan(m) => (1, m, 0, 0), Step::Pick(m, reps, seen) => (2, m, reps, seen) };
         assert!(!matches!(step, Step::Scan(_)) || t <= SCANNED);
         let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(self.parts(part, splits, t).0)
             .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32).u32(mode).u64(mass).u64(values).u64(reps).u32(seen as u32);
@@ -294,7 +296,7 @@ mod tests {
                     Some(window) => Keys::Window { new: at(kv_at), ring: at(ring_at), window },
                     None => Keys::All { at: at(kv_at), from: 20, staged: [(at(ring_at + 120 * stride), 50), (at(ring_at), 84)], values: at(kv_at + n * stride) },
                 };
-                let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at), 0b1111_1010_0101_1110_0100, pos0)] } else { vec![Step::All] };
+                let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at), 0b1111_1010_0101_1110_0100, pos0)] } else { vec![Step::All, Step::Exact] };
                 for step in steps {
                     let t = if let Step::Scan(_) = step { SCANNED } else { t };
                     b.attend(at(0), &keys, KV_F16, at(part_at), splits, step, pos0, t, parents).record(&cmd);

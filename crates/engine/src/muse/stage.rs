@@ -7,13 +7,18 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use vk::{Buffer, Cmd, Context, HostEvent, Mem};
+use vk::{Buffer, Cmd, Context, HostEvent, Mem, SparseBuffer};
 
+use super::cache::SNAPS;
+use super::draft::BLOCK;
 use super::{Engine, KV_PAGE, ROWS, Session};
 use crate::blocks::Keys;
+use crate::convo::mem_available;
 
 /// VRAM left to the desktop, and for the scratch that images take.
 const SPARE: u64 = 192 << 20;
+/// RAM left to everything else when sessions are added.
+const RAM_SPARE: u64 = 2 << 30;
 /// Sessions' shares of a layer that the ring holds: the attention of a layer takes them faster than PCIe brings them.
 const RING: u64 = 4;
 /// Fewer positions than this stay in system RAM: attention reads them there.
@@ -74,37 +79,53 @@ pub(super) struct Stage {
     begun: usize,
     done: usize,
     read: usize,
-    /// How much of K may be in VRAM, and of each session's V.
-    vram: u64,
-    values: u64,
+    layers: usize,
+    /// Bytes of a session's K in a layer, at most.
+    share: u64,
+    /// VRAM for what sessions have, the ring included, and how much of it their global caches may take (tests).
+    pool: u64,
+    cap: u64,
 }
 
 impl Stage {
-    /// For `n` sessions of `layers` global layers each, which keep up to `kv` bytes of K in all, and as much V.
-    pub fn new(ctx: &Arc<Context>, n: usize, layers: usize, kv: u64) -> Result<Self> {
+    /// For sessions of `layers` global layers, whose K take up to `kv` bytes each; `grow` makes room for one.
+    pub fn new(ctx: &Arc<Context>, layers: usize, kv: u64) -> Result<Self> {
         let free = ctx.memory_budget().iter().filter(|h| h.2).map(|h| h.0.saturating_sub(h.1)).max().unwrap_or(0).saturating_sub(SPARE);
-        let free = std::env::var("MUSE_KV_VRAM").ok().and_then(|v| v.parse::<u64>().ok()).map_or(free, |v| v.min(free));
-        // the first page of V, which every token of a prompt looks at, stays
-        let (l, page) = (layers as u64, KV_PAGE);
-        let values = (kv / n as u64).min((free.saturating_sub(kv) / n as u64).max(l * page));
-        let free = free.saturating_sub(n as u64 * values);
-        // a layer's share is at most a whole cache, or all that is not in VRAM
-        let share = |vram: u64| (kv / (n as u64 * l)).min((kv - vram) / l) + page;
-        let vram = if kv <= free { kv } else { free.saturating_sub(RING * share(0)).max((free * l).saturating_sub(RING * (kv + l * page)) / (l - RING)) };
-        let events = || (0..n * layers).map(|_| HostEvent::new(ctx)).collect::<Result<_>>();
         Ok(Self {
-            ring: if vram < kv { Some(Buffer::new(ctx, RING * share(vram), Mem::Device)?) } else { None },
+            ring: None,
             plan: Plan::default(),
             at: Vec::new(),
-            copies: (0..n * layers).map(|_| Cmd::dma(ctx)).collect::<Result<_>>()?,
-            ready: events()?,
-            used: events()?,
+            copies: Vec::new(),
+            ready: Vec::new(),
+            used: Vec::new(),
             begun: 0,
             done: 0,
             read: 0,
-            vram,
-            values,
+            layers,
+            share: kv / layers as u64,
+            pool: free,
+            cap: std::env::var("MUSE_KV_VRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// What the ring takes from the pool when there is another session.
+    fn ring_to_come(&self) -> u64 {
+        if self.ring.is_some() { 0 } else { RING * (self.share + KV_PAGE) }
+    }
+
+    /// Gets ready for another session. One alone needs the ring only if its K does not fit.
+    pub fn grow(&mut self, ctx: &Arc<Context>) -> Result<()> {
+        if self.ring.is_none() && (!self.copies.is_empty() || self.share * self.layers as u64 > self.pool.min(self.cap)) {
+            let bytes = self.ring_to_come();
+            self.ring = Some(Buffer::new(ctx, bytes, Mem::Device)?);
+            self.pool = self.pool.saturating_sub(bytes);
+        }
+        for _ in 0..self.layers {
+            self.copies.push(Cmd::dma(ctx)?);
+            self.ready.push(HostEvent::new(ctx)?);
+            self.used.push(HostEvent::new(ctx)?);
+        }
+        Ok(())
     }
 
     /// Lays out `plan`'s copies and begins with them.
@@ -200,6 +221,69 @@ impl Stage {
 }
 
 impl Engine {
+    /// Whether there is VRAM for `kv` more bytes of the global caches, and `other` ones.
+    fn fits(&self, kv: u64, other: u64) -> bool {
+        let used: u64 = self.sessions.iter().flat_map(|s| &s.global).map(|b| b.vram()).sum();
+        used + kv + other <= self.stage.pool && used + kv <= self.stage.cap
+    }
+
+    /// Moves V to system RAM until that `fits`; `keys`: then K too. False: it cannot.
+    fn free_up(&mut self, kv: u64, other: u64, keys: bool) -> Result<bool> {
+        let layers = self.stage.layers;
+        while !self.fits(kv, other) {
+            // from the session that has the most
+            let most = |first: usize| {
+                let has = |i: usize| self.sessions[i].global[first].tail(usize::MAX).len();
+                (0..self.sessions.len()).map(|i| (has(i), i, first)).max().filter(|m| m.0 > 0)
+            };
+            let Some((_, i, first)) = most(layers).or_else(|| if keys { most(0) } else { None }) else { return Ok(false) };
+            self.spill(i, first)?;
+        }
+        Ok(true)
+    }
+
+    /// Moves the last page in VRAM of session `i`'s K (`first` = 0) or V (the number of layers) to system RAM, in each layer.
+    fn spill(&mut self, i: usize, first: usize) -> Result<()> {
+        self.stage.settle()?;
+        let n = self.stage.layers;
+        let mut to = SparseBuffer::new(&self.ctx, n as u64 * KV_PAGE, KV_PAGE)?;
+        to.ensure_in(n as u64 * KV_PAGE, true)?;
+        self.cmd.begin(false)?;
+        let mut pairs = Vec::with_capacity(n);
+        for (g, b) in self.sessions[i].global[first..first + n].iter().enumerate() {
+            let at = b.tail(1)[0];
+            self.cmd.copy(b, at as u64 * KV_PAGE, &to, g as u64 * KV_PAGE, KV_PAGE);
+            pairs.push((b.page_at(at), to.page_at(g)));
+        }
+        self.cmd.end()?;
+        self.cmd.submit_wait()?;
+        // sessions that share them, too
+        self.sessions.iter_mut().flat_map(|s| &mut s.global).try_for_each(|b| b.replace(&pairs))
+    }
+
+    /// Makes another session, if there may be one more and memory for it: all of them can still fill their contexts then.
+    pub fn add_session(&mut self) -> Result<bool> {
+        let (n, layers) = (self.sessions.len() as u64, self.stage.layers);
+        let (rings, mass) = (self.on().rings.size, self.on().mass.size);
+        let whole = 2 * layers as u64 * self.stage.share + SNAPS as u64 * rings;
+        let has = |s: &Session| s.global.iter().map(|b| b.bound().0).sum::<u64>() + s.snaps.len() as u64 * rings;
+        let to_come = whole + self.sessions.iter().map(|s| whole.saturating_sub(has(s))).sum::<u64>();
+        let (first, own) = (2 * layers as u64 * KV_PAGE, rings + mass);
+        if n as usize == self.most
+            || (n + 1) * first + own + self.stage.ring_to_come() > self.stage.pool
+            || mem_available().is_some_and(|m| m < to_come + RAM_SPARE)
+            || !self.free_up(first, own + self.stage.ring_to_come(), true)?
+        {
+            return Ok(false);
+        }
+        self.stage.settle()?;
+        self.stage.grow(&self.ctx)?;
+        self.stage.pool -= own;
+        self.sessions.push(Session::new(&self.ctx, layers, self.max_ctx, self.stride, rings)?);
+        self.make_room(n as usize, 1)?;
+        Ok(true)
+    }
+
     /// Gives the global caches of session `i` room for `n` positions, in VRAM as long as there is some, and memory of its own
     /// where it writes next.
     pub(super) fn make_room(&mut self, i: usize, n: usize) -> Result<()> {
@@ -227,9 +311,9 @@ impl Engine {
                 if have >= bytes {
                     break;
                 }
-                let used = |s: &Session| s.global[first].vram() * layers as u64;
-                let (used, most) = if first == 0 { (self.sessions.iter().map(used).sum(), self.stage.vram) } else { (used(&self.sessions[i]), self.stage.values) };
-                let host = vram < have || used + layers as u64 * KV_PAGE > most;
+                // K, and the first page of V, which every token of a prompt looks at, are worth another page of V
+                let need = layers as u64 * KV_PAGE;
+                let host = vram < have || !(self.fits(need, 0) || (first == 0 || have == 0) && self.free_up(need, 0, false)?);
                 self.sessions[i].global[first..first + layers].iter_mut().try_for_each(|b| b.ensure_in(have + KV_PAGE, host))?;
             }
         }
@@ -280,7 +364,7 @@ impl Engine {
         let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (8.0 + 0.1 * n as f32)).sum();
         let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride / 2 * self.sessions[0].global.len() / 2;
         let all: usize = rows.iter().map(|r| r.1).sum();
-        let step = 3.9 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
+        let step = 3.9 * rows.len().div_ceil(ROWS / BLOCK) as f32 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
         step.max(5.5 + spilled as f32 / 51e6)
     }
 

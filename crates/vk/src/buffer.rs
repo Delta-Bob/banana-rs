@@ -137,7 +137,7 @@ pub struct SparseBuffer {
 }
 
 /// Memory of one or more sparse buffers.
-struct Page {
+pub struct Page {
     ctx: Arc<Context>,
     mem: vk::DeviceMemory,
     /// in system RAM
@@ -226,6 +226,28 @@ impl SparseBuffer {
     /// The bytes in VRAM, a shared page's divided among its buffers.
     pub fn vram(&self) -> u64 {
         self.pages.iter().flatten().filter(|p| !p.host).map(|p| self.page / Arc::strong_count(p) as u64).sum()
+    }
+
+    /// The last `n` pages in VRAM, never the buffer's first.
+    pub fn tail(&self, n: usize) -> Vec<usize> {
+        (1..self.pages.len()).rev().filter(|&i| self.pages[i].as_ref().is_some_and(|p| !p.host)).take(n).collect()
+    }
+
+    pub fn page_at(&self, i: usize) -> Arc<Page> {
+        self.pages[i].clone().expect("a bound page")
+    }
+
+    /// Puts pages in the place of others, which must hold the same by now. Nothing submitted may still use them.
+    pub fn replace(&mut self, pairs: &[(Arc<Page>, Arc<Page>)]) -> Result<()> {
+        let mut binds = Vec::new();
+        for i in 0..self.pages.len() {
+            let new = self.pages[i].as_ref().and_then(|p| pairs.iter().find(|(old, _)| Arc::ptr_eq(old, p))).map(|p| p.1.clone());
+            if let Some(new) = new {
+                binds.push(self.slot(i).memory(new.mem));
+                self.pages[i] = Some(new);
+            }
+        }
+        self.bind(&binds)
     }
 
     /// Frees the pages past `[0, bytes)`. Nothing submitted may still use them.

@@ -4,7 +4,8 @@
 use anyhow::Result;
 use vk::{Buffer, Cmd, Mem};
 
-use super::{Engine, IK_RING, KV_HOT, mem_available};
+use super::{Engine, IK_RING, KV_HOT};
+use crate::convo::mem_available;
 use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Parked conversations also leave programs at least this much to take.

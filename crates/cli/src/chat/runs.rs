@@ -192,9 +192,14 @@ impl Model {
         match &mut self.e { Engine::Muse(e, _) => e, _ => unreachable!("runs are Muse's") }
     }
 
-    /// How many `Run`s there can be at once; 0: only `generate`.
-    pub fn sessions(&self) -> usize {
-        match &self.e { Engine::Muse(e, _) => e.sessions(), _ => 0 }
+    /// Whether it works in `Run`s; else only `generate`.
+    pub fn runs(&self) -> bool {
+        matches!(self.e, Engine::Muse(..))
+    }
+
+    /// Whether there is room for a `Run` beside `n` others.
+    pub fn admits(&mut self, n: usize) -> Result<bool> {
+        Ok(n == 0 || self.runs() && (n < self.muse().sessions() || self.muse().add_session()?))
     }
 
     /// Starts a generation in a session that none of `runs` has.
@@ -266,6 +271,7 @@ impl Model {
             out(i, Ev::Start { prompt: r.ids.len(), cached: r.cached });
         }
         let e = self.muse();
+        e.exact = runs.len() == 1;
         let mut trees: Vec<Tree> = runs.iter().map(|r| { e.select(r.session); Tree::new(r, e.room()) }).collect();
         e.stage(&runs.iter().map(|r| r.session).collect::<Vec<_>>())?;
         if spec {

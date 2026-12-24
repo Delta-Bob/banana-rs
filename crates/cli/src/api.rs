@@ -217,7 +217,7 @@ impl Out {
     }
 
     pub fn ping(&mut self) -> bool {
-        self.w.as_mut().is_none_or(|w| chunk(w, b": keep-alive\n\n").is_ok())
+        self.w.as_mut().is_none_or(ping)
     }
 
     fn oa_chunk(&mut self, delta: Value, finish: Value) -> bool {
@@ -394,6 +394,11 @@ impl Out {
             let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
         }
     }
+}
+
+/// A sign of life for a stream; false: the client is gone.
+pub fn ping(w: &mut Box<dyn Write + Send>) -> bool {
+    chunk(w, b": keep-alive\n\n").is_ok()
 }
 
 /// One HTTP chunk (chunked transfer encoding), flushed.

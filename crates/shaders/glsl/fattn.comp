@@ -45,11 +45,12 @@ shared float kmax[2][8], vmax[8][4];
 shared uint wanted;   // the last tile, + 1, whose values some wave needs
 // A long context takes a decode step two dispatches: SCAN reads only the keys and finds `mass` and its sums, then PICK works on
 // the tiles that matter, for steps to come as well: tokens near each other look at about the same ones. Longer chunks go by the sums so far, from the newest tile on (ALL).
-const uint ALL = 0u, SCAN = 1u, PICK = 2u, MOST = 512u;
+// EXACT: ALL that leaves nothing out.
+const uint ALL = 0u, SCAN = 1u, PICK = 2u, EXACT = 3u, MOST = 512u;
 shared uint list[MOST], listed;   // a tile, and a bit from the 16th on for each wave it matters to
 // A wave leaves out a tile to which none of its rows gives this share of its attention. PICK needs a finer one: ALL overrates
 // the tiles, and in a long context many small ones add up.
-#define SHARE (p.mode == ALL ? 1.0 / 64.0 : 1.0 / 256.0)
+#define SHARE (p.mode == ALL ? 1.0 / 64.0 : p.mode == EXACT ? 0.0 : 1.0 / 256.0)
 const uint SCANNED = 4u;   // tokens that a scan has room for
 
 // Where the K heads of a position are, its V heads right behind them if there is a window.

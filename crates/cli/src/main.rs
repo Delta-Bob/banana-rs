@@ -43,8 +43,9 @@ enum Cmd {
         /// KV cache format.
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
-        /// Requests to work on at once, each with its own context of --ctx-size (Muse only).
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+        /// The most requests to work on at once, each with its own context of --ctx-size, as far as memory allows; others
+        /// wait. Muse only: Qwen4 takes one after the other.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=16))]
         parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -424,28 +425,49 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     work(router, rx, pinned)
 }
 
-/// Serves the jobs: Qwen4 one after the other, Muse as many at once as it has sessions.
+/// Jobs that wait for their turn.
+struct Queue {
+    rx: mpsc::Receiver<Job>,
+    jobs: VecDeque<Job>,
+    beat: std::time::Instant,
+}
+
+impl Queue {
+    /// Takes in new jobs, and now and then gives those that wait a sign of life; the ones whose client is gone go.
+    fn tend(&mut self) {
+        self.jobs.extend(self.rx.try_iter());
+        if self.beat.elapsed().as_secs() >= 2 {
+            self.beat = std::time::Instant::now();
+            self.jobs.retain_mut(|j| match &mut j.connection {
+                Connection::Stream(w) => api::ping(w),
+                Connection::Buffered(_) => true,
+            });
+        }
+    }
+}
+
+/// Serves the jobs: Qwen4 one after the other, Muse as many at once as it has room for.
 fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()> {
     let mut id = 0;
-    let mut waiting: VecDeque<Job> = VecDeque::new();
+    let mut waiting = Queue { rx, jobs: VecDeque::new(), beat: std::time::Instant::now() };
     let mut active: Vec<(JobReply, chat::Run)> = Vec::new();
     // time that decoding is owed for a long prompt's chunks
     let mut owed = std::time::Duration::ZERO;
     loop {
-        if active.is_empty() && waiting.is_empty() {
-            match rx.recv() {
-                Ok(job) => waiting.push_back(job),
+        if active.is_empty() && waiting.jobs.is_empty() {
+            match waiting.rx.recv() {
+                Ok(job) => waiting.jobs.push_back(job),
                 Err(_) => return Ok(()),
             }
         }
-        waiting.extend(rx.try_iter());
-        while let Some(job) = waiting.front() {
+        waiting.tend();
+        while let Some(job) = waiting.jobs.front() {
             let other = wants(router.build, &job.body).filter(|_| !pinned);
             // another model has to wait for the sessions to end, and everything after it for that model
-            if !active.is_empty() && (other.is_some() || active.len() >= router.model()?.sessions()) {
+            if !active.is_empty() && (other.is_some() || !router.model()?.admits(active.len())?) {
                 break;
             }
-            let job = waiting.pop_front().unwrap();
+            let job = waiting.jobs.pop_front().unwrap();
             id += 1;
             if let Some(b) = other
                 && let Err(e) = router.select(b)
@@ -461,8 +483,11 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                 }
             };
             let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
-            if m.sessions() == 0 {
-                let result = m.generate(&g, &mut |ev| reply.out.ev(ev));
+            if !m.runs() {
+                let result = m.generate(&g, &mut |ev| {
+                    waiting.tend();
+                    reply.out.ev(ev)
+                });
                 reply.finish(result);
                 continue;
             }

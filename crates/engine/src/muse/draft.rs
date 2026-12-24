@@ -181,8 +181,12 @@ impl Engine {
         self.draft_all(&[(self.cur, last)])
     }
 
-    /// `draft` for several sessions (session, its last token), `ROWS / BLOCK` at most.
+    /// `draft` for several sessions (session, its last token), `ROWS / BLOCK` at a time.
     pub fn draft_all(&mut self, lasts: &[(usize, u32)]) -> Result<()> {
+        lasts.chunks(ROWS / BLOCK).try_for_each(|c| self.draft_some(c))
+    }
+
+    fn draft_some(&mut self, lasts: &[(usize, u32)]) -> Result<()> {
         self.begin()?;   // it moves rows of the drafter's too, so before that is taken
         let d = self.draft.take().context("no drafter")?;
         let r = self.run_draft(&d, lasts);
@@ -208,7 +212,7 @@ impl Engine {
             let mut block = [d.mask; BLOCK];
             block[0] = last;
             self.prepare_embed_rows(&block, k * BLOCK)?;
-            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, parents: CHAIN });
+            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, parents: CHAIN, exact: false });
         }
         let s = &self.s;
         let a8 = (s.a8, s.as8);

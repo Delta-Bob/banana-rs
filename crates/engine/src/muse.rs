@@ -95,6 +95,26 @@ struct Session {
     used: u64,
 }
 
+impl Session {
+    /// `n_global` global layers; `rings`: bytes of its rings.
+    fn new(ctx: &Arc<Context>, n_global: usize, max_ctx: usize, stride: usize, rings: u64) -> Result<Self> {
+        Ok(Self {
+            rings: Buffer::new(ctx, rings, Mem::Device)?,
+            global: (0..2 * n_global).map(|_| SparseBuffer::new(ctx, (max_ctx * stride / 2) as u64, KV_PAGE)).collect::<Result<_>>()?,
+            snaps: Vec::new(),
+            pos: 0,
+            tokens: Vec::new(),
+            images: Vec::new(),
+            rows: (0, 1),
+            parents: CHAIN,
+            drafted: Default::default(),
+            mass: Buffer::new(ctx, n_global as u64 * mass_bytes(max_ctx), Mem::Device)?,
+            scan: None,
+            used: 0,
+        })
+    }
+}
+
 /// A scan of the keys (`Step::Scan`) serves its own step and those after it.
 #[derive(Clone, Copy)]
 struct Scan {
@@ -129,6 +149,8 @@ struct Span {
     t: usize,
     pos0: usize,
     parents: Tree,
+    /// Its attention leaves nothing out.
+    exact: bool,
 }
 
 struct Pipes {
@@ -218,7 +240,12 @@ pub struct Engine {
     ctx: Arc<Context>,
     w: Weights,
     _weights: Buffer,
+    /// As many as were needed at once so far, up to `most`.
     sessions: Vec<Session>,
+    most: usize,
+    /// Decode steps of a session whose context is all in VRAM use all of it, instead of the part that matters. For one that
+    /// decodes alone: with several, that takes too long.
+    pub exact: bool,
     /// The session that all methods but `run` and `draft_all` are about.
     cur: usize,
     steps: u64,
@@ -261,7 +288,7 @@ impl Engine {
         Self::load_sessions(path, max_ctx, drafter, kv, 1)
     }
 
-    /// ... with room for `n` conversations of `max_ctx` tokens at once.
+    /// ... that can have `n` sessions of `max_ctx` tokens: one now, more by `add_session`.
     pub fn load_sessions(path: impl AsRef<Path>, max_ctx: usize, drafter: Option<&Path>, kv: &str, n: usize) -> Result<Self> {
         ensure!(max_ctx >= 1, "context must be positive");
         let kv_fmt = match kv {
@@ -331,20 +358,7 @@ impl Engine {
         let ring_bytes = (RING * stride) as u64;
         let local_bytes = n_local * ring_bytes + if draft.is_some() { draft::KV_BYTES as u64 } else { 0 };
         let global_bytes = 2 * n_global * (max_ctx * stride / 2).next_multiple_of(KV_PAGE as usize) as u64;
-        let sessions = (0..n).map(|_| Ok(Session {
-            rings: Buffer::new(&ctx, local_bytes, Mem::Device)?,
-            global: (0..2 * n_global).map(|_| SparseBuffer::new(&ctx, (max_ctx * stride / 2) as u64, KV_PAGE)).collect::<Result<_>>()?,
-            snaps: Vec::new(),
-            pos: 0,
-            tokens: Vec::new(),
-            images: Vec::new(),
-            rows: (0, 1),
-            parents: CHAIN,
-            drafted: Default::default(),
-            mass: Buffer::new(&ctx, n_global * mass_bytes(max_ctx), Mem::Device)?,
-            scan: None,
-            used: 0,
-        })).collect::<Result<Vec<_>>>()?;
+        let session = Session::new(&ctx, n_global as usize, max_ctx, stride, local_bytes)?;
 
         // 1024 tokens per chunk amortizes per-layer submits and attention workgroups while fitting VRAM at 262k;
         // prefill submits a few layers at a time so no submission runs long enough to trip radv's ~2 s queue timeout.
@@ -360,10 +374,11 @@ impl Engine {
         let logits = Buffer::new(&ctx, (4 * ROWS * (head.n() + draft::RANK)) as u64, Mem::Readback)?;
         let p = build_pipes(&ctx)?;
         let (cmd, head_start) = (Cmd::new(&ctx)?, Cmd::new(&ctx)?);
-        let stage = Stage::new(&ctx, n, n_global as usize, n as u64 * global_bytes / 2)?;
+        let mut stage = Stage::new(&ctx, n_global as usize, global_bytes / 2)?;
+        stage.grow(&ctx)?;
 
         eprintln!(
-            "  muse      {} layers ({} local, {} global), {} KV, chunk {}, weights {:.2} GiB, KV {:.2} GiB x {n}",
+            "  muse      {} layers ({} local, {} global), {} KV, chunk {}, weights {:.2} GiB, KV up to {:.2} GiB per conversation",
             c.n_layer, n_local, n_global,
             match kv_fmt { KV_F16 => "f16", KV_Q8 => "q8", _ => "q4" },
             chunk, total as f64 / (1<<30) as f64, (local_bytes + global_bytes) as f64 / (1<<30) as f64,
@@ -372,7 +387,9 @@ impl Engine {
             ctx: ctx.clone(),
             w,
             _weights: weights_buf,
-            sessions,
+            sessions: vec![session],
+            most: n,
+            exact: false,
             cur: 0,
             steps: 0,
             moves: Vec::new(),
@@ -632,7 +649,7 @@ impl Engine {
                 continue;
             }
             let (at, values, stride) = self.kv_base(x.session, layer);
-            let step = scan.map_or(Step::All, |(mass, _)| Step::Scan(mass));
+            let step = scan.map_or(if x.exact { Step::Exact } else { Step::All }, |(mass, _)| Step::Scan(mass));
             if layer.local {
                 attend(x, &Keys::Window { new: new(x).0, ring: at, window: c.sliding_window }, part, splits, step);
             } else {
@@ -696,14 +713,19 @@ impl Engine {
             let s = &mut self.sessions[p.session];
             let (pos0, t) = (s.pos, p.toks.len());
             ensure!(pos0 + t <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-            spans.push(Span { session: p.session, r0: rows, t, pos0, parents: p.parents });
+            spans.push(Span { session: p.session, r0: rows, t, pos0, parents: p.parents, exact: false });
             rows += t;
         }
         spans.iter().try_for_each(|x| self.make_room(x.session, x.pos0 + x.t))?;
         let t = rows;
         assert!(t <= ROWS || parts.len() == 1);
-        for x in &spans {
+        for x in &mut spans {
             let s = &mut self.sessions[x.session];
+            x.exact = self.exact && x.t <= NT && s.global[s.global.len() / 2].bound().1 >= ((x.pos0 + x.t) * self.stride / 2) as u64;
+            if x.exact {
+                s.scan = None;
+                continue;
+            }
             s.scan = s.scan.filter(|c| x.t <= NT && c.steps < SCAN_EVERY).map(|c| Scan { reps: [c.next; NT], ..c });
             if s.scan.is_none() && x.t <= NT && x.pos0 + x.t >= FAR {
                 // the first tokens are the likeliest; the others go by the one before them
