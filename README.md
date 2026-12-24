@@ -77,7 +77,7 @@ all of them do chat, reasoning, tools and images over openai/anthropic apis.
 | 4 agents | decode, all together |
 |---|---:|
 | 8k context each | 306 tok/s |
-| 254k each, all different | 244 tok/s |
+| 254k each, all different | 257 tok/s |
 | 254k each, the same code base | 218 tok/s |
 
 one agent alone gets 95 tok/s at 254k. four different 254k contexts don't fit in 16 GB, so the rest goes to system ram (32 GB is enough): the keys are streamed in, the values are read from there when attention wants them. prompts are read one after another, a bit under 3 minutes for each 254k.

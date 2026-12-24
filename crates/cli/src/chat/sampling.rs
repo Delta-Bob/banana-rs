@@ -32,14 +32,25 @@ pub(super) fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
     Distribution::new(l, s).draw(rng)
 }
 
-/// `sample` from logits that still have to go through `cap`, which keeps their order: only the candidates do.
-pub(super) fn sample_capped(raw: &[f32], cap: impl Fn(f32) -> f32, s: &Sampling, rng: &mut u64) -> u32 {
+/// Dice thrown before the logits are known: Gumbel noise of its own for each token of the `i`th place in a text. The token of
+/// the largest log-probability + noise is a sample of the distribution, and a drafter that knows the noise can guess which.
+pub(super) fn dice(seed: u64, i: usize, token: u32) -> f32 {
+    let mut h = seed.wrapping_add((i as u64) << 32 | token as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for (shift, m) in [(30, 0xBF58_476D_1CE4_E5B9), (27, 0x94D0_49BB_1331_11EB)] {
+        h = (h ^ h >> shift).wrapping_mul(m);
+    }
+    let u = ((h ^ h >> 31) >> 12) as f64 + 0.5;
+    -(-(u / (1u64 << 52) as f64).ln()).ln() as f32
+}
+
+/// A sample, by `dice`, of logits that still have to go through `cap`, which keeps their order: only the candidates do.
+pub(super) fn sample_capped(raw: &[f32], cap: impl Fn(f32) -> f32, s: &Sampling, dice: impl Fn(u32) -> f32) -> u32 {
     if s.temp <= 0.0 {
         return candidates(raw, 1)[0];
     }
     let ix = candidates(raw, s.kept(raw.len()));
     let l: Vec<f32> = ix.iter().map(|&i| cap(raw[i as usize])).collect();
-    Distribution::from_ranked(&l, s, &(0..ix.len() as u32).collect::<Vec<_>>(), |i| ix[i as usize]).draw(rng)
+    Distribution::from_ranked(&l, s, &(0..ix.len() as u32).collect::<Vec<_>>(), |i| ix[i as usize]).pick(dice)
 }
 
 fn select_candidates(logits: &[f32], k: usize) -> Vec<u32> {
@@ -207,6 +218,11 @@ impl Distribution {
         Self { tokens: self.tokens.clone(), weights, total }
     }
 
+    fn pick(&self, dice: impl Fn(u32) -> f32) -> u32 {
+        let of = |(&t, w): (&u32, &f32)| (w.ln() + dice(t), t);
+        self.tokens.iter().zip(&self.weights).map(of).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
+    }
+
     pub(super) fn draw(&self, rng: &mut u64) -> u32 {
         let u = uniform(rng) * self.total;
         let mut cumulative = 0.0;
@@ -248,9 +264,25 @@ mod tests {
         let capped: Vec<f32> = raw.iter().map(|&v| cap(v)).collect();
         for (temp, top_k) in [(0.0, 64), (1.0, 64), (0.7, 0), (1.0, 3)] {
             let s = super::Sampling { temp, top_k, top_p: 0.95, min_p: 0.0, seed: None };
-            let (mut a, mut b) = (rng, rng);
-            for _ in 0..200 {
-                assert_eq!(super::sample(&capped, &s, &mut a), super::sample_capped(&raw, cap, &s, &mut b));
+            for i in 0..200 {
+                let dice = |t| super::dice(rng, i, t);
+                let want = if temp > 0.0 { Distribution::new(&capped, &s).pick(dice) } else { super::sample(&capped, &s, &mut 1) };
+                assert_eq!(want, super::sample_capped(&raw, cap, &s, dice));
+            }
+        }
+    }
+
+    #[test]
+    fn dice_sample_the_distribution() {
+        let d = Distribution { tokens: vec![5, 9, 12, 200_000], weights: vec![3.0, 1.0, 0.5, 0.01], total: 4.51 };
+        for seed in [1, 3, 0xbadc0ffee] {
+            let n = 200_000;
+            let mut seen = [0; 4];
+            (0..n).for_each(|i| seen[d.tokens.iter().position(|&t| t == d.pick(|t| super::dice(seed, i, t))).unwrap()] += 1);
+            for (&t, k) in d.tokens.iter().zip(seen) {
+                let p = d.probability(t);
+                let off = (k as f32 / n as f32 - p) / (p * (1.0 - p) / n as f32).sqrt();
+                assert!(off.abs() < 4.5, "token {t}: {k} of {n}, {off} sigma off {p}");
             }
         }
     }

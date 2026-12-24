@@ -9,7 +9,7 @@ use engine::muse::{self, NT, Part, ROWS};
 use rayon::prelude::*;
 
 use super::parser::Parser;
-use super::sampling::{initial_seed, sample_capped};
+use super::sampling::{dice, initial_seed, sample_capped};
 use super::{Done, Engine, Ev, Finish, Gen, Model, Sampling};
 use crate::repeats::Repeats;
 
@@ -26,7 +26,8 @@ pub struct Run {
     after: Option<(usize, usize)>,
     parser: Parser,
     sampling: Sampling,
-    rng: u64,
+    /// Of the sampling's `dice`.
+    seed: u64,
     seen: Repeats,
     /// The last token, which the next round runs first.
     last: u32,
@@ -72,8 +73,10 @@ impl Run {
 /// Fewer tokens than this are read again rather than shared.
 const WORTH: usize = 1024;
 
-/// Flattens the drafter's scores, which are overconfident: 0.6 to 0.7 gives the most tokens per round.
-const DRAFT_BETA: f32 = 0.7;
+/// Flattens the drafter's scores, which are overconfident, and the weight of the sampling's dice beside them: those that make
+/// the sampled tokens likeliest.
+const DRAFT_BETA: f32 = 0.8;
+const DICE: f32 = 0.5;
 
 /// The drafts of a session, best first: tokens and parents, parents before children.
 struct Tree {
@@ -113,7 +116,15 @@ impl Tree {
         }
         let (ids, scores) = e.draft_scores(run.session, path.len(), self.toks[node]);
         let m = scores.iter().cloned().fold(f32::MIN, f32::max);
-        let mut next = scores.map(|s| ((s - m) * DRAFT_BETA).exp());
+        let temp = run.sampling.temp;
+        let mut next = scores.map(|s| (s - m) * DRAFT_BETA / if temp > 0.0 { temp } else { 1.0 });
+        if temp > 0.0 {
+            // the sampling's dice are known: which token do they favour?
+            let at = run.generated + path.len();
+            ids.iter().zip(&mut next).for_each(|(&id, s)| *s += DICE * dice(run.seed, at, id));
+        }
+        let m = next.iter().cloned().fold(f32::MIN, f32::max);
+        next.iter_mut().for_each(|s| *s = (*s - m).exp());
         let copy = run.seen.after(path);
         let z = p * (1.0 - copy.map_or(0.0, |c| c.1)) / next.iter().sum::<f32>();
         next.iter_mut().for_each(|q| *q *= z);
@@ -213,7 +224,7 @@ impl Model {
             shared,
             parser: Parser::new(thinking, &g.stop, &g.tools, self.muse),
             sampling: g.sampling,
-            rng: initial_seed(g.sampling),
+            seed: initial_seed(g.sampling),
             seen,
             max: g.max_tokens.unwrap_or(usize::MAX),
             generated: 0,
@@ -271,7 +282,7 @@ impl Model {
         let news: Vec<(usize, Vec<u32>)> = runs.par_iter_mut().zip(&trees).map(|(r, t)| {
             let (mut node, mut new) = (0, Vec::new());
             loop {
-                let x = sample_capped(ee.raw_row(r.session, node), |v| ee.cap(v), &r.sampling, &mut r.rng);
+                let x = sample_capped(ee.raw_row(r.session, node), |v| ee.cap(v), &r.sampling, |t| dice(r.seed, r.generated + new.len(), t));
                 new.push(x);
                 match (node + 1..t.toks.len()).find(|&c| t.parents[c] == node && t.toks[c] == x) {
                     Some(c) if !eos.contains(&x) => node = c,
