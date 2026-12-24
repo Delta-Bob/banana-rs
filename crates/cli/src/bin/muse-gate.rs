@@ -29,6 +29,7 @@ fn main() -> Result<()> {
         engine::set_ablation(Some(std::fs::read(f)?));
     }
     let mut e = engine::muse::Engine::load_with(&a[2], 262_144, None, &std::env::var("MUSE_KV").unwrap_or("q4r".into()))?;
+    e.all_rows = true;
     let mut out: Vec<u32> = Vec::new();
     let (mut kl, mut klmax, mut agree, mut nll, mut d) = (0f64, 0f64, 0usize, 0f64, Vec::new());
     let mut score = |r: usize, x: &[f32]| {

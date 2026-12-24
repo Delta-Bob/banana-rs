@@ -1,0 +1,34 @@
+#version 460
+// The sums that gemm8 needs of an int8 input [m][k] for the offsets of its weights: after the scales [k / 256][m], f16 rows of
+// k / 128 columns, up to the next 16, that line up with a row of the weights' header: 0, then -scale * sum / 64 of 256 values.
+// The last 16 columns stand for the header's last 16, so those that came before are 0 there. Then as many rows of what f16
+// rounded off: with both, a prompt's tokens come out as they do in a decode step (vgemm8).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t as; uint k; uint m; } p;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, r = gl_WorkGroupID.x, nb = p.k / 256u, wide = (2u * nb + 15u) / 16u * 16u;
+    uint64_t row = p.as + uint64_t(4u * nb * p.m + 2u * r * wide);
+    uint whole = nb & ~7u;
+    uint64_t rest = row + uint64_t(2u * p.m * wide);
+    if (tid < wide / 2u - whole) {
+        RwU32(row).v[whole + tid] = 0u;
+        RwU32(rest).v[whole + tid] = 0u;
+    }
+    barrier();
+    for (uint b = tid / 16u; b < nb; b += 16u) {
+        ivec4 v = ivec4(RoVec4(p.a + uint64_t(r * p.k + 256u * b + 16u * (tid & 15u))).v[0]);
+        const int one = 0x01010101;
+        int s = subgroupClusteredAdd(dotPacked4x8EXT(v.x, one) + dotPacked4x8EXT(v.y, one) + dotPacked4x8EXT(v.z, one) + dotPacked4x8EXT(v.w, one), 16u);
+        if ((tid & 15u) == 0u) {
+            float t = -F32(p.as).v[b * p.m + r] * float(s) / 64.0, hi = rne16(t);
+            uint at = b + (b < whole ? 0u : wide / 2u - nb);
+            RwU32(row).v[at] = pack16(0.0, hi);
+            RwU32(rest).v[at] = pack16(0.0, t - hi);
+        }
+    }
+}

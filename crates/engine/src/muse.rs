@@ -24,7 +24,7 @@ use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffe
 pub use super::blocks::{CHAIN, Tree};
 use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
 use super::convo::{self, Image, image_row};
-use super::lin::{FEW, HALF, Input, Kernels, Lin};
+use super::lin::{FEW, HALF, Input, Kernels, Lin, scale_bytes};
 use super::pack::Packer;
 use super::vit::Vit;
 use cache::{Parked, Snap};
@@ -189,9 +189,9 @@ fn build_pipes(ctx: &Arc<Context>) -> Result<Pipes> {
 struct Scratch {
     x: u64,      // f32 [chunk][D]
     a8: u64,     // int8 [mp][D or HQ], the GEMM input
-    as8: u64,    // f32 [D / 256][mp], its scales
+    as8: u64,    // f32 [D / 256][mp], its scales, then its sums
     ff: u64,     // int8 [mp][NFF], the FFN down input
-    ffs: u64,    // f32 [NFF / 256][mp], its scales
+    ffs: u64,    // f32 [NFF / 256][mp], its scales, then its sums
     y: u64,      // gate_up (f16), or f32: qkv and the attention partials
     kv_tmp: u64, // the chunk's K/V before they enter a ring
     feat: u64,   // with a drafter, f32 [mp][D]: its context features; while it runs, its convolutions' dynamic part
@@ -217,9 +217,9 @@ impl Scratch {
         let s = Self {
             x: al(mp * D * 4),
             a8: al(mp * D),
-            as8: al(mp * D / 256 * 4),
+            as8: al(scale_bytes(D, mp)),
             ff: al(mp * NFF),
-            ffs: al(mp * NFF / 256 * 4),
+            ffs: al(scale_bytes(NFF, mp)),
             y: al(y_bytes(mp)),
             kv_tmp: al((mp * SHAPE.kv_stride(fmt)).max(ROWS * draft::KV_STRIDE)),
             feat: if draft { al(mp * D * 4) } else { 0 },
@@ -260,6 +260,8 @@ pub struct Engine {
     /// Decode steps of a session whose context is all in VRAM use all of it, instead of the part that matters. For one that
     /// decodes alone: with several, that takes too long.
     pub exact: bool,
+    /// Steps leave the hidden states of all their rows, for `chunk_logits`, not only of those with logits.
+    pub all_rows: bool,
     /// The session that all methods but `run` and `draft_all` are about.
     cur: usize,
     steps: u64,
@@ -412,6 +414,7 @@ impl Engine {
             most: n,
             pool,
             exact: false,
+            all_rows: false,
             cur: 0,
             steps: 0,
             moves: Vec::new(),
@@ -647,10 +650,11 @@ impl Engine {
         self.p.blocks.norm(x, w, out, rows, mp).record(&self.cmd);
     }
 
-    /// The end of a sublayer: x += norm(y) * post, then the next GEMM input from x with norm weights `next`.
-    fn post_norm(&self, rows: usize, mp: usize, post: u64, next: u64) {
+    /// The end of a sublayer: x += norm(y) * post, for the rows of `x` from `first` on, then the next GEMM input from them with
+    /// norm weights `next`.
+    fn post_norm(&self, first: usize, rows: usize, mp: usize, post: u64, next: u64) {
         let s = &self.s;
-        self.p.blocks.post_norm(s.x, s.y, (post, POST_NORM_EPS), (next, self.w.cfg.eps), (s.a8, s.as8), self.ablate, rows, mp).record(&self.cmd);
+        self.p.blocks.post_norm(s.x + (first * D * 4) as u64, s.y, (post, POST_NORM_EPS), (next, self.w.cfg.eps), (s.a8, s.as8), self.ablate, rows, mp).record(&self.cmd);
     }
 
     /// The FFN of the GEMM input in `a8`, to `y`.
@@ -846,10 +850,19 @@ impl Engine {
             }
             self.gemm(&layer.qkv, a8, y, NQKV, mp, 0);
             self.attend(layer, &spans, mp);
+            // after the last attention only the rows that get logits matter
+            let last = li + 1 == self.layers.len() && !self.all_rows && logits < t;
+            if last && logits == 0 {
+                break;
+            }
             self.gemm(&layer.o, a8, y, D, mp, 0);
-            self.post_norm(t, mp, layer.attn_post_norm, layer.ffn_norm);
-            self.ffn(&layer.gateup, &layer.down, t, mp);
-            self.post_norm(t, mp, layer.ffn_post_norm, self.layers.get(li + 1).map_or(self.output_norm, |l| l.attn_norm));
+            self.post_norm(0, t, mp, layer.attn_post_norm, layer.ffn_norm);
+            let (first, rows, mp) = if last { (t - logits, logits, logits.next_multiple_of(16)) } else { (0, t, mp) };
+            if last {
+                self.norm(rows, mp, x + (first * D * 4) as u64, Some((layer.ffn_norm, self.w.cfg.eps)), a8);
+            }
+            self.ffn(&layer.gateup, &layer.down, rows, mp);
+            self.post_norm(first, rows, mp, layer.ffn_post_norm, self.layers.get(li + 1).map_or(self.output_norm, |l| l.attn_norm));
             if mp <= ROWS && li == 0 {
                 go(&mut self.cmd, &mut self.head_start)?;
             }
@@ -921,7 +934,7 @@ impl Engine {
     /// Computes the logits after tokens `first..first + n` of the last prefill chunk (its hidden states stay in scratch
     /// until the next run); `row(i)` then has those after token `first + i`.
     pub fn chunk_logits(&mut self, first: usize, n: usize) -> Result<()> {
-        ensure!(n <= NT && first + n <= self.on().rows.1, "no prefill rows {first}..{}", first + n);
+        ensure!(self.all_rows && n <= NT && first + n <= self.on().rows.1, "no prefill rows {first}..{}", first + n);
         self.begin()?;
         self.head(first, n);
         self.cmd.end()?;

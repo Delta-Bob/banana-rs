@@ -127,6 +127,11 @@ impl Input {
     }
 }
 
+/// Bytes that the scales of `m` int8 rows of k columns take, with the sums `gemm` puts after them (a8_sums.comp).
+pub const fn scale_bytes(k: usize, m: usize) -> usize {
+    m * (k / 64 + (k / 128).next_multiple_of(16) * 4)
+}
+
 /// A dispatch to record.
 pub struct Op {
     pub pl: Arc<Pipeline>,
@@ -182,9 +187,13 @@ impl Kernels {
     }
 
     /// y [m][ldy] = x * lin^T, a dispatch per part. They write disjoint columns. Int8 input is worked on (and y written)
-    /// up to the next 16 or 256 rows.
+    /// up to the next 16 or 256 rows. In turn: the second may need the first.
     pub fn gemm(&self, lin: &Lin, x: Input, m: usize, y: u64, ldy: usize, flags: u32) -> impl Iterator<Item = Op> {
-        self.gemm_cols(lin, (0, lin.k), x, m, y, ldy, flags)
+        let sums = (m > FEW && lin.parts.iter().any(|p| p.fmt == Fmt::Int4)).then(|| {
+            let m = m.next_multiple_of(256) as u32;
+            Op { pl: self.pipe("a8_sums", shaders::A8_SUMS, [0; 5]), groups: [m, 1, 1], push: Push::new().u64(x.a8).u64(x.scales).u32(lin.k as u32).u32(m) }
+        });
+        sums.into_iter().chain(self.gemm_cols(lin, (0, lin.k), x, m, y, ldy, flags))
     }
 
     /// `gemm` with only the columns `k0 .. k0 + kl` of x and the matrix (whole blocks).
@@ -219,7 +228,7 @@ impl Kernels {
                     let m = m.next_multiple_of(256);
                     let pl = self.pipe("gemm8", shaders::GEMM8, [(p.fmt == Q8) as u32, 0, 0, 0, 0]);
                     let w = if whole { p.w } else { p.w + gpu_row_bytes(GgmlType::Q8_0, k0) as u64 };
-                    return Op { pl, groups: [n.div_ceil(128) as u32, (m / 256) as u32, 1], push: int8(w, m) };
+                    return Op { pl, groups: [(m / 256) as u32, n.div_ceil(128) as u32, 1], push: int8(w, m) };
                 }
             };
             assert!(x.f16 != 0 && flags == 0, "these weights take f16 rows and write f32");
@@ -311,14 +320,17 @@ mod tests {
     use super::*;
     use model::quant::{f16_to_f32, f32_to_f16};
 
-    /// The decode GEMM at every row count and split against the CPU (no model needed).
+    /// The decode GEMM at every row count and split, and the prefill one, against the CPU (no model needed).
     #[test]
-    fn few_rows() -> Result<()> {
+    fn int8_gemms() -> Result<()> {
         let ctx = Arc::new(Context::new(false)?);
         let p = Kernels::new(&ctx)?;
         let (n, bytes) = (512, |fmt, k| if fmt == Fmt::Int4 { k / 2 } else { k });
         for (fmt, k) in [(Fmt::Int4, 6656), (Fmt::Int4, 4096), (Fmt::Int4, 19968), (Fmt::Int8, 6656)] {
-            for m in [16, 32, 48, 64] {
+            for m in [16, 32, 48, 64, 256] {
+                if m > FEW && fmt == Fmt::Int8 {
+                    continue;
+                }
                 let byte = |i: usize| (i.wrapping_mul(2654435761) >> 11) as u8;
                 let a: Vec<u8> = (0..m * k).map(|i| byte(i + 3)).collect();
                 let w: Vec<u8> = (0..n * bytes(fmt, k)).map(byte).collect();
@@ -326,7 +338,7 @@ mod tests {
                 let sa: Vec<f32> = (0..kb * m).map(b).collect();
                 let h: Vec<u16> = (0..2 * n * kb).map(|i| f32_to_f16(b(i) * [1.0, 4.0][i % 2])).collect();
                 let (w_at, sa_at) = (a.len(), a.len() + w.len());
-                let h_at = sa_at + 4 * sa.len();
+                let h_at = sa_at + scale_bytes(k, m);
                 let y_at = (h_at + 2 * h.len()).next_multiple_of(256);
                 let buf = Buffer::new(&ctx, (y_at + 4 * m * n) as u64, Mem::Readback)?;
                 buf.write(0, &a);
