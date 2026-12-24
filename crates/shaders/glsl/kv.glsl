@@ -2,11 +2,11 @@
 // Assumes common.glsl is included first.
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// The up to 16 tokens of a decode step form a tree, 4 bits of `parents` each: the path to token i, a bit per token. Its
+// The up to 32 tokens of a decode step form a tree, 5 bits of `parents` each, 12 to a word: the path to token i, a bit per token. Its
 // position is the step's first plus its depth, bitCount(path) - 1.
-uint tree_path(uint64_t parents, uint i) {
+uint tree_path(uint64_t parents[3], uint i) {
     uint path = 1u << i;
-    while (i > 0u) { i = uint(parents >> (4u * i)) & 15u; path |= 1u << i; }
+    while (i > 0u) { i = uint(parents[i / 12u] >> (5u * (i % 12u))) & 31u; path |= 1u << i; }
     return path;
 }
 

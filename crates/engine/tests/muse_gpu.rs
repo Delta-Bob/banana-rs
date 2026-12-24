@@ -609,7 +609,7 @@ fn muse_conversations() -> anyhow::Result<()> {
 /// their accepted paths included: the logits are bit-identical.
 #[test]
 fn muse_sessions() -> anyhow::Result<()> {
-    use engine::muse::{Part, tree};
+    use engine::muse::{Part, Tree};
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     let Ok(n) = std::env::var("MUSE_SESSIONS") else { return Ok(()) };
     let n: usize = n.parse()?;
@@ -648,7 +648,7 @@ fn muse_sessions() -> anyhow::Result<()> {
         if e.has_drafter() {
             e.draft_all(&[0, 1, 2, 3].map(|s| (s, steps[s][0])))?;
         }
-        let parts: Vec<Part> = (0..4).map(|session| Part { session, toks: &steps[session], parents: tree(&parents) }).collect();
+        let parts: Vec<Part> = (0..4).map(|session| Part { session, toks: &steps[session], parents: Tree::new(&parents) }).collect();
         e.verify_all(&parts)?;
         for s in 0..4 {
             e.select(s);
@@ -678,7 +678,7 @@ fn muse_sessions() -> anyhow::Result<()> {
     let mut last: Vec<Vec<Vec<f32>>> = Vec::new();
     for r in 0..2 {
         for order in [[0, 1, 2, 3], [3, 1, 0, 2]] {
-            let parts: Vec<Part> = order.iter().map(|&session| Part { session, toks: &steps[(session + r) % 2], parents: tree(&parents) }).collect();
+            let parts: Vec<Part> = order.iter().map(|&session| Part { session, toks: &steps[(session + r) % 2], parents: Tree::new(&parents) }).collect();
             e.verify_all(&parts)?;
             let now: Vec<_> = (0..4).map(|s| { e.select(s); rows(&mut e) }).collect();
             check(&now[2], &now[0], &format!("fork 2, round {r}"));
@@ -706,7 +706,7 @@ fn muse_sessions() -> anyhow::Result<()> {
         };
         let want = go(2)?;
         assert!(go(0)? == want, "back in a shared cache");
-        let parts: Vec<Part> = [1, 3].iter().map(|&session| Part { session, toks: &steps[0], parents: tree(&parents) }).collect();
+        let parts: Vec<Part> = [1, 3].iter().map(|&session| Part { session, toks: &steps[0], parents: Tree::new(&parents) }).collect();
         e.verify_all(&parts)?;
         let [a, b] = [1, 3].map(|s| { e.select(s); rows(&mut e) });
         check(&a, &b, "forks after that");
@@ -722,7 +722,7 @@ fn muse_sessions() -> anyhow::Result<()> {
 /// MUSE_BATCH=positions: rounds of 1 to 4 sessions, each with that context, by drafted rows per session.
 #[test]
 fn muse_batch_bench() -> anyhow::Result<()> {
-    use engine::muse::{Part, tree};
+    use engine::muse::{Part, Tree};
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     let Ok(marks) = std::env::var("MUSE_BATCH") else { return Ok(()) };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
@@ -746,10 +746,10 @@ fn muse_batch_bench() -> anyhow::Result<()> {
         eprintln!("4 x {mark}:");
         for sessions in 1..=4 {
             let mut line = format!("  {sessions} sessions:");
-            for rows in [8usize, 12, 16] {
+            for rows in [8usize, 12, 16, 24, 32].into_iter().filter(|r| r * sessions <= engine::muse::ROWS) {
                 let parents: Vec<usize> = (0..rows).map(|i| i / 2).collect();
                 let step = vec![100u32; rows];
-                let parts: Vec<Part> = (0..sessions).map(|session| Part { session, toks: &step, parents: tree(&parents) }).collect();
+                let parts: Vec<Part> = (0..sessions).map(|session| Part { session, toks: &step, parents: Tree::new(&parents) }).collect();
                 let lasts: Vec<(usize, u32)> = (0..sessions).map(|s| (s, 100)).collect();
                 let mut t = [0.0; 2];
                 const N: usize = 12;

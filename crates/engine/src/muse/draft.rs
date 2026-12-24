@@ -50,6 +50,7 @@ pub struct Draft {
     blocks: Blocks,
     dattn: Arc<Pipeline>,
     conv: Arc<Pipeline>,
+    top: Arc<Pipeline>,
     taps: Vec<usize>,
     mask: u32,
     eps: f32,
@@ -110,6 +111,7 @@ impl Draft {
         let mut d = Self {
             dattn: blocks.pipe("muse_dattn", shaders::MUSE_DATTN)?,
             conv: blocks.pipe("muse_conv", shaders::MUSE_CONV)?,
+            top: blocks.pipe("top", shaders::TOP)?,
             blocks,
             taps: w.taps.clone(),
             mask: w.mask,
@@ -144,23 +146,6 @@ impl Draft {
         }
         Ok((buf, d))
     }
-}
-
-/// The `TOP` largest values of `v`, unordered.
-fn top(v: &[f32]) -> ([u32; TOP], [f32; TOP]) {
-    let (mut ids, mut best) = ([0; TOP], [f32::NEG_INFINITY; TOP]);
-    let mut low = 0;
-    for (c, chunk) in v.chunks(64).enumerate() {
-        if chunk.iter().fold(false, |a, &x| a | (x > best[low])) {
-            for (i, &x) in chunk.iter().enumerate() {
-                if x > best[low] {
-                    (ids[low], best[low]) = ((c * 64 + i) as u32, x);
-                    low = (0..TOP).min_by(|&a, &b| best[a].total_cmp(&best[b])).unwrap();
-                }
-            }
-        }
-    }
-    (ids, best)
 }
 
 impl Engine {
@@ -203,14 +188,14 @@ impl Engine {
         let r = self.run_draft(&d, lasts);
         self.draft = Some(d);
         r?;
-        use rayon::prelude::*;
-        let (n, mp) = (self.head.n(), lasts.len() * BLOCK);
-        let rows = unsafe { std::slice::from_raw_parts(self.logits.ptr() as *const f32, mp * n) };
-        let mut cands: Vec<_> = rows.par_chunks(n).map(|r| top(&r[..self.vocab])).collect();
-        for (k, &(i, _)) in lasts.iter().enumerate().rev() {
-            let gate = self.logits.read::<f32>(4 * (mp * n + k * BLOCK * RANK), BLOCK * RANK);
-            self.sessions[i].drafted = Drafted { cands: cands.split_off(k * BLOCK + 1), gate };
-            cands.pop();
+        for (k, &(i, _)) in lasts.iter().enumerate() {
+            // those of the block's first token are not needed
+            let cands = (k * BLOCK + 1..(k + 1) * BLOCK).map(|r| {
+                let at = r * 8 * TOP;
+                (self.logits.read(at, TOP).try_into().unwrap(), self.logits.read(at + 4 * TOP, TOP).try_into().unwrap())
+            }).collect();
+            let gate = self.logits.read(8 * TOP * ROWS + 4 * k * BLOCK * RANK, BLOCK * RANK);
+            self.sessions[i].drafted = Drafted { cands, gate };
         }
         Ok(())
     }
@@ -257,10 +242,15 @@ impl Engine {
             self.conv_in(d, mp, l.ffn_norm, &l.conv[1]);
             self.ffn(&l.gateup, &l.down, mp, mp);
             self.conv(d, mp, 0, l.conv[1].0, 1);
+            if i == 0 {
+                super::go(&mut self.cmd, &mut self.head_start)?;
+            }
         }
         self.norm(mp, mp, s.x, Some((d.output_norm, d.eps)), a8);
-        self.gemm(&self.head, a8, self.logits.addr, self.head.n(), mp, 0);
-        self.gemm(&d.sel, a8, self.logits.addr + (4 * mp * self.head.n()) as u64, RANK, mp, 0);
+        self.gemm(&self.head, a8, s.y, self.head.n(), mp, 0);
+        self.gemm(&d.sel, a8, self.logits.addr + (8 * TOP * ROWS) as u64, RANK, mp, 0);
+        let push = Push::new().u64(s.y).u64(self.logits.addr).u32(self.vocab as u32).u32(self.head.n() as u32);
+        self.cmd.dispatch(&d.top, [mp as u32, 1, 1], &push.0);
         self.cmd.host_barrier().end()?;
         self.cmd.submit_wait()
     }
@@ -293,5 +283,36 @@ impl Engine {
             *s += from.iter().enumerate().map(|(j, f)| f * code(&d.next, id, j)).sum::<f32>();
         }
         (ids, scores)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::{Cmd, Mem};
+
+    /// `top` against a sort, with many equal values (no model needed).
+    #[test]
+    fn top_of_rows() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        let pl = Blocks::new(&ctx, DRAFT)?.pipe("top", shaders::TOP)?;
+        let (rows, n, ld) = (3, 201_003, 201_024);
+        let out = 4 * rows * ld;
+        let buf = Buffer::new(&ctx, (out + 8 * TOP * rows) as u64, Mem::Readback)?;
+        let x: Vec<f32> = (0..rows * ld).map(|i| if i % ld < n { ((i * 2654435761) >> 7) as u16 as f32 / [64.0, 1.0, 4096.0][i / ld] - 9.0 } else { 1e9 }).map(|v| if v > 1e8 { v } else { v.floor() }).collect();
+        buf.write(0, &x);
+        let cmd = Cmd::new(&ctx)?;
+        cmd.begin(false)?;
+        cmd.dispatch(&pl, [rows as u32, 1, 1], &Push::new().u64(buf.addr).u64(buf.addr + out as u64).u32(n as u32).u32(ld as u32).0);
+        cmd.host_barrier().end()?;
+        cmd.submit_wait()?;
+        for (r, x) in x.chunks(ld).enumerate() {
+            let mut want: Vec<u32> = (0..n as u32).collect();
+            want.sort_by(|&a, &b| x[b as usize].total_cmp(&x[a as usize]));   // stable: the first of equals
+            want.truncate(TOP);
+            assert_eq!(buf.read::<u32>(out + 8 * TOP * r, TOP), want);
+            assert_eq!(buf.read::<f32>(out + 8 * TOP * r + 4 * TOP, TOP), want.iter().map(|&i| x[i as usize]).collect::<Vec<_>>());
+        }
+        Ok(())
     }
 }

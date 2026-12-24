@@ -11,7 +11,7 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t kv_dst;
     uint pos0; uint rope; uint fmt; float eps; float rope_base; uint ring;   // ring: K/V slots of kv_dst (0: token t goes to slot t)
-    uint64_t parents;   // of up to 16 tokens (`tree_path`)
+    uint64_t parents[3];   // of up to 32 tokens (`tree_path`)
 } p;
 
 vec4 apply_rope_pair(vec4 v, uint pos, uint lane, float base) {
@@ -27,7 +27,7 @@ vec4 apply_rope_pair(vec4 v, uint pos, uint lane, float base) {
 
 void main() {
     uint t = gl_WorkGroupID.x, warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    uint pos = p.pos0 + (gl_NumWorkGroups.x <= 16u ? uint(bitCount(tree_path(p.parents, t))) - 1u : t);
+    uint pos = p.pos0 + (gl_NumWorkGroups.x <= 32u ? uint(bitCount(tree_path(p.parents, t))) - 1u : t);
     uint d0 = 4u * lane;
 
     // Q: a warp handles every 8th head.

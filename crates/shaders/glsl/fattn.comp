@@ -25,7 +25,7 @@ layout(push_constant) uniform P {
     uint64_t part;      // f32 [splits][T][HQ] unnormalized split outputs
     uint64_t part_ml;   // f32 [splits][T][NH][2] split (max, sum)
     uint pos0; uint local; uint fmt; uint window; uint t; uint splits;
-    uint64_t parents;   // of up to 16 tokens (`tree_path`)
+    uint64_t parents[3];   // of up to 32 tokens (`tree_path`)
     uint mid;           // without a window: keys `window` to `mid` are at kv_ring, from there to `staged` at kv_rest
     uint staged;
 } p;
@@ -78,12 +78,12 @@ void main() {
     uint kh = gl_WorkGroupID.x, first = gl_WorkGroupID.y * WT, sp = gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, r = lane & 15u, half8 = (lane >> 4) * 8u;
     uint hb = kv_head_bytes(p.fmt), stride = 2u * NKV * hb;
-    bool tree = p.t <= 16u;
+    bool tree = p.t <= 32u;
     uint tw = first + w * TW, ti = min(tw + r / G, p.t - 1u), path = tree ? tree_path(p.parents, ti) : 0u;   // the lane's token
     // its position, and the keys it sees: lo to hi, and those on its path
     uint ppos = p.pos0 + (tree ? uint(bitCount(path)) - 1u : ti), hi = tree ? p.pos0 : ppos + 1u;
     uint lo = p.local != 0u && ppos + 1u > p.window ? ppos + 1u - p.window : 0u;
-    uint pfirst = p.pos0 + first, kend = p.pos0 + min(first + WT, p.t);
+    uint pfirst = p.pos0 + (tree ? 0u : first), kend = p.pos0 + min(first + WT, p.t);
     uint kstart = p.local != 0u && pfirst + 1u > p.window ? pfirst + 1u - p.window : 0u;
     uint ntiles = (kend - kstart + BC - 1u) / BC;
     uint t0 = sp * ntiles / p.splits, t1 = (sp + 1u) * ntiles / p.splits;

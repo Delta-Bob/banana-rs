@@ -19,7 +19,7 @@ use model::ggml::{GgmlType, row};
 use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
-pub use super::blocks::CHAIN;
+pub use super::blocks::{CHAIN, Tree};
 use super::blocks::{A8, Blocks, HD, KV_F16, KV_Q4, KV_Q8, Keys, Shape};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin};
@@ -82,7 +82,7 @@ struct Session {
     images: Vec<Image>,
     /// Its rows in the last step (first, count), and their tree.
     rows: (usize, usize),
-    parents: u64,
+    parents: Tree,
     drafted: draft::Drafted,
     /// When it last ran, in steps of the engine.
     used: u64,
@@ -93,7 +93,7 @@ struct Session {
 pub struct Part<'a> {
     pub session: usize,
     pub toks: &'a [u32],
-    pub parents: u64,
+    pub parents: Tree,
 }
 
 /// A `Part`'s rows in the step's: from `r0` on, `t` of them, at position `pos0`.
@@ -103,7 +103,7 @@ struct Span {
     r0: usize,
     t: usize,
     pos0: usize,
-    parents: u64,
+    parents: Tree,
 }
 
 struct Pipes {
@@ -174,9 +174,14 @@ fn softcap(c: &model::muse::Config, v: f32) -> f32 {
 }
 
 
-/// The parents of up to 16 draft tokens (the first, the context's last, is its own), packed.
-pub fn tree(parents: &[usize]) -> u64 {
-    parents.iter().enumerate().fold(0, |m, (i, &p)| m | (p as u64) << (4 * i))
+/// Submits what `cmd` has, so that the GPU begins while the rest is recorded: in `other`, which takes its place.
+fn go(cmd: &mut Cmd, other: &mut Cmd) -> Result<()> {
+    cmd.end()?;
+    cmd.submit()?;
+    std::mem::swap(cmd, other);
+    cmd.wait()?;
+    cmd.begin(false)?;
+    Ok(())
 }
 
 pub struct Engine {
@@ -197,6 +202,8 @@ pub struct Engine {
     embed_host: Buffer,
     logits: Buffer,
     cmd: Cmd,
+    /// The step's first commands, which run while the others are recorded (`go`).
+    head_start: Cmd,
     p: Pipes,
     s: Scratch,
     layers: Vec<LayerA>,
@@ -320,7 +327,7 @@ impl Engine {
         let vocab = w.output.rows();
         let logits = Buffer::new(&ctx, (4 * ROWS * (head.n() + draft::RANK)) as u64, Mem::Readback)?;
         let p = build_pipes(&ctx)?;
-        let cmd = Cmd::new(&ctx)?;
+        let (cmd, head_start) = (Cmd::new(&ctx)?, Cmd::new(&ctx)?);
         let stage = Stage::new(&ctx, n, n_global as usize, n as u64 * global_bytes)?;
 
         eprintln!(
@@ -343,6 +350,7 @@ impl Engine {
             embed_host,
             logits,
             cmd,
+            head_start,
             p,
             s,
             layers,
@@ -656,6 +664,9 @@ impl Engine {
             self.post_norm(t, mp, layer.attn_post_norm, layer.ffn_norm);
             self.ffn(&layer.gateup, &layer.down, t, mp);
             self.post_norm(t, mp, layer.ffn_post_norm, self.layers.get(li + 1).map_or(self.output_norm, |l| l.attn_norm));
+            if mp <= ROWS && li == 0 {
+                go(&mut self.cmd, &mut self.head_start)?;
+            }
             // A few layers per submission: a whole chunk at long context could near radv's ~2 s queue timeout.
             if mp > ROWS && li % 8 == 7 {
                 self.cmd.end()?;
@@ -739,11 +750,11 @@ impl Engine {
         self.run_chunk(tokens, tokens.len())
     }
 
-    /// `verify` of a tree of drafts: token i follows token `parents[i]`, an earlier one (the first, the context);
-    /// 16 at most. `accept` must come next.
+    /// `verify` of a tree of drafts: token i follows token `parents[i]`, an earlier one (the first, the context).
+    /// `accept` must come next.
     pub fn verify_tree(&mut self, tokens: &[u32], parents: &[usize]) -> Result<()> {
-        assert!(parents.len() == tokens.len() && parents.len() <= 16 && parents.iter().enumerate().all(|(i, &p)| p < i.max(1)));
-        self.on_mut().parents = tree(parents);
+        assert!(parents.len() == tokens.len());
+        self.on_mut().parents = Tree::new(parents);
         let r = self.verify(tokens);
         if r.is_err() {
             self.on_mut().parents = CHAIN;
@@ -751,10 +762,10 @@ impl Engine {
         r
     }
 
-    /// Runs parts of up to `NT` tokens each, `ROWS` in all, a chain or a `tree` of up to 16 each: `verify` for several
+    /// Runs parts of up to `NT` tokens each, `ROWS` in all: `verify` for several
     /// sessions at the cost of about one. `accept` must come next for each.
     pub fn verify_all(&mut self, parts: &[Part]) -> Result<()> {
-        ensure!(parts.iter().all(|p| (1..=NT).contains(&p.toks.len()) && (p.toks.len() <= 16 || p.parents == CHAIN)), "Muse Glimmer verifies 1 to {NT} tokens per session");
+        ensure!(parts.iter().all(|p| (1..=NT).contains(&p.toks.len())), "Muse Glimmer verifies 1 to {NT} tokens per session");
         self.run(parts, parts.iter().map(|p| p.toks.len()).sum())?;
         parts.iter().for_each(|p| self.sessions[p.session].parents = p.parents);
         Ok(())
@@ -768,7 +779,7 @@ impl Engine {
         let last = s.rows.1;
         let (pos0, mut path) = (s.pos - last, 1u32 << node);
         while node > 0 {
-            node = if last > 16 { node - 1 } else { (parents >> (4 * node)) as usize & 15 };
+            node = parents.parent(node);
             path |= 1 << node;
         }
         let n = path.count_ones() as usize;
@@ -812,7 +823,7 @@ mod tests {
         buf.write(qn, &qw);
         buf.write(kn, &vec![1f32; HD]);
         // a chain, and a tree of two branches from token 0
-        for (pos0, parents, depth) in [3usize, 1_500, 70_000, 250_000].into_iter().flat_map(|p| [(p, CHAIN, [0, 1, 2, 3]), (p, 0x1000, [0, 1, 1, 2])]) {
+        for (pos0, parents, depth) in [3usize, 1_500, 70_000, 250_000].into_iter().flat_map(|p| [(p, CHAIN, [0, 1, 2, 3]), (p, Tree::new(&[0, 0, 0, 1]), [0, 1, 1, 2])]) {
             let x: Vec<f32> = (0..t * NQKV).map(|i| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0).collect();
             buf.write(0, &x);
             let norms = (buf.addr + qn as u64, buf.addr + kn as u64, eps);

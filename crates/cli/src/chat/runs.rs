@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use engine::muse::draft::BLOCK;
-use engine::muse::{CHAIN, NT, Part, ROWS, tree};
+use engine::muse::{self, NT, Part, ROWS};
 use rayon::prelude::*;
 
 use super::parser::Parser;
@@ -92,7 +92,6 @@ impl Tree {
         let max = NT.min(room).min(run.max - run.generated).max(1);
         let copy = run.seen.copy(max - 1);
         let copy = if copy.len() >= BLOCK - 1 { copy } else { Vec::new() }; // sure enough to save the drafter's time
-        let max = if copy.is_empty() { max.min(BLOCK) } else { max };
         Self { toks: vec![run.last], parents: vec![0], paths: vec![Vec::new()], open: Vec::new(), copy, max }
     }
 
@@ -150,7 +149,7 @@ impl Tree {
     }
 
     fn part(&self, session: usize) -> Part<'_> {
-        Part { session, toks: &self.toks, parents: if self.copy.is_empty() { tree(&self.parents) } else { CHAIN } }
+        Part { session, toks: &self.toks, parents: muse::Tree::new(&self.parents) }
     }
 }
 

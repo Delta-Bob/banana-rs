@@ -18,9 +18,33 @@ pub const KV_F16: u32 = 0;
 pub const KV_Q8: u32 = 1;
 pub const KV_Q4: u32 = 2;
 
-/// The up to 16 tokens of a decode step form a tree, 4 bits here for each one's parent, an earlier token (the first: 0);
-/// in this one each follows the one before. More tokens are always such a chain.
-pub const CHAIN: u64 = 0xEDCB_A987_6543_2100;
+/// The up to 32 tokens of a decode step form a tree, by each one's parent, an earlier token (the first: 0). 5 bits each, 12 to
+/// a word.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Tree(pub [u64; 3]);
+
+/// Each token follows the one before. More than 32 always do.
+pub const CHAIN: Tree = {
+    let (mut t, mut i) = ([0; 3], 1);
+    while i < 32 {
+        t[i / 12] |= (i as u64 - 1) << (5 * (i % 12));
+        i += 1;
+    }
+    Tree(t)
+};
+
+impl Tree {
+    pub fn new(parents: &[usize]) -> Self {
+        assert!(parents.len() <= 32 && parents.iter().enumerate().all(|(i, &p)| p < i.max(1)));
+        let mut t = [0; 3];
+        parents.iter().enumerate().for_each(|(i, &p)| t[i / 12] |= (p as u64) << (5 * (i % 12)));
+        Self(t)
+    }
+
+    pub fn parent(&self, i: usize) -> usize {
+        (self.0[i / 12] >> (5 * (i % 12))) as usize & 31
+    }
+}
 
 /// Bytes of a cached K or V head.
 pub fn head_bytes(fmt: u32) -> usize {
@@ -147,8 +171,8 @@ impl Blocks {
     /// Q (in place in `qkv` [t][qkv]) and K normed by weights `qn`, `kn` and turned by `rope` (base), K/V in format `fmt` to
     /// `kv`: token i to slot i, or of a ring (its slots, else 0) to slot pos0 + i. `parents`: the tokens' tree.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: u64) -> Op {
-        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents);
+    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), kv: u64, fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: Tree) -> Op {
+        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(kv).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]);
         Op { pl: self.rope_kv.clone(), groups: [t as u32, 1, 1], push }
     }
 
@@ -160,14 +184,14 @@ impl Blocks {
 
     /// Causal attention of the t tokens at `pos0`, a workgroup per (KV head, tokens that share 16 waves, split of the key
     /// range): partial outputs at `part`, for `merge`. `parents`: the tokens' tree.
-    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, part: u64, splits: usize, pos0: usize, t: usize, parents: u64) -> Op {
+    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, part: u64, splits: usize, pos0: usize, t: usize, parents: Tree) -> Op {
         let s = &self.shape;
         let (new, ring, local, window, mid, (ring2, staged)) = match *k {
             Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0)),
             Keys::All { at, from, staged: [(ring, mid), rest] } => (at, ring, 0, from, mid, rest),
         };
         let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(self.parts(part, splits, t).0)
-            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents).u32(mid as u32).u32(staged as u32);
+            .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32);
         Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
     }
 
@@ -210,8 +234,8 @@ mod tests {
             let s = Shape { d: 2048, heads: 16, kv_heads, ff: 4096, gated: false, ring: 320, qk_norm: false };
             let b = Blocks::new(&ctx, s)?;
             let (g, stride) = (s.heads / kv_heads, s.kv_stride(KV_F16) / 2);
-            let tree = 0xA98_7654_3211_0000; // three branches from token 0, one splits at token 1
-            for (window, pos0, t, splits, parents) in [(None, 90, 53, 3, CHAIN), (Some(200), 450, 53, 2, CHAIN), (None, 90, 13, 2, tree), (Some(200), 450, 13, 2, tree)] {
+            let tree = |t: usize| Tree::new(&(0..t).map(|i: usize| if i < 5 { i / 4 } else { i - 4 }).collect::<Vec<_>>()); // three branches from token 0, one splits at token 1
+            for (window, pos0, t, splits, parents) in [(None, 90, 53, 3, CHAIN), (Some(200), 450, 53, 2, CHAIN), (None, 90, 13, 2, tree(13)), (Some(200), 450, 13, 2, tree(13)), (None, 90, 29, 2, tree(29)), (Some(200), 450, 29, 2, tree(29))] {
                 let n = pos0 + t;
                 let val = |i: usize| ((i.wrapping_mul(2654435761) >> 7) % 2001) as f32 / 1000.0 - 1.0;
                 let kv: Vec<u16> = (0..n * stride).map(|i| f32_to_f16(val(i + 7))).collect();
@@ -253,7 +277,7 @@ mod tests {
                     let mut keys = vec![pos0 + ti];
                     while *keys.last().unwrap() > pos0 {
                         let i = keys.last().unwrap() - pos0;
-                        keys.push(pos0 + if t > 16 { i - 1 } else { (parents >> (4 * i)) as usize & 15 });
+                        keys.push(pos0 + if t > 32 { i - 1 } else { parents.parent(i) });
                     }
                     let pos = pos0 + keys.len() - 1;
                     let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w));

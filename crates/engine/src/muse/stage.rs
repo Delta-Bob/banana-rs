@@ -264,11 +264,11 @@ impl Engine {
     /// About how long a round of `rows` tokens per session takes (ms, on an RX 9070): drafting, the weights by rows in all,
     /// attention by context and rows; and at least what PCIe needs.
     pub fn round_ms(&self, rows: &[(usize, usize)]) -> f32 {
-        const WEIGHTS: [f32; ROWS / 16] = [27.5, 30.2, 32.2, 37.2];
+        const WEIGHTS: [f32; ROWS / 16] = [27.3, 29.7, 31.7, 37.0];
         let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (11.5 + 1.15 * n as f32)).sum();
         let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride * self.sessions[0].global.len();
         let all: usize = rows.iter().map(|r| r.1).sum();
-        let step = 3.7 + 1.1 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
+        let step = 3.9 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
         step.max(5.5 + spilled as f32 / 51e6)
     }
 

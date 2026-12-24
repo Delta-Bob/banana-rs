@@ -1,0 +1,59 @@
+#version 460
+// The K largest of each row of x [rows][ld] (n of its columns): out [rows] of K columns, best first, then their K values.
+// Workgroup = a row. Of every 64 values it keeps the largest; the best of those shows where the next pick is.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t dst; uint n; uint ld; } p;
+const uint K = 16u, OWN = 8u;   // picks; blocks of 64 per thread
+#define NONE uintBitsToFloat(0xFF800000u)
+shared vec2 best[gl_WorkGroupSize.x / 32u];   // per wave: value, block
+uint picks[K];
+
+// Column i of the row, or nothing if it is picked.
+float unpicked(uint row, uint i, uint k) {
+    if (i >= p.n) return NONE;
+    float v = F32(p.x).v[row + i];
+    for (uint j = 0u; j < k; j++) if (picks[j] == i) v = NONE;
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, row = gl_WorkGroupID.x * p.ld;
+    uint64_t dst = p.dst + uint64_t(gl_WorkGroupID.x * K * 8u);
+    float own[OWN];
+    [[unroll]] for (uint j = 0u; j < OWN; j++) {
+        uint at = (j * gl_WorkGroupSize.x + tid) * 64u;
+        own[j] = NONE;
+        if (at < p.n) [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            vec4 v = V4(p.x + uint64_t((row + at) * 4u)).v[i];
+            if (at + 64u > p.n) v = mix(v, vec4(NONE), greaterThanEqual(uvec4(at + 4u * i) + uvec4(0, 1, 2, 3), uvec4(p.n)));
+            own[j] = max(own[j], max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+    for (uint k = 0u; k < K; k++) {
+        float m = NONE;
+        [[unroll]] for (uint j = 0u; j < OWN; j++) m = max(m, own[j]);
+        float top = subgroupMax(m);
+        uint b = ~0u;
+        [[unroll]] for (uint j = 0u; j < OWN; j++) if (own[j] == top) b = min(b, j * gl_WorkGroupSize.x + tid);
+        b = subgroupMin(b);
+        if (lane == 0u) best[gl_SubgroupID] = vec2(top, uintBitsToFloat(b));
+        barrier();
+        vec2 w = lane < gl_NumSubgroups ? best[lane] : vec2(NONE);
+        top = subgroupMax(w.x);
+        b = subgroupMin(w.x == top && lane < gl_NumSubgroups ? floatBitsToUint(w.y) : ~0u);
+        // every wave finds the value in its block, and what is left there
+        uint i0 = b * 64u + lane;
+        float v0 = unpicked(row, i0, k), v1 = unpicked(row, i0 + 32u, k);
+        uint i = subgroupMin(min(v0 == top ? i0 : ~0u, v1 == top ? i0 + 32u : ~0u));
+        float rest = subgroupMax(max(i0 == i ? NONE : v0, i0 + 32u == i ? NONE : v1));
+        if (b % gl_WorkGroupSize.x == tid) [[unroll]] for (uint j = 0u; j < OWN; j++) if (j == b / gl_WorkGroupSize.x) own[j] = rest;
+        picks[k] = i;
+        if (tid == 0u) {
+            RwU32(dst).v[k] = i;
+            F32(dst).v[K + k] = top;
+        }
+        barrier();
+    }
+}
