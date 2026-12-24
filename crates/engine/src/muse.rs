@@ -160,6 +160,8 @@ struct Span {
     parents: Tree,
     /// Its attention leaves nothing out.
     exact: bool,
+    /// Its attention is split as in a step of few rows.
+    few: bool,
 }
 
 struct Pipes {
@@ -198,7 +200,8 @@ struct Scratch {
 /// `y` holds the qkv rows, the attention partials and their (max, sum), or the gate_up rows (f16).
 fn y_bytes(mp: usize) -> usize {
     let attn = |mp: usize, splits: usize| mp * NQKV * 4 + splits * mp * (HQ + 2 * NHEAD) * 4 + 4096;
-    attn(mp, SPLITS).max(attn(ROWS, MAX_SPLITS)).max(mp * N_GU * 2)
+    // a step of a chunk may have `ROWS` rows with the most splits
+    (attn(mp, SPLITS) + ROWS * (MAX_SPLITS - SPLITS) * (HQ + 2 * NHEAD) * 4).max(mp * N_GU * 2)
 }
 
 impl Scratch {
@@ -683,7 +686,7 @@ impl Engine {
         for x in spans {
             let keys = if layer.local { (x.pos0 + x.t).min(c.sliding_window) } else { x.pos0 + x.t };
             // regardless of the other sessions: a session's results do not depend on them
-            let splits = if mp <= ROWS { keys.div_ceil(256).min(if layer.local { MAX_SPLITS / 4 } else { MAX_SPLITS }) } else if layer.local { 1 } else { SPLITS };
+            let splits = if x.few { keys.div_ceil(256).min(if layer.local { MAX_SPLITS / 4 } else { MAX_SPLITS }) } else if layer.local { 1 } else { SPLITS };
             // a scan of this step, or of one before
             let ses = &self.sessions[x.session];
             let scan = ses.scan.filter(|_| !layer.local).map(|c| (ses.mass.addr + layer.kv as u64 * mass_bytes(self.max_ctx), c));
@@ -775,8 +778,8 @@ impl Engine {
         self.run(&[Part { session: self.cur, toks, parents }], logits)
     }
 
-    /// Runs each part's tokens at its session's position (a session is in one part at most): `ROWS` in all, or one part of
-    /// up to `chunk`. `logits`: of how many rows, from the last back; `row` then has a session's.
+    /// Runs each part's tokens at its session's position (a session is in one part at most): up to `chunk` in all. `logits`:
+    /// of how many rows, up to `ROWS`, from the last back; `row` then has a session's.
     pub fn run(&mut self, parts: &[Part], logits: usize) -> Result<()> {
         let mut spans = Vec::with_capacity(parts.len());
         let mut rows = 0;
@@ -785,21 +788,23 @@ impl Engine {
             let (pos0, t) = (s.pos, p.toks.len());
             ensure!(pos0 + t <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
             let kept = if self.half.is_some() { s.cold.max(half::cold(pos0)) } else { pos0 + t };
-            spans.push(Span { session: p.session, r0: rows, t, pos0, kept, parents: p.parents, exact: false });
+            spans.push(Span { session: p.session, r0: rows, t, pos0, kept, parents: p.parents, exact: false, few: false });
             rows += t;
         }
         spans.iter().try_for_each(|x| self.make_room(x.session, x.kept))?;
         let t = rows;
-        assert!(t <= ROWS || parts.len() == 1);
+        assert!(t <= self.chunk.max(ROWS) && logits <= ROWS.min(t));
         for x in &mut spans {
             let s = &mut self.sessions[x.session];
-            x.exact = self.exact && x.t <= NT && s.global[s.global.len() / 2].bound().1 >= (x.kept * self.stride / 2) as u64;
+            // in a step of many rows, those that want logits
+            x.few = t <= ROWS || x.r0 >= t - logits && x.t <= NT;
+            x.exact = self.exact && x.few && x.t <= NT && s.global[s.global.len() / 2].bound().1 >= (x.kept * self.stride / 2) as u64;
             if x.exact {
                 s.scan = None;
                 continue;
             }
-            s.scan = s.scan.filter(|c| x.t <= NT && c.steps < SCAN_EVERY).map(|c| Scan { reps: [c.next; NT], ..c });
-            if s.scan.is_none() && x.t <= NT && x.kept >= FAR {
+            s.scan = s.scan.filter(|c| x.few && x.t <= NT && c.steps < SCAN_EVERY).map(|c| Scan { reps: [c.next; NT], ..c });
+            if s.scan.is_none() && x.few && x.t <= NT && x.kept >= FAR {
                 // the first tokens are the likeliest; the others go by the one before them
                 let mut reps = [0; NT];
                 (0..x.t).for_each(|i| reps[i] = if i < SCANNED { i as u8 } else { reps[x.parents.parent(i)] });
@@ -807,7 +812,7 @@ impl Engine {
             }
         }
         let mp = if t <= ROWS { t.next_multiple_of(16) } else { t.next_multiple_of(256) };
-        let gpu_embed = parts.iter().all(|p| self.sessions[p.session].images.is_empty()) && self.w.tok_embd.ty == GgmlType::Q4K;
+        let gpu_embed = spans.iter().all(|x| self.sessions[x.session].images.iter().all(|im| im.end() <= x.pos0 || im.start >= x.pos0 + x.t)) && self.w.tok_embd.ty == GgmlType::Q4K;
         for (p, x) in parts.iter().zip(&spans) {
             if gpu_embed {
                 self.prepare_embed_rows(p.toks, x.r0)?;
@@ -873,8 +878,8 @@ impl Engine {
             s.pos += x.t;
             s.cold = if self.half.is_some() { x.kept } else { 0 };
             s.tokens.extend_from_slice(p.toks);
-            // rows without logits do not count: with one row of them it is row 0
-            s.rows = (if logits == t { x.r0 } else { 0 }, x.t);
+            // rows without logits do not count
+            s.rows = (x.r0.saturating_sub(t - logits), x.t);
             s.used = self.steps;
             if let Some(c) = &mut s.scan {
                 (c.next, c.steps) = (c.reps[(x.t - 1).min(NT - 1)], c.steps + 1);
@@ -887,11 +892,10 @@ impl Engine {
         self.prefill_with(tokens, &mut |_| true)
     }
 
-    /// Up to `chunk` tokens of a prompt, without logits. Now and then leaves a snapshot, a place to go back to if a later
-    /// prompt changes something after it.
-    pub fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<()> {
-        self.run_chunk(tokens, 0)?;
-        if self.on().pos % SNAP_EVERY < tokens.len() { self.save() } else { Ok(()) }
+    /// Whether a prompt whose last `n` tokens just ran should leave a snapshot, a place to go back to if a later one changes
+    /// something after it.
+    pub fn snap_due(&self, n: usize) -> bool {
+        self.on().pos % SNAP_EVERY < n
     }
 
     /// `progress` gets the tokens done after each chunk; false stops there (and returns no logits).
@@ -907,8 +911,7 @@ impl Engine {
             if !progress(done) {
                 return Ok(Vec::new());
             }
-            // a place to go back to if a later prompt changes something after it
-            if self.on().pos % SNAP_EVERY < chunk.len() && done < tokens.len() {
+            if self.snap_due(chunk.len()) && done < tokens.len() {
                 self.save()?;
             }
         }
@@ -950,8 +953,13 @@ impl Engine {
     /// Runs parts of up to `NT` tokens each, `ROWS` in all: `verify` for several
     /// sessions at the cost of about one. `accept` must come next for each.
     pub fn verify_all(&mut self, parts: &[Part]) -> Result<()> {
+        self.verify_with(&[], parts)
+    }
+
+    /// `verify_all`, and in the same step `prompts` of other sessions, without logits: `chunk` tokens in all.
+    pub fn verify_with(&mut self, prompts: &[Part], parts: &[Part]) -> Result<()> {
         ensure!(parts.iter().all(|p| (1..=NT).contains(&p.toks.len())), "Muse Glimmer verifies 1 to {NT} tokens per session");
-        self.run(parts, parts.iter().map(|p| p.toks.len()).sum())?;
+        self.run(&[prompts, parts].concat(), parts.iter().map(|p| p.toks.len()).sum())?;
         parts.iter().for_each(|p| self.sessions[p.session].parents = p.parents);
         Ok(())
     }

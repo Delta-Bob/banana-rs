@@ -90,12 +90,15 @@ impl Context {
     /// Opens the first AMD RDNA4 GPU. Uses the async-compute queue family so the desktop's graphics queue
     /// does not sit in front of the engine's work. `validation` enables the Khronos validation layer.
     pub fn new(validation: bool) -> Result<Self> {
-        // RADV hides the DMA engine's queue by default
-        let mut flags = std::env::var("RADV_PERFTEST").unwrap_or_default();
+        // RADV hides the DMA engine's queue by default. Its note on conformance is not for users
+        let mut flags = std::env::var("RADV_EXPERIMENTAL").unwrap_or_default();
         if !flags.contains("transfer_queue") {
             flags += if flags.is_empty() { "transfer_queue" } else { ",transfer_queue" };
-            // SAFETY: nothing else in the process changes the environment, and other threads read it through std
-            unsafe { std::env::set_var("RADV_PERFTEST", flags) };
+        }
+        // SAFETY: nothing else in the process changes the environment, and other threads read it through std
+        unsafe {
+            std::env::set_var("RADV_EXPERIMENTAL", flags);
+            std::env::set_var("MESA_VK_IGNORE_CONFORMANCE_WARNING", "true");
         }
         let entry = unsafe { ash::Entry::load()? };
         let app = vk::ApplicationInfo::default()

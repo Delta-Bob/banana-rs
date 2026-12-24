@@ -11,6 +11,8 @@ use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Snapshots per conversation (~70 MB each, ~90 with a half-size cache).
 pub(super) const SNAPS: usize = 16;
+/// Conversations of fewer tokens than this are read again rather than parked: an agent's first turns are worth it already.
+const SMALL: usize = 512;
 
 pub(super) struct Snap {
     pub at: usize,
@@ -121,16 +123,18 @@ impl Engine {
         let mut keeps: Vec<usize> = self.sessions.iter().map(|s| s.keeps(ids, images)).collect();
         let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > 0);
         let at = self.reusable(ids, images);
-        // a session that goes on, losing little; else the emptiest or longest unused one
-        let goes_on = (0..keeps.len()).filter(free).find(|&i| keeps[i] == at && self.sessions[i].pos - at < WORTH);
+        // a session that goes on: from its last prompt's end, or losing little. What only starts like it may be another agent
+        // with the same system prompt. Else the emptiest or longest unused one
+        let on = |s: &Session| s.snaps.last().is_some_and(|l| at >= l.at) || s.pos - at < SMALL;
+        let goes_on = (0..keeps.len()).filter(free).find(|&i| keeps[i] == at && on(&self.sessions[i]));
         // rather than replace a conversation that may go on, it gets a session of its own; small requests are not worth one
-        if goes_on.is_none() && ids.len() >= WORTH && (0..keeps.len()).filter(free).all(|i| self.sessions[i].pos >= WORTH) && self.add_session()? {
+        if goes_on.is_none() && ids.len() >= SMALL && (0..keeps.len()).filter(free).all(|i| self.sessions[i].pos >= SMALL) && self.add_session()? {
             keeps.push(0);
         }
-        let i = goes_on.or_else(|| (0..keeps.len()).filter(free).min_by_key(|&i| (self.sessions[i].pos >= WORTH, self.sessions[i].used)));
+        let i = goes_on.or_else(|| (0..keeps.len()).filter(free).min_by_key(|&i| (self.sessions[i].pos >= SMALL, self.sessions[i].used)));
         let i = i.context("every session is busy")?;
         self.select(i);
-        if goes_on.is_none() && self.on().pos - keeps[i] >= WORTH {
+        if goes_on.is_none() && self.on().pos - keeps[i] >= SMALL {
             self.park(keeps[i])?;
         }
         if keeps[i] == at {
@@ -217,7 +221,7 @@ impl Engine {
 
     /// Copies the current conversation to host memory, if it is worth it; it can still go `back_to(at)`.
     fn park(&mut self, at: usize) -> Result<()> {
-        if self.on().pos < WORTH {
+        if self.on().pos < SMALL {
             return Ok(());
         }
         self.save_keeping(at)?;

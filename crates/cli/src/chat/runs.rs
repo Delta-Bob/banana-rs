@@ -188,13 +188,14 @@ impl Tree {
     }
 }
 
-/// Grows all trees from one budget, always by the likeliest token of any, to the size that gives the most tokens for its time.
-fn grow(e: &engine::muse::Engine, runs: &[&mut Run], trees: &mut [Tree]) {
+/// Grows all trees from one budget, up to `room` tokens, always by the likeliest token of any, to the size that gives the most
+/// tokens for its time.
+fn grow(e: &engine::muse::Engine, runs: &[&mut Run], trees: &mut [Tree], room: usize) {
     trees.par_iter_mut().zip(runs).for_each(|(t, r)| t.expand(e, r, 1.0));
     let mut gain = trees.len() as f32;
     let mut best = (0.0, Vec::new());
     for rows in trees.len().. {
-        let next = trees.iter().enumerate().filter_map(|(k, t)| t.best().map(|(p, i)| (p, i, k))).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|_| rows < ROWS);
+        let next = trees.iter().enumerate().filter_map(|(k, t)| t.best().map(|(p, i)| (p, i, k))).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|_| rows < room);
         // the weights' time goes by 16 rows
         if rows % 16 == 0 || next.is_none() {
             let sizes: Vec<_> = runs.iter().zip(trees.iter()).map(|(r, t)| (r.session, t.toks.len())).collect();
@@ -318,31 +319,35 @@ impl Model {
         r.after = None;
     }
 
-    /// Runs the next chunk of a prompt.
-    pub fn prefill(&mut self, r: &mut Run) -> Result<()> {
+    /// Where a step of up to `room` tokens takes each of the prompts `runs`: as far as it can, the first one first.
+    fn reach(&mut self, runs: &mut [&mut Run], mut room: usize) -> Result<Vec<usize>> {
         let e = self.muse();
-        e.select(r.session);
-        if r.after.take().is_some() {
-            r.at = e.catch_up(&r.p.ids)?;
-            if r.generated == 0 {
-                r.cached = Some(r.at);
+        runs.iter_mut().map(|r| {
+            if room > 0 && r.after.take().is_some() {
+                e.select(r.session);
+                r.at = e.catch_up(&r.p.ids)?;
+                if r.generated == 0 {
+                    r.cached = Some(r.at);
+                }
             }
-            if r.left() == 0 {
-                return Ok(());
-            }
-        }
-        let end = r.shared.iter().copied().filter(|&s| s > r.at).chain([r.p.ids.len() - 1, r.at + e.chunk]).min().unwrap();
-        e.prefill_chunk(&r.p.ids[r.at..end])?;
-        r.at = end;
-        if r.shared.contains(&end) || r.left() == 0 {
-            e.save()?;
-        }
-        Ok(())
+            let end = r.shared.iter().copied().filter(|&s| s > r.at).chain([r.p.ids.len() - 1, r.at + room]).min().unwrap();
+            room -= end - r.at;
+            Ok(end)
+        }).collect()
     }
 
-    /// One step of all `runs`, their prompts in: some tokens each. `out` gets the events of the run at an index, false: its
-    /// client is gone. Returns those that are done.
-    pub fn round(&mut self, runs: &mut [&mut Run], out: &mut dyn FnMut(usize, Ev) -> bool) -> Result<Vec<(usize, Done)>> {
+    /// One step: a chunk of the `prompts`, the first one's first, and some tokens for each of `runs`, whose prompts are in, if
+    /// there is room for them. `out` gets the events of the run at an index, false: its client is gone. Returns those that are done.
+    pub fn round(&mut self, prompts: &mut [&mut Run], runs: &mut [&mut Run], out: &mut dyn FnMut(usize, Ev) -> bool) -> Result<Vec<(usize, Done)>> {
+        let chunk = self.muse().chunk;
+        let ends = self.reach(prompts, if runs.is_empty() { chunk } else { chunk - ROWS })?;
+        let read: usize = prompts.iter().zip(&ends).map(|(r, end)| end - r.at).sum();
+        if read + runs.len() == 0 {
+            return Ok(Vec::new()); // the cache had the rest of the prompts
+        }
+        // more than `ROWS` cost what the next 256 do: the others get what is left of those
+        let room = if read + runs.len() <= ROWS { ROWS - read } else { ROWS.min(read.next_multiple_of(256) - read) };
+        let runs = if room < runs.len() { &mut [] } else { runs };
         let (spec, eos) = (self.spec, self.eos.clone());
         for (i, r) in runs.iter_mut().enumerate().filter(|(_, r)| r.prompt_ms == 0.0) {
             r.prompt_ms = r.start.elapsed().as_secs_f64() * 1e3;
@@ -351,17 +356,19 @@ impl Model {
         }
         let e = self.muse();
         e.exact = runs.len() == 1;
+        let prompts: Vec<_> = prompts.iter_mut().zip(ends).filter(|(r, end)| *end > r.at).collect();
         let mut trees: Vec<Tree> = runs.iter().map(|r| { e.select(r.session); Tree::new(r, e.room()) }).collect();
-        e.stage(&runs.iter().map(|r| r.session).collect::<Vec<_>>())?;
-        if spec {
+        e.stage(&prompts.iter().map(|(r, _)| r.session).chain(runs.iter().map(|r| r.session)).collect::<Vec<_>>())?;
+        if spec && !runs.is_empty() {
             let lasts: Vec<_> = runs.iter().zip(&trees).filter(|(_, t)| t.copy.is_empty() && t.max > 1).map(|(r, _)| (r.session, r.last)).collect();
             if !lasts.is_empty() {
                 e.draft_all(&lasts)?;
             }
-            grow(e, runs, &mut trees);
+            grow(e, runs, &mut trees, room);
         }
         let parts: Vec<Part> = runs.iter().zip(&trees).map(|(r, t)| t.part(r.session)).collect();
-        e.verify_all(&parts)?;
+        let pieces: Vec<Part> = prompts.iter().map(|(r, end)| Part { session: r.session, toks: &r.p.ids[r.at..*end], parents: muse::CHAIN }).collect();
+        e.verify_with(&pieces, &parts)?;
         // every token is sampled from the model's own distribution; the trees only decide how far a round gets
         let ee = &*e;
         let news: Vec<(usize, Vec<u32>)> = runs.par_iter_mut().zip(&trees).map(|(r, t)| {
@@ -375,6 +382,14 @@ impl Model {
                 }
             }
         }).collect();
+        for (r, end) in prompts {
+            let n = end - std::mem::replace(&mut r.at, end);
+            let e = self.muse();
+            e.select(r.session);
+            if r.shared.contains(&end) || r.left() == 0 || e.snap_due(n) {
+                e.save()?;
+            }
+        }
         let mut done = Vec::new();
         for (i, (r, (node, new))) in runs.iter_mut().zip(news).enumerate() {
             self.muse().select(r.session);

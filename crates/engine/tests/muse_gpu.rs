@@ -13,6 +13,12 @@ fn top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
     v
 }
 
+/// How far int8 rounding may take the logits after tokens without meaning: a half-size cache also rounds more, and takes in
+/// positions at other times when steps are of other sizes.
+fn loose(r: f64) -> f64 {
+    if std::env::var("MUSE_KV").is_ok_and(|k| k == "q2r") { 2.0 * r } else { r }
+}
+
 #[test]
 fn muse_default_prefill_decode() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
@@ -73,7 +79,7 @@ fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
     let rel = (n / d.max(1e-30)).sqrt();
     eprintln!("logits rel {rel:.3e}; gpu top {:?}; cpu top {:?}", top(&gl, 5), top(&cl, 5));
     // the int8 GEMMs alone differ by 3 to 6e-2 (muse-gate judges the quality)
-    let tol = if kv == "q4r" { 2e-1 } else { 8e-2 };
+    let tol = if matches!(kv.as_str(), "q4r" | "q2r") { 2e-1 } else { 8e-2 };
     assert!(rel < tol, "logits relative error {rel:.3e} exceeds {tol} for {kv}");
     Ok(())
 }
@@ -434,7 +440,7 @@ fn muse_decode_matches_prefill() -> anyhow::Result<()> {
         let rel = (num / den).sqrt();
         eprintln!("verify row {i}: rel {rel:.3e}");
         // bit-identical inside the 2048 window; past it the keys are grouped differently, which int8 rounding amplifies
-        assert!(rel < if n + 32 < 2048 { 1e-6 } else { 2e-1 }, "verify row {i} is off by {rel:.3e}");
+        assert!(rel < if n + 32 < 2048 { 1e-6 } else { loose(2e-1) }, "verify row {i} is off by {rel:.3e}");
     }
     Ok(())
 }
@@ -477,8 +483,8 @@ fn muse_tree_matches_steps() -> anyhow::Result<()> {
         e.verify(half)?;
         let off: Vec<f64> = (0..16).map(|i| rel(&all[16 * c + i], e.row(i))).collect();
         eprintln!("32 tokens to 16: {off:.3?}");
-        assert!(off.iter().all(|&r| r < 0.15));
-        if c == 1 { assert!(rel(&on, e.row(5)) < 0.15); }
+        assert!(off.iter().all(|&r| r < loose(0.15)));
+        if c == 1 { assert!(rel(&on, e.row(5)) < loose(0.15)); }
     }
     e.rewind(32);
     let mut want: Vec<Vec<f32>> = way.iter().map(|&i| e.step(tok(n + 1000 + 91 * i))).collect::<Result<_, _>>()?;
@@ -503,7 +509,8 @@ fn muse_tree_matches_steps() -> anyhow::Result<()> {
     }
     // only by rounding: attention quantizes a tile of 64 keys alike, whether or not a token sees them all
     let off: Vec<f64> = runs[0].0.iter().zip(&runs[1].0).map(|(a, b)| rel(a, b)).collect();
-    assert!(off.iter().all(|&r| r < 0.15), "logits depend on tokens off the path: {off:.3?}");
+    eprintln!("off the path: {off:.3?}");
+    assert!(off.iter().all(|&r| r < loose(0.15)), "logits depend on tokens off the path: {off:.3?}");
     for (i, (a, b)) in runs[0].1.chunks(32).zip(runs[1].1.chunks(32)).enumerate() {
         let same = a[..16].iter().filter(|id| b[..16].contains(id)).count();
         assert!(same >= 13, "drafts depend on tokens off the path: {same} of 16 at {i}");
@@ -615,7 +622,7 @@ fn muse_sessions() -> anyhow::Result<()> {
     let Ok(n) = std::env::var("MUSE_SESSIONS") else { return Ok(()) };
     let n: usize = n.parse()?;
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_sessions(&path, n + 256, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4, 4 * (n + 256))?;
+    let mut e = engine::muse::Engine::load_sessions(&path, n + 1024, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4, 4 * (n + 1024))?;
     let toks = |s: usize, n: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * [37, 53, 71, 91][s] + s) % 10_000) as u32).collect() };
     for s in 0..4 {
         // the later ones make the first ones move
@@ -666,6 +673,51 @@ fn muse_sessions() -> anyhow::Result<()> {
             check(&got, want, &format!("session {s} round {r}"));
             e.accept(if r == 0 { 7 } else { 5 })?;
         }
+    }
+    // pieces of two prompts in the same step as two sessions' trees: all as if alone
+    let near = |a: &[f32], b: &[f32], what: &str| {
+        let (num, den) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+        let rel = (num / den).sqrt();
+        eprintln!("{what}: rel {rel:.2e}");
+        rel
+    };
+    let prompts = [toks(2, 700), toks(3, 170)];
+    let mut want = Vec::new();
+    for s in 0..4 {
+        e.select(s);
+        e.save()?;
+        if s < 2 {
+            e.verify_tree(&steps[s], &parents)?;
+            want.push(rows(&mut e));
+            e.accept(0)?;
+        } else {
+            e.prefill(&prompts[s - 2])?;
+            want.push(vec![e.step(7)?]);
+        }
+        e.restore()?;
+    }
+    let part = |session: usize, toks, parents| Part { session, toks, parents };
+    // more than 32 rows only add up in another order: how much that alone does
+    let long: Vec<Vec<u32>> = (2..4).map(|s| toks(s, 32)).collect();
+    let mut noise = 0f64;
+    e.verify_all(&[part(2, &long[0][..], engine::muse::CHAIN), part(0, &steps[0][..], Tree::new(&parents)), part(1, &steps[1][..], Tree::new(&parents))])?;
+    for s in 0..3 {
+        e.select(s);
+        if s < 2 {
+            rows(&mut e).iter().zip(&want[s]).enumerate().for_each(|(i, (a, b))| noise = noise.max(near(a, b, &format!("order only, session {s} row {i}"))));
+        }
+        e.accept(0)?;
+        e.restore()?;
+    }
+    e.verify_with(&[part(2, &prompts[0][..], engine::muse::CHAIN), part(3, &prompts[1][..], engine::muse::CHAIN)], &[0, 1].map(|s| part(s, &steps[s][..], Tree::new(&parents))))?;
+    for s in 0..2 {
+        e.select(s);
+        rows(&mut e).iter().zip(&want[s]).enumerate().for_each(|(i, (a, b))| assert!(near(a, b, &format!("beside prompts, session {s} row {i}")) < 2.0 * noise));
+        e.accept(0)?;
+    }
+    for s in 2..4 {
+        e.select(s);
+        assert!(near(&e.step(7)?, &want[s][0], &format!("after a shared step, prompt {s}")) < noise);
     }
     // sessions that share a prefix, some of it in the same memory: they score alike, and go on without disturbing the others
     for s in 1..4 {

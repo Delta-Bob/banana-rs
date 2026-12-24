@@ -212,7 +212,7 @@ impl Engine {
             let mut block = [d.mask; BLOCK];
             block[0] = last;
             self.prepare_embed_rows(&block, k * BLOCK)?;
-            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, kept: 0, parents: CHAIN, exact: false });
+            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, kept: 0, parents: CHAIN, exact: false, few: true });
         }
         let s = &self.s;
         let a8 = (s.a8, s.as8);

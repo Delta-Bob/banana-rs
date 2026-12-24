@@ -527,41 +527,42 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
             pending.insert(0, (reply, run));
         }
         let t = Instant::now();
-        // prompts first: rounds pay with many sessions. Only a long prompt shares the time with those that already decode.
-        // Next is the one that would be read first had each started when it came: short ones pass a long one, but not forever
-        let prompt = (0..active.len()).filter(|&i| active[i].1.left() > 0 && !active[i].1.waits(active.iter().map(|a| &a.1))).min_by_key(|&i| active[i].0.at + active[i].1.reads());
+        // prompts first: rounds pay with many sessions. Only a long prompt shares the time with those that already decode, beyond
+        // what they get in its steps. Next is the prompt that would be read first had each started when it came: short ones
+        // pass a long one, but not forever
         let decoding = active.iter().any(|(_, r)| r.left() == 0);
-        if let Some(i) = prompt.filter(|_| !decoding || owed.is_zero()) {
-            let (reply, run) = &mut active[i];
-            let long = run.left() > LONG;
-            let r = m.prefill(run);
-            if long && decoding {
-                owed = t.elapsed();
+        let waits: Vec<bool> = active.iter().map(|(_, r)| r.waits(active.iter().map(|a| &a.1))).collect();
+        let (mut at, mut outs, mut runs, mut prompts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, (reply, run)) in active.iter_mut().enumerate() {
+            if run.left() == 0 {
+                at.push(i);
+                outs.push(&mut reply.out);
+                runs.push(run);
+            } else if !waits[i] && (!decoding || owed.is_zero()) {
+                prompts.push((reply.at + run.reads(), run));
             }
-            if r.is_err() || !run.alive(&mut |ev| reply.out.ev(ev)) {
-                let (reply, run) = active.remove(i);
-                reply.finish(r.map(|_| run.stopped()));
-            }
-            continue;
         }
-        let (mut at, mut outs, mut runs) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, (reply, run)) in active.iter_mut().enumerate().filter(|(_, (_, r))| r.left() == 0) {
-            at.push(i);
-            outs.push(&mut reply.out);
-            runs.push(run);
-        }
-        match m.round(&mut runs, &mut |i, ev| outs[i].ev(ev)) {
+        prompts.sort_by_key(|p| p.0);
+        let mut prompts: Vec<_> = prompts.into_iter().map(|p| p.1).collect();
+        let long = decoding && prompts.first().is_some_and(|r| r.left() > LONG);
+        match m.round(&mut prompts, &mut runs, &mut |i, ev| outs[i].ev(ev)) {
             Ok(done) => for (i, d) in done.into_iter().rev() {
                 active.remove(at[i]).0.finish(Ok(d));
             },
             // the engine's state is unknown: none of them can go on
-            Err(e) => for i in at.into_iter().rev() {
-                active.remove(i).0.finish(Err(anyhow::anyhow!("{e:#}")));
+            Err(e) => for (reply, _) in active.drain(..) {
+                reply.finish(Err(anyhow::anyhow!("{e:#}")));
             },
         }
-        owed = owed.saturating_sub(t.elapsed());
-        // a prompt that waits also needs signs of life
-        active.iter_mut().filter(|(_, r)| r.left() > 0).for_each(|(reply, r)| { r.alive(&mut |ev| reply.out.ev(ev)); });
+        owed = if long { t.elapsed() } else { owed.saturating_sub(t.elapsed()) };
+        // prompts also need signs of life
+        for i in (0..active.len()).rev() {
+            let (reply, run) = &mut active[i];
+            if run.left() > 0 && !run.alive(&mut |ev| reply.out.ev(ev)) {
+                let (reply, run) = active.remove(i);
+                reply.finish(Ok(run.stopped()));
+            }
+        }
     }
 }
 
