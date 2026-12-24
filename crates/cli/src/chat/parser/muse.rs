@@ -210,7 +210,7 @@ mod tests {
     }
     fn ev_detail(ev: Ev) -> (String, String) {
         match ev {
-            Ev::Start { .. } | Ev::Wait => ("start".into(), String::new()),
+            Ev::Start { .. } | Ev::Wait | Ev::Progress(_) => ("start".into(), String::new()),
             Ev::Think(s) => ("think".into(), s),
             Ev::Text(s) => ("text".into(), s),
             Ev::Tool { name, args } => ("tool".into(), format!("{name}:{args}")),

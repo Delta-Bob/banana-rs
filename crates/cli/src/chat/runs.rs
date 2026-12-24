@@ -1,7 +1,7 @@
 //! Muse's generations, several at once: each `Run` has a session of the engine, prompts go in a chunk at a time, and a
 //! `round` drafts, verifies and samples for all of them together. The rounds' cost is mostly reading the weights once.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use engine::muse::draft::BLOCK;
@@ -12,7 +12,11 @@ use super::parser::Parser;
 use super::prompt::Prompt;
 use super::sampling::{dice, initial_seed, sample_capped};
 use super::{Done, Engine, Ev, Finish, Gen, Model, Sampling};
+use crate::log::Doing;
 use crate::repeats::Repeats;
+
+/// Prompt tokens read in a second, roughly.
+const SPEED: f64 = 1500.0;
 
 pub struct Run {
     pub id: usize,
@@ -35,7 +39,8 @@ pub struct Run {
     /// The last token, which the next round runs first.
     last: u32,
     max: usize,
-    generated: usize,
+    pub generated: usize,
+    /// When it got its first session.
     start: Instant,
     prompt_ms: f64,
     first: Instant,
@@ -48,9 +53,23 @@ impl Run {
         self.p.ids.len() - 1 - self.at
     }
 
+    /// About how long its prompt takes to read, but for what the cache had.
+    pub fn reads(&self) -> Duration {
+        Duration::from_secs_f64((self.prompt - self.cached.unwrap_or(0)) as f64 / SPEED)
+    }
+
     /// Whether its prompt should wait for one of `runs`.
     pub fn waits<'a>(&self, mut runs: impl Iterator<Item = &'a Run>) -> bool {
         self.after.is_some_and(|(id, to)| runs.any(|r| r.id == id && r.at < to))
+    }
+
+    /// What it is at, among `runs`.
+    pub fn doing<'a>(&self, runs: impl Iterator<Item = &'a Run>) -> Doing {
+        match self.left() {
+            _ if self.waits(runs) => Doing::Waiting("for another request that reads the same"),
+            0 => Doing::Writing { context: self.prompt + self.generated, tokens: self.generated, time: self.first.elapsed() },
+            left => Doing::Reading { at: self.at, of: self.at + left },
+        }
     }
 
     fn done(&self, finish: Finish) -> Done {
@@ -60,7 +79,7 @@ impl Run {
 
     /// It ends here because its client is gone.
     pub fn stopped(&self) -> Done {
-        self.done(Finish::Stop)
+        self.done(Finish::Gone)
     }
 
     /// Now and then a sign of life; false: the client is gone.
@@ -217,6 +236,11 @@ impl Model {
         Ok(n == 0 || self.runs() && (n < self.muse().sessions() || self.muse().add_session()?))
     }
 
+    /// Tokens in the context pool, of how many.
+    pub fn context(&mut self) -> (usize, usize) {
+        match &self.e { Engine::Muse(e, _) => (e.held(), e.pool()), Engine::Qwen4(e, _) => (self.ctx - e.room(), self.ctx) }
+    }
+
     /// Begins a generation: `seat` comes next.
     pub fn start(&mut self, g: &Gen, id: usize) -> Result<Run> {
         let start = Instant::now();
@@ -265,7 +289,9 @@ impl Model {
         }
         let at = self.place_prompt(&r.p, busy)?;
         (r.session, r.at) = (self.muse().current(), at);
-        r.cached.get_or_insert(at);
+        if r.cached.is_none() {
+            (r.cached, r.start) = (Some(at), Instant::now());
+        }
         r.after = coming.filter(|c| c.0 >= at + WORTH).map(|(to, i)| {
             runs[i].shared.push(to);
             (runs[i].id, to)
@@ -365,7 +391,7 @@ impl Model {
                 } else if let Some(f) = r.parser.push(&self.tok, t, out) {
                     Some(f)
                 } else if !r.parser.alive() {
-                    Some(Finish::Stop)
+                    Some(Finish::Gone)
                 } else if r.generated >= r.max || room == 0 {
                     r.parser.end(out);
                     Some(Finish::Length)
@@ -377,7 +403,7 @@ impl Model {
                 }
             }
             if finish.is_none() && !r.alive(out) {
-                finish = Some(Finish::Stop);
+                finish = Some(Finish::Gone);
             }
             done.extend(finish.map(|f| (i, r.done(f))));
         }

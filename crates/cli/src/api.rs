@@ -245,7 +245,7 @@ impl Out {
     pub fn ev(&mut self, ev: Ev) -> bool {
         let streaming = self.w.is_some();
         match ev {
-            Ev::Wait => self.ping(),
+            Ev::Wait | Ev::Progress(_) => self.ping(),
             Ev::Start { prompt, cached } => {
                 (self.prompt, self.cached) = (prompt, cached);
                 if !streaming {
@@ -311,12 +311,12 @@ impl Out {
         let timings = json!({"cache_n": d.cached, "prompt_n": d.prompt - d.cached, "prompt_ms": d.prompt_ms, "predicted_n": n_gen, "predicted_ms": d.gen_ms,
             "prompt_per_second": (d.prompt - d.cached) as f64 * 1e3 / d.prompt_ms.max(1e-9), "predicted_per_second": n_gen as f64 * 1e3 / d.gen_ms.max(1e-9)});
         let oa_finish = match d.finish {
-            Finish::Stop | Finish::StopSeq(_) => "stop",
+            Finish::Stop | Finish::StopSeq(_) | Finish::Gone => "stop",
             Finish::Length => "length",
             Finish::Tools => "tool_calls",
         };
         let (an_finish, stop_seq) = match &d.finish {
-            Finish::Stop => ("end_turn", Value::Null),
+            Finish::Stop | Finish::Gone => ("end_turn", Value::Null),
             Finish::Length => ("max_tokens", Value::Null),
             Finish::Tools => ("tool_use", Value::Null),
             Finish::StopSeq(s) => ("stop_sequence", Value::from(s.as_str())),

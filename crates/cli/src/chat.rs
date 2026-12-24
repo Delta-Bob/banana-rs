@@ -1,13 +1,13 @@
 //! One model behind the server: prompt building (chat template, images), the prompt cache, sampling with MTP
 //! drafts, and parsing the output into reasoning, text and tool calls.
 
-use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::log::Doing;
 use crate::speculate::Lookahead;
 
 mod parser;
@@ -55,6 +55,8 @@ pub const TOO_LONG: &str = "prompt is too long";
 pub enum Ev {
     /// still working, with nothing to show yet (now and then)
     Wait,
+    /// the same, and what it is at (Qwen4 only: Muse's `Run`s are asked)
+    Progress(Doing),
     /// the prompt is in: its token count, of which `cached` came from the prompt cache
     Start { prompt: usize, cached: usize },
     Think(String),
@@ -68,6 +70,8 @@ pub enum Finish {
     Length,
     Tools,
     StopSeq(String),
+    /// The client is.
+    Gone,
 }
 
 pub struct Done {
@@ -215,18 +219,8 @@ impl Model {
         let prompt::Prompt { ids, thinking, .. } = p;
         let n = ids.len();
         if from < n - 1 {
-            // progress on one line that rewrites itself, on a terminal only
-            let (t, total, tty) = (Instant::now(), n - from, std::io::stderr().is_terminal());
-            self.e.prefill_with(&ids[from..n - 1], &mut |done| {
-                let s = t.elapsed().as_secs_f64();
-                if tty {
-                    eprint!("\r\x1b[K    prefill {}/{total} tokens, {s:.1} s, {:.0} tok/s", done + 1, done as f64 / s.max(1e-9));
-                }
-                out(Ev::Wait);
-            })?;
-            if tty {
-                eprint!("\r\x1b[K");
-            }
+            out(Ev::Progress(Doing::Reading { at: from, of: n }));
+            self.e.prefill_with(&ids[from..n - 1], &mut |done| { out(Ev::Progress(Doing::Reading { at: from + done, of: n })); })?;
         }
         self.e.save()?;
         if self.spec && let Engine::Qwen4(e, _) = &mut self.e {
@@ -238,7 +232,7 @@ impl Model {
         let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if !out(Ev::Start { prompt: n, cached: from }) {
-            return Ok(Done { finish: Finish::Stop, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
+            return Ok(Done { finish: Finish::Gone, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
         }
 
         let t1 = Instant::now();
@@ -257,9 +251,9 @@ impl Model {
         let mut beat = Instant::now();
         let finish = 'run: loop {
             // a tool call is only sent once complete
-            if beat.elapsed().as_secs() >= 2 {
-                if !out(Ev::Wait) {
-                    break Finish::Stop;
+            if beat.elapsed().as_millis() >= 250 {
+                if !out(Ev::Progress(Doing::Writing { context: n + generated, tokens: generated, time: t1.elapsed() })) {
+                    break Finish::Gone;
                 }
                 beat = Instant::now();
             }
@@ -270,7 +264,7 @@ impl Model {
                 }
                 match p.push(&self.tok, t, out) {
                     Some(f) => break 'run f,
-                    None if !p.alive() => break 'run Finish::Stop,
+                    None if !p.alive() => break 'run Finish::Gone,
                     None => {}
                 }
                 if generated >= max || self.e.room() == 0 {

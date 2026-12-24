@@ -48,6 +48,15 @@ cargo build --release
 ./target/release/banana serve -m muse:Q4_K
 ```
 
+in a terminal it shows what every request is doing, below a line for each finished one. it looks the same with one agent or many:
+```
+19:58:21  #12    tools  context  105k,  99% cached | wrote   612 at  84 tok/s |       7.7 s  84 messages, 14 tools, reasoning high
+  #13    writing    312 tokens,  78 tok/s, context 104k
+  #14    reading  62.0k of 98.0k tokens, 63%
+  1 writing, 1 reading | 78 tok/s | context 166k of 1.05M, 15%
+```
+the word after the number is how it ended: `done`, `tools` (it called some), `cut` (at its token limit), `gone` (the client left) or `error`.
+
 ## Other cli options:
 
 | flag | default | what it does |
@@ -55,7 +64,7 @@ cargo build --release
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | context in tokens. for muse a pool that all conversations share, each up to 262144 |
 | `--parallel <n>` | `8` | the most conversations muse decodes at the same time, up to 16 |
-| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or, for Qwen4, `q2r` (half the size of `q4r`) |
+| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |

@@ -4,6 +4,7 @@
 mod api;
 mod chat;
 mod http;
+mod log;
 mod repeats;
 mod speculate;
 mod hub;
@@ -12,6 +13,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 
 use api::{Api, Out};
 use http::Request;
+use log::{Doing, Now};
 
 #[derive(Parser)]
 #[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
@@ -149,7 +152,7 @@ impl Router {
     fn select(&mut self, b: &'static hub::Build) -> Result<()> {
         let path = b.cached(self.s.vision).ok_or_else(|| anyhow::anyhow!("{} is not downloaded (`banana serve -m {}` downloads it)", b.name, b.name))?;
         if self.m.is_some() {
-            eprintln!("banana: switching to {}", b.name);
+            log::line(&format!("switching to {}", b.name));
         }
         self.m = None; // frees its VRAM and pinned memory before the next loads
         (self.path, self.build) = (path, Some(b));
@@ -167,10 +170,11 @@ impl Router {
     fn load(&self) -> Result<chat::Model> {
         let (s, path) = (&self.s, &self.path);
         let mmproj = find_beside(path, "mmproj").filter(|_| s.vision);
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let g = model::gguf::Gguf::open(path)?;
         let arch = g.str("general.architecture")?;
         let fallback: String = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf").to_string();
+        log::clear();
         eprintln!("banana: loading {}", self.build.map_or(fallback.as_str(), |b| b.name));
         eprintln!("  file      {}", path.display());
         eprintln!("  vision    {}", mmproj.as_ref().map_or(if s.vision { "off (no mmproj found)".into() } else { "off (--vision-off)".into() }, |p| p.display().to_string()));
@@ -313,9 +317,10 @@ impl Endpoint {
 }
 
 struct Job {
+    /// When it came.
+    at: Instant,
     connection: Connection,
     endpoint: Endpoint,
-    path: String,
     body: Value,
 }
 
@@ -381,9 +386,8 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
         ("GET", "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
         ("POST", path) => {
             let Some(endpoint) = Endpoint::post(path) else { return not_found(req) };
-            let path = path.to_string();
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
-                eprintln!("400 {path}: the body is not JSON");
+                log::line(&format!("{} {}: the body is not JSON", log::red("400"), req.path));
                 return reply(req, 400, &json!({"error": {"message": "the body is not JSON", "type": "invalid_request_error"}}));
             };
             let connection = if body["stream"] == true && endpoint != Endpoint::CountTokens {
@@ -392,7 +396,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
             } else {
                 Connection::Buffered(req)
             };
-            let _ = tx.send(Job { connection, endpoint, path, body });
+            let _ = tx.send(Job { at: Instant::now(), connection, endpoint, body });
         }
         _ => not_found(req),
     }));
@@ -404,7 +408,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
 struct Queue {
     rx: mpsc::Receiver<Job>,
     jobs: VecDeque<Job>,
-    beat: std::time::Instant,
+    beat: Instant,
 }
 
 impl Queue {
@@ -412,7 +416,7 @@ impl Queue {
     fn tend(&mut self) {
         self.jobs.extend(self.rx.try_iter());
         if self.beat.elapsed().as_secs() >= 2 {
-            self.beat = std::time::Instant::now();
+            self.beat = Instant::now();
             self.jobs.retain_mut(|j| match &mut j.connection {
                 Connection::Stream(w) => api::ping(w),
                 Connection::Buffered(_) => true,
@@ -424,14 +428,24 @@ impl Queue {
 /// Serves the jobs: Qwen4 one after the other, Muse as many at once as it has room for.
 fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()> {
     let mut id = 0;
-    let mut waiting = Queue { rx, jobs: VecDeque::new(), beat: std::time::Instant::now() };
+    let mut waiting = Queue { rx, jobs: VecDeque::new(), beat: Instant::now() };
     let mut active: Vec<(JobReply, chat::Run)> = Vec::new();
     // those that wait for room: paused ones, then a new one
     let mut pending: Vec<(JobReply, chat::Run)> = Vec::new();
     // time that decoding is owed for a long prompt's chunks
-    let mut owed = std::time::Duration::ZERO;
+    let mut owed = Duration::ZERO;
     loop {
-        if active.is_empty() && pending.is_empty() && waiting.jobs.is_empty() {
+        let idle = active.is_empty() && pending.is_empty() && waiting.jobs.is_empty();
+        if let Some(m) = &mut router.m {
+            log::status(idle, || Now {
+                rows: active.iter().map(|(_, r)| (r.id, r.doing(active.iter().map(|a| &a.1))))
+                    .chain(pending.iter().map(|(_, r)| (r.id, Doing::Waiting("for room in the context pool")))).collect(),
+                written: active.iter().chain(&pending).map(|(_, r)| r.generated).sum(),
+                queued: waiting.jobs.len(),
+                context: m.context(),
+            });
+        }
+        if idle {
             match waiting.rx.recv() {
                 Ok(job) => waiting.jobs.push_back(job),
                 Err(_) => return Ok(()),
@@ -463,8 +477,18 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                 };
                 let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
                 if !m.runs() {
+                    let mut beat = Instant::now();
+                    let of = m.ctx;
                     let result = m.generate(&g, &mut |ev| {
                         waiting.tend();
+                        if let chat::Ev::Progress(doing) = ev {
+                            let (context, written) = match doing { Doing::Writing { context, tokens, .. } => (context, tokens), Doing::Reading { at, .. } => (at, 0), Doing::Waiting(_) => (0, 0) };
+                            log::status(false, || Now { rows: vec![(id, doing)], written, queued: waiting.jobs.len(), context: (context, of) });
+                            if beat.elapsed().as_secs() < 2 {
+                                return true;
+                            }
+                            beat = Instant::now();
+                        }
                         reply.out.ev(ev)
                     });
                     reply.finish(result);
@@ -499,13 +523,13 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
             let i = (0..active.len()).max_by_key(|&i| active[i].1.id).unwrap();
             let (reply, mut run) = active.remove(i);
             m.pause(&mut run);
-            eprintln!("#{} waits: the context pool is full", run.id);
+            log::line(&request(run.id, &log::yellow("paused"), "the context pool is full"));
             pending.insert(0, (reply, run));
         }
-        let t = std::time::Instant::now();
-        // prompts first, the shortest one before the others: rounds pay with many sessions. Only a long prompt shares the
-        // time with those that already decode
-        let prompt = (0..active.len()).filter(|&i| active[i].1.left() > 0 && !active[i].1.waits(active.iter().map(|a| &a.1))).min_by_key(|&i| active[i].1.left());
+        let t = Instant::now();
+        // prompts first: rounds pay with many sessions. Only a long prompt shares the time with those that already decode.
+        // Next is the one that would be read first had each started when it came: short ones pass a long one, but not forever
+        let prompt = (0..active.len()).filter(|&i| active[i].1.left() > 0 && !active[i].1.waits(active.iter().map(|a| &a.1))).min_by_key(|&i| active[i].0.at + active[i].1.reads());
         let decoding = active.iter().any(|(_, r)| r.left() == 0);
         if let Some(i) = prompt.filter(|_| !decoding || owed.is_zero()) {
             let (reply, run) = &mut active[i];
@@ -549,77 +573,99 @@ fn runs(active: &mut [(JobReply, chat::Run)]) -> Vec<&mut chat::Run> {
 const LONG: usize = 8192;
 
 fn not_found(req: Request) {
-    eprintln!("404 {} {}", req.method, req.path);
+    log::line(&format!("{} {} {}", log::red("404"), req.method, req.path));
     let message = format!("no endpoint {}", req.path);
     reply(req, 404, &json!({"error": {"message": message, "type": "not_found_error"}}));
 }
 
 /// Fails a request that no model could take.
-fn reject(id: usize, Job { connection, endpoint, path, body }: Job, e: &anyhow::Error) {
+fn reject(id: usize, Job { connection, endpoint, body, .. }: Job, e: &anyhow::Error) {
     let api = endpoint.api();
-    eprintln!("#{id} {path}: error: {e}");
+    log::line(&request(id, &log::red("error"), &e.to_string()));
     let (req, out) = connection.reply_to(api, body["model"].as_str().unwrap_or(""), &body);
     fail(api, req, out, &e.to_string());
+}
+
+/// A line of the log about request `id`; `what` became of it, in up to 6 letters.
+fn request(id: usize, what: &str, more: &str) -> String {
+    // styles take no room
+    let letters = what.split_once('m').filter(|_| what.starts_with('\x1b')).map_or(what.len(), |(_, s)| s.len() - 4);
+    format!("{:<6} {what}{:pad$} {more}", format!("#{id}"), "", pad = 6usize.saturating_sub(letters))
+}
+
+fn outcome(f: &chat::Finish) -> String {
+    match f {
+        chat::Finish::Stop | chat::Finish::StopSeq(_) => "done".into(),
+        chat::Finish::Tools => "tools".into(),
+        chat::Finish::Length => log::yellow("cut"), // at its limit, or the context's
+        chat::Finish::Gone => log::yellow("gone"),
+    }
+}
+
+/// A finished request that took `all` seconds: what it had in the context, what it wrote, and what it spent its time on.
+fn summary(d: &chat::Done, all: f64) -> String {
+    let (read, wrote) = (d.prompt_ms / 1e3, d.gen_ms / 1e3);
+    let mut s = format!("context {:>5}, {:>3}% cached | wrote {:>5} at {:>3.0} tok/s | {:>11}",
+        log::count(d.prompt + d.generated), 100 * d.cached / d.prompt.max(1), log::count(d.generated), d.generated as f64 / wrote.max(1e-3), log::time(all));
+    // of a client that left before it wrote, that is not known
+    if read > 0.0 {
+        let wait = all - read - wrote;
+        let parts = [(wait, "waiting".into()), (read, format!("reading {}", log::count(d.prompt - d.cached))), (wrote, "writing".into())];
+        let parts: Vec<String> = parts.iter().filter(|p| p.0 >= 1.0).map(|(t, w): &(f64, String)| format!("{} {w}", log::time(*t))).collect();
+        if parts.len() > 1 {
+            s += &format!(": {}", parts.join(", "));
+        }
+    }
+    s
 }
 
 struct JobReply {
     api: Api,
     id: usize,
+    /// When it came, and what the log says about what it asks for.
+    at: Instant,
+    about: String,
     req: Option<Request>,
     out: Out,
 }
 
 impl JobReply {
     fn finish(self, result: Result<chat::Done>) {
-        let Self { api, id, req, out } = self;
+        let Self { api, id, at, about, req, out } = self;
         match result {
             Ok(d) => {
-                let finish = match &d.finish {
-                    chat::Finish::Stop => "stop".into(),
-                    chat::Finish::Length => "length".into(),
-                    chat::Finish::Tools => "tool calls".into(),
-                    chat::Finish::StopSeq(s) => format!("stop sequence {s:?}"),
-                };
-                let new = d.prompt - d.cached;
-                eprintln!(
-                    "#{id} done ({finish}): prompt {} tokens, {} cached, {new} in {:.2} s ({:.0} tok/s) | {} generated in {:.2} s ({:.1} tok/s)",
-                    d.prompt, d.cached, d.prompt_ms / 1e3, new as f64 * 1e3 / d.prompt_ms.max(1e-9),
-                    d.generated, d.gen_ms / 1e3, d.generated as f64 * 1e3 / d.gen_ms.max(1e-9)
-                );
+                log::finished(d.generated);
+                log::line(&request(id, &outcome(&d.finish), &format!("{}  {}", summary(&d, at.elapsed().as_secs_f64()), log::dim(&about))));
                 if let (Some(b), Some(req)) = (out.finish(&d), req) {
                     reply(req, 200, &b);
                 }
             }
             Err(e) => {
-                eprintln!("#{id} error: {e}");
+                log::line(&request(id, &log::red("error"), &format!("{e}  {}", log::dim(&about))));
                 fail(api, req, out, &e.to_string());
             }
         }
     }
 }
 
-fn prepare_job(m: &chat::Model, id: usize, Job { connection, endpoint, path, body }: Job) -> Option<(JobReply, chat::Gen)> {
+fn prepare_job(m: &chat::Model, id: usize, Job { at, connection, endpoint, body }: Job) -> Option<(JobReply, chat::Gen)> {
     let api = endpoint.api();
     // the model name the client asked for comes back
     let name = body["model"].as_str().map_or_else(|| m.name.clone(), String::from);
-    let alias = if name == m.name { String::new() } else { format!(" as \"{name}\"") };
     let (req, out) = connection.reply_to(api, &name, &body);
     let g = match api::parse(api, &body, m) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("#{id} {path}{alias}: bad request: {e}");
+            log::line(&request(id, &log::red("error"), &format!("bad request: {e}")));
             fail(api, req, out, &e.to_string());
             return None;
         }
     };
     if endpoint == Endpoint::CountTokens {
         match (m.count(&g), req) {
-            (Ok(n), Some(req)) => {
-                eprintln!("#{id} {path}{alias}: {n} tokens");
-                reply(req, 200, &json!({"input_tokens": n}));
-            }
+            (Ok(n), Some(req)) => reply(req, 200, &json!({"input_tokens": n})),
             (Err(e), req) => {
-                eprintln!("#{id} {path}{alias}: error: {e}");
+                log::line(&request(id, &log::red("error"), &e.to_string()));
                 fail(api, req, out, &e.to_string());
             }
             _ => {}
@@ -638,9 +684,16 @@ fn prepare_job(m: &chat::Model, id: usize, Job { connection, endpoint, path, bod
     if let Some(k) = g.max_tokens {
         what.push(format!("max {k}"));
     }
-    let mode = if req.is_some() { "" } else { ", stream" };
-    eprintln!("#{id} {path}{alias}{mode}: {}", what.join(", "));
-    Some((JobReply { api, id, req, out }, g))
+    Some((JobReply { api, id, at, about: what.join(", "), req, out }, g))
+}
+
+#[test]
+fn log_lines() {
+    let d = chat::Done { finish: chat::Finish::Tools, prompt: 104_210, cached: 103_880, generated: 612, prompt_ms: 400.0, gen_ms: 7286.0 };
+    assert_eq!(request(12, &outcome(&d.finish), &summary(&d, 7.7)), "#12    tools  context  105k,  99% cached | wrote   612 at  84 tok/s |       7.7 s");
+    let d = chat::Done { finish: chat::Finish::Stop, prompt: 98_000, cached: 0, generated: 1204, prompt_ms: 64_100.0, gen_ms: 15_240.0 };
+    assert_eq!(request(3, &outcome(&d.finish), &summary(&d, 82.4)), "#3     done   context 99.2k,   0% cached | wrote  1.2k at  79 tok/s |  1 min 22 s: 3.1 s waiting, 1 min 04 s reading 98.0k, 15.2 s writing");
+    assert_eq!(request(4, "\x1b[33mcut\x1b[0m", "x"), "#4     \x1b[33mcut\x1b[0m    x");
 }
 
 #[test]
