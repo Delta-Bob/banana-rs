@@ -53,8 +53,8 @@ cargo build --release
 | flag | default | what it does |
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
-| `-c, --ctx-size <n>` | `262144` | context in tokens |
-| `--parallel <n>` | `1` | conversations muse decodes at the same time, up to 4, each with the full context |
+| `-c, --ctx-size <n>` | `262144` | context in tokens. for muse a pool that all conversations share, each up to 262144 |
+| `--parallel <n>` | `8` | the most conversations muse decodes at the same time, up to 16 |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or, for Qwen4, `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
@@ -72,15 +72,18 @@ cargo build --release
 all of them do chat, reasoning, tools and images over openai/anthropic apis.
 
 ## Several agents at once
-`--parallel 4` lets muse decode up to 4 conversations together, each with its own 262k context. what they have in common is read and stored once.
+send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room. what conversations have in common is read and stored once.
 
-| 4 agents | decode, all together |
-|---|---:|
-| 8k context each | 306 tok/s |
-| 254k each, all different | 257 tok/s |
-| 254k each, the same code base | 218 tok/s |
+```bash
+# four agents with up to 262k each. needs 32 GB of ram, as that does not fit in 16 GB of vram
+./target/release/banana serve -m muse:Q4_K -c 1048576
+```
 
-one agent alone gets 95 tok/s at 254k. four different 254k contexts don't fit in 16 GB, so the rest goes to system ram (32 GB is enough): the keys are streamed in, the values are read from there when attention wants them. prompts are read one after another, a bit under 3 minutes for each 254k.
+| decode, all together | 4 agents busy | 4 agents that start together, until the last is done |
+|---|---:|---:|
+| 254k context each, all different | 346 tok/s | 258 tok/s |
+
+prompts are read one after another, a bit under 3 minutes for each 254k.
 
 ## Ablation
 `--ablate` makes the model stop refusing by projecting a 3 dimensional refusal subspace out of its hidden state, without editing the weights. it works on any quant of Qwen4-35B-A3B.

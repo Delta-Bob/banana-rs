@@ -243,6 +243,8 @@ pub struct Engine {
     /// As many as were needed at once so far, up to `most`.
     sessions: Vec<Session>,
     most: usize,
+    /// Tokens the sessions may hold, what they share counted once (`make_way`).
+    pool: usize,
     /// Decode steps of a session whose context is all in VRAM use all of it, instead of the part that matters. For one that
     /// decodes alone: with several, that takes too long.
     pub exact: bool,
@@ -285,11 +287,11 @@ pub struct Engine {
 impl Engine {
     /// `drafter`: a DFlash-2 GGUF for speculative decoding (`draft`)
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, drafter: Option<&Path>, kv: &str) -> Result<Self> {
-        Self::load_sessions(path, max_ctx, drafter, kv, 1)
+        Self::load_sessions(path, max_ctx, drafter, kv, 1, max_ctx)
     }
 
-    /// ... that can have `n` sessions of `max_ctx` tokens: one now, more by `add_session`.
-    pub fn load_sessions(path: impl AsRef<Path>, max_ctx: usize, drafter: Option<&Path>, kv: &str, n: usize) -> Result<Self> {
+    /// ... that can have `n` sessions of up to `max_ctx` tokens, one now, more by `add_session`. `pool`: tokens in all of them.
+    pub fn load_sessions(path: impl AsRef<Path>, max_ctx: usize, drafter: Option<&Path>, kv: &str, n: usize, pool: usize) -> Result<Self> {
         ensure!(max_ctx >= 1, "context must be positive");
         let kv_fmt = match kv {
             "f16" => KV_F16,
@@ -376,6 +378,7 @@ impl Engine {
         let (cmd, head_start) = (Cmd::new(&ctx)?, Cmd::new(&ctx)?);
         let mut stage = Stage::new(&ctx, n_global as usize, global_bytes / 2)?;
         stage.grow(&ctx)?;
+        stage.check(pool as u64 * global_bytes / max_ctx as u64);
 
         eprintln!(
             "  muse      {} layers ({} local, {} global), {} KV, chunk {}, weights {:.2} GiB, KV up to {:.2} GiB per conversation",
@@ -389,6 +392,7 @@ impl Engine {
             _weights: weights_buf,
             sessions: vec![session],
             most: n,
+            pool,
             exact: false,
             cur: 0,
             steps: 0,

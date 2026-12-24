@@ -37,15 +37,16 @@ enum Cmd {
         /// the same flags. Vision loads from an mmproj*.gguf next to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
-        /// Context, in tokens.
+        /// Context, in tokens. Muse: a pool that all conversations share, each up to 262144 of them; when it is full, the
+        /// newest one pauses until there is room.
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// KV cache format.
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
-        /// The most requests to work on at once, each with its own context of --ctx-size, as far as memory allows; others
-        /// wait. Muse only: Qwen4 takes one after the other.
-        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=16))]
+        /// The most requests to work on at once, as far as the context pool and memory allow; others wait. Muse only: Qwen4
+        /// takes one after the other.
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
         parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -112,6 +113,9 @@ fn base_model(g: &model::gguf::Gguf) -> Result<String> {
     let name = g.str("general.basename").or_else(|_| g.str("general.name"))?;
     Ok(name.replace(' ', "-"))
 }
+
+/// The context the models were trained for.
+const MAX_CTX: usize = 262144;
 
 /// What every model the server loads gets: the serve flags.
 struct Settings {
@@ -191,9 +195,10 @@ impl Router {
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx, &s.kv, s.spec, s.parallel)?;
+        let m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx.min(MAX_CTX), &s.kv, s.spec, (s.parallel, s.ctx))?;
         let sp = m.sampling;
-        eprintln!("  context   {} tokens, {} KV, {}", m.ctx, s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
+        let ctx = if m.runs() { format!("{} tokens, up to {} per conversation and {} at once", s.ctx, m.ctx, s.parallel) } else { format!("{} tokens", m.ctx) };
+        eprintln!("  context   {ctx}, {} KV, {}", s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
         eprintln!("  loaded in {:.1} s", t0.elapsed().as_secs_f64());
         Ok(m)
@@ -353,7 +358,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     // -m: serve that model alone, no swapping
     let pinned = model.is_some();
     let (path, build) = resolve_model(model, s.vision)?;
-    let (vision, ctx) = (s.vision, s.ctx);
+    let (vision, ctx) = (s.vision, s.ctx.min(MAX_CTX));
     // Keep the API's advertised local model name, but recognize the cached alias for routing.
     // Otherwise the first request by name unloads and reloads identical weights.
     let loaded = build.or_else(|| hub::BUILDS.iter().find(|b| {
@@ -451,55 +456,82 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
     let mut id = 0;
     let mut waiting = Queue { rx, jobs: VecDeque::new(), beat: std::time::Instant::now() };
     let mut active: Vec<(JobReply, chat::Run)> = Vec::new();
+    // those that wait for room: paused ones, then a new one
+    let mut pending: Vec<(JobReply, chat::Run)> = Vec::new();
     // time that decoding is owed for a long prompt's chunks
     let mut owed = std::time::Duration::ZERO;
     loop {
-        if active.is_empty() && waiting.jobs.is_empty() {
+        if active.is_empty() && pending.is_empty() && waiting.jobs.is_empty() {
             match waiting.rx.recv() {
                 Ok(job) => waiting.jobs.push_back(job),
                 Err(_) => return Ok(()),
             }
         }
         waiting.tend();
-        while let Some(job) = waiting.jobs.front() {
-            let other = wants(router.build, &job.body).filter(|_| !pinned);
-            // another model has to wait for the sessions to end, and everything after it for that model
-            if !active.is_empty() && (other.is_some() || !router.model()?.admits(active.len())?) {
-                break;
-            }
-            let job = waiting.jobs.pop_front().unwrap();
-            id += 1;
-            if let Some(b) = other
-                && let Err(e) = router.select(b)
-            {
-                reject(id, job, &e);
-                continue;
-            }
-            let m = match router.model() {
-                Ok(m) => m,
-                Err(e) => {
+        loop {
+            if pending.is_empty() {
+                let Some(job) = waiting.jobs.front() else { break };
+                let other = wants(router.build, &job.body).filter(|_| !pinned);
+                // another model has to wait for the sessions to end, and everything after it for that model
+                if !active.is_empty() && (other.is_some() || !router.model()?.admits(active.len())?) {
+                    break;
+                }
+                let job = waiting.jobs.pop_front().unwrap();
+                id += 1;
+                if let Some(b) = other
+                    && let Err(e) = router.select(b)
+                {
                     reject(id, job, &e);
                     continue;
                 }
-            };
-            let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
-            if !m.runs() {
-                let result = m.generate(&g, &mut |ev| {
-                    waiting.tend();
-                    reply.out.ev(ev)
-                });
-                reply.finish(result);
-                continue;
+                let m = match router.model() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        reject(id, job, &e);
+                        continue;
+                    }
+                };
+                let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
+                if !m.runs() {
+                    let result = m.generate(&g, &mut |ev| {
+                        waiting.tend();
+                        reply.out.ev(ev)
+                    });
+                    reply.finish(result);
+                    continue;
+                }
+                match m.start(&g, id) {
+                    Ok(run) => pending.push((reply, run)),
+                    Err(e) => {
+                        reply.finish(Err(e));
+                        continue;
+                    }
+                }
             }
-            match m.start(&g, id, &mut active.iter_mut().map(|(_, r)| r).collect::<Vec<_>>()) {
-                Ok(run) => active.push((reply, run)),
-                Err(e) => reply.finish(Err(e)),
+            match router.model()?.seat(&mut pending[0].1, &mut runs(&mut active)) {
+                Ok(true) => active.push(pending.remove(0)),
+                Ok(false) => break,
+                Err(e) => pending.remove(0).0.finish(Err(e)),
+            }
+        }
+        for i in (0..pending.len()).rev() {
+            let (reply, run) = &mut pending[i];
+            if !run.alive(&mut |ev| reply.out.ev(ev)) {
+                let (reply, run) = pending.remove(i);
+                reply.finish(Ok(run.stopped()));
             }
         }
         if active.is_empty() {
             continue;
         }
         let m = router.model()?;
+        while active.len() > 1 && !m.fits(&runs(&mut active))? {
+            let i = (0..active.len()).max_by_key(|&i| active[i].1.id).unwrap();
+            let (reply, mut run) = active.remove(i);
+            m.pause(&mut run);
+            eprintln!("#{} waits: the context pool is full", run.id);
+            pending.insert(0, (reply, run));
+        }
         let t = std::time::Instant::now();
         // prompts first, the shortest one before the others: rounds pay with many sessions. Only a long prompt shares the
         // time with those that already decode
@@ -537,6 +569,10 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
         // a prompt that waits also needs signs of life
         active.iter_mut().filter(|(_, r)| r.left() > 0).for_each(|(reply, r)| { r.alive(&mut |ev| reply.out.ev(ev)); });
     }
+}
+
+fn runs(active: &mut [(JobReply, chat::Run)]) -> Vec<&mut chat::Run> {
+    active.iter_mut().map(|(_, r)| r).collect()
 }
 
 /// Prompts longer than this take turns with decoding.

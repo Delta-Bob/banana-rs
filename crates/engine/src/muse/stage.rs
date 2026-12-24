@@ -108,6 +108,15 @@ impl Stage {
         })
     }
 
+    /// Says so if there is not the memory for `kv` bytes of K and V.
+    pub fn check(&self, kv: u64) {
+        let ram = mem_available().map_or(u64::MAX, |m| m.saturating_sub(RAM_SPARE));
+        if kv > self.pool.saturating_add(ram) {
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            eprintln!("  note      the context pool can grow to {:.1} GiB, and only {:.1} GiB of VRAM and RAM are free: use a smaller -c", gib(kv), gib(self.pool + ram));
+        }
+    }
+
     /// What the ring takes from the pool when there is another session.
     fn ring_to_come(&self) -> u64 {
         if self.ring.is_some() { 0 } else { RING * (self.share + KV_PAGE) }
@@ -261,13 +270,13 @@ impl Engine {
         self.sessions.iter_mut().flat_map(|s| &mut s.global).try_for_each(|b| b.replace(&pairs))
     }
 
-    /// Makes another session, if there may be one more and memory for it: all of them can still fill their contexts then.
+    /// Makes another session, if there may be one more and memory for it: they can still fill the pool then.
     pub fn add_session(&mut self) -> Result<bool> {
         let (n, layers) = (self.sessions.len() as u64, self.stage.layers);
         let (rings, mass) = (self.on().rings.size, self.on().mass.size);
-        let whole = 2 * layers as u64 * self.stage.share + SNAPS as u64 * rings;
-        let has = |s: &Session| s.global.iter().map(|b| b.bound().0).sum::<u64>() + s.snaps.len() as u64 * rings;
-        let to_come = whole + self.sessions.iter().map(|s| whole.saturating_sub(has(s))).sum::<u64>();
+        let has: u64 = self.sessions.iter().flat_map(|s| &s.global).map(|b| b.bound().0).sum();
+        let snaps: usize = self.sessions.iter().map(|s| SNAPS - s.snaps.len()).sum();
+        let to_come = ((self.pool * self.stride * layers) as u64).saturating_sub(has) + (snaps + SNAPS) as u64 * rings;
         let (first, own) = (2 * layers as u64 * KV_PAGE, rings + mass);
         if n as usize == self.most
             || (n + 1) * first + own + self.stage.ring_to_come() > self.stage.pool

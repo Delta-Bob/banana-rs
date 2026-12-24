@@ -20,10 +20,13 @@ impl Engine {
     }
 }
 
-struct Prompt {
-    ids: Vec<u32>,
-    images: Vec<(usize, u64)>, // first embedding slot and content key, in input order
-    thinking: bool,
+pub(super) struct Prompt {
+    pub ids: Vec<u32>,
+    pub images: Vec<(usize, u64)>, // first embedding slot and content key, in input order
+    pub thinking: bool,
+    /// What the encoder gets of them, and their grids.
+    imgs: Vec<Img>,
+    sizes: Vec<(usize, usize)>,
 }
 
 /// An image ready for the encoder: RGB at its target size.
@@ -163,7 +166,7 @@ impl Model {
         ensure!(ids.len() < self.ctx, "{TOO_LONG}: {} tokens exceeds the available context size ({} tokens)", ids.len(), self.ctx);
         ensure!(self.e.has_vision() || sizes.is_empty(), "no vision encoder (mmproj) loaded");
         let images = starts.into_iter().zip(imgs).map(|(start, img)| (start, img.key)).collect();
-        Ok(Prompt { ids, images, thinking })
+        Ok(Prompt { ids, images, thinking, imgs: Vec::new(), sizes: Vec::new() })
     }
 
     fn cached_prompt(&mut self, g: &Gen, imgs: &[Img], sizes: &[(usize, usize)]) -> Result<Prompt> {
@@ -188,19 +191,23 @@ impl Model {
         Ok(best)
     }
 
-    /// Resume the best matching conversation and encode only images outside the cached prefix.
-    pub(super) fn prepare_prompt(&mut self, g: &Gen, busy: u32) -> Result<(Vec<u32>, bool, usize)> {
+    pub(super) fn read_prompt(&mut self, g: &Gen) -> Result<Prompt> {
         let arch = self.e.arch();
         let imgs = g.images.iter().map(|b| load_img(b, arch)).collect::<Result<Vec<_>>>()?;
         let sizes: Vec<_> = imgs.iter().map(|img| (img.w / arch.cell(), img.h / arch.cell())).collect();
-        let Prompt { ids, images, thinking } = self.cached_prompt(g, &imgs, &sizes)?;
-        let from = self.e.resume(&ids, &images, busy)?;
-        for (i, &(start, _)) in images.iter().enumerate() {
+        let p = self.cached_prompt(g, &imgs, &sizes)?;
+        Ok(Prompt { imgs, sizes, ..p })
+    }
+
+    /// Resume the best matching conversation and encode only images outside the cached prefix. Returns where the prompt goes on.
+    pub(super) fn place_prompt(&mut self, p: &Prompt, busy: u32) -> Result<usize> {
+        let from = self.e.resume(&p.ids, &p.images, busy)?;
+        for (i, &(start, _)) in p.images.iter().enumerate() {
             if start >= from {
-                self.e.add_image(start, &imgs[i], sizes[i])?;
+                self.e.add_image(start, &p.imgs[i], p.sizes[i])?;
             }
         }
-        Ok((ids, thinking, from))
+        Ok(from)
     }
 }
 

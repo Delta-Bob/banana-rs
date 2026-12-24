@@ -614,7 +614,7 @@ fn muse_sessions() -> anyhow::Result<()> {
     let Ok(n) = std::env::var("MUSE_SESSIONS") else { return Ok(()) };
     let n: usize = n.parse()?;
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_sessions(&path, n + 256, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4)?;
+    let mut e = engine::muse::Engine::load_sessions(&path, n + 256, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4, 4 * (n + 256))?;
     let toks = |s: usize, n: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * [37, 53, 71, 91][s] + s) % 10_000) as u32).collect() };
     for s in 0..4 {
         // the later ones make the first ones move
@@ -733,7 +733,7 @@ fn muse_batch_bench() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     let Ok(marks) = std::env::var("MUSE_BATCH") else { return Ok(()) };
     let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
-    let mut e = engine::muse::Engine::load_sessions(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4)?;
+    let mut e = engine::muse::Engine::load_sessions(&path, 262_144, std::env::var_os("MUSE_DFLASH").as_ref().map(|p| p.as_ref()), &kv, 4, 4 * 262_144)?;
     while e.add_session()? {}
     assert_eq!(e.sessions(), 4);
     let text = match std::env::var("MUSE_TEXT") {

@@ -138,7 +138,7 @@ impl Model {
     /// Muse: its DFlash-2 drafter
     pub fn load(
         g: &model::gguf::Gguf, path: &Path, mmproj: Option<&Path>, draft: Option<&Path>,
-        ctx: usize, kv: &str, spec: bool, sessions: usize,
+        ctx: usize, kv: &str, spec: bool, (sessions, pool): (usize, usize),
     ) -> Result<Self> {
         let arch = match g.str("general.architecture")? {
             "muse-glimmer" => Arch::Muse,
@@ -184,7 +184,7 @@ impl Model {
         let e = match arch {
             Arch::Muse => {
                 let vision = mmproj.map(engine::muse::vision::Vision::load).transpose()?;
-                Engine::Muse(engine::muse::Engine::load_sessions(path, ctx, draft.filter(|_| spec), kv, sessions)?, vision)
+                Engine::Muse(engine::muse::Engine::load_sessions(path, ctx, draft.filter(|_| spec), kv, sessions, pool)?, vision)
             }
             Arch::Qwen4 => {
                 let vision = mmproj.map(engine::qwen4::vision::Vision::load).transpose()?;
@@ -210,7 +210,9 @@ impl Model {
     /// Runs a request on Qwen4 (Muse: `start`); `out` gets the events and returns false to stop (the client is gone).
     pub fn generate(&mut self, g: &Gen, out: &mut dyn FnMut(Ev) -> bool) -> Result<Done> {
         let t0 = Instant::now();
-        let (ids, thinking, from) = self.prepare_prompt(g, 0)?;
+        let p = self.read_prompt(g)?;
+        let from = self.place_prompt(&p, 0)?;
+        let prompt::Prompt { ids, thinking, .. } = p;
         let n = ids.len();
         if from < n - 1 {
             // progress on one line that rewrites itself, on a terminal only

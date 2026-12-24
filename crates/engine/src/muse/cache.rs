@@ -110,14 +110,19 @@ impl Engine {
     }
 
     /// Makes a session not in `busy` (a bit each) the current one, with as much of a prompt as any known conversation
-    /// shares with it; the prompt goes on from the returned position. What it replaces is parked.
+    /// shares with it; the prompt goes on from the returned position. What it replaces, if there cannot be another session, is
+    /// parked.
     pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32) -> Result<usize> {
         let free = |i: &usize| busy >> i & 1 == 0;
-        let keeps: Vec<usize> = self.sessions.iter().map(|s| s.keeps(ids, images)).collect();
+        let mut keeps: Vec<usize> = self.sessions.iter().map(|s| s.keeps(ids, images)).collect();
         let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > 0);
         let at = self.reusable(ids, images);
         // a session that goes on, losing little; else the emptiest or longest unused one
         let goes_on = (0..keeps.len()).filter(free).find(|&i| keeps[i] == at && self.sessions[i].pos - at < WORTH);
+        // rather than replace a conversation that may go on, it gets a session of its own; small requests are not worth one
+        if goes_on.is_none() && ids.len() >= WORTH && (0..keeps.len()).filter(free).all(|i| self.sessions[i].pos >= WORTH) && self.add_session()? {
+            keeps.push(0);
+        }
         let i = goes_on.or_else(|| (0..keeps.len()).filter(free).min_by_key(|&i| (self.sessions[i].pos >= WORTH, self.sessions[i].used)));
         let i = i.context("every session is busy")?;
         self.select(i);
@@ -144,6 +149,29 @@ impl Engine {
             self.fork(from, at)?;
         }
         Ok(at)
+    }
+
+    /// Tokens in the sessions' caches, what they share counted once.
+    fn held(&self) -> usize {
+        let common = |a: &Session, b: &Session| (a.global[0].common(&b.global[0]) as usize / (self.stride / 2)).min(a.pos).min(b.pos);
+        self.sessions.iter().enumerate().map(|(i, s)| s.pos - self.sessions[..i].iter().map(|o| common(s, o)).max().unwrap_or(0)).sum()
+    }
+
+    /// Parks sessions not in `busy`, the longest unused first, until the pool has room for `more` tokens, and for `prompt`
+    /// (images, tokens that will come from a session) beyond what a session knows of it. False: there is none.
+    pub fn make_way(&mut self, more: usize, prompt: Option<(&[u32], &[(usize, u64)], usize)>, busy: u32) -> Result<bool> {
+        loop {
+            let keeps: Vec<usize> = self.sessions.iter().map(|s| prompt.map_or(0, |(ids, images, _)| s.keeps(ids, images))).collect();
+            let known = keeps.iter().copied().max().unwrap();
+            if self.held() + more + prompt.map_or(0, |(ids, _, coming)| ids.len() - known.max(coming)) <= self.pool {
+                return Ok(true);
+            }
+            let idle = (0..keeps.len()).filter(|&i| busy >> i & 1 == 0 && self.sessions[i].pos > 0);
+            let Some(i) = idle.min_by_key(|&i| (known > 0 && keeps[i] == known, self.sessions[i].used)) else { return Ok(false) };
+            self.select(i);
+            self.park(self.on().pos)?;
+            self.reset()?;
+        }
     }
 
     /// Copies to the current session what another one has read by now of a prompt without images, if that is more than its
