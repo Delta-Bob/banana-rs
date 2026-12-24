@@ -1,5 +1,5 @@
 #version 460
-// DFlash-2 drafter attention on the matrix units, split-K: workgroup = one wave = (KV head kh, 4 of the 16 block tokens,
+// DFlash-2 drafter attention on the matrix units, split-K: workgroup = one wave = (KV head kh, 4 of the block's tokens,
 // split of the key range), its 16 rows are those tokens' 4 query heads on kh. Keys are the target context (positions
 // before pos0, in the ring) within 2048 of the token, then the whole block (not causal). Online softmax in the log2
 // domain; partials as in fattn, combined by fattn_merge. K/V are f16 [16][128] per position: K heads, V heads.
@@ -14,14 +14,14 @@
 #include "shape.glsl"
 layout(local_size_x = 32) in;
 layout(push_constant) uniform P {
-    uint64_t qkv;       // f32 [16][6144], q columns only
+    uint64_t qkv;       // f32 [block][6144], q columns only
     uint64_t kv_new;    // the block's K/V
     uint64_t kv_ring;
-    uint64_t part;      // f32 [splits][16][4096]
-    uint64_t part_ml;   // f32 [splits][16][32][2]
-    uint pos0; uint splits;
+    uint64_t part;      // f32 [splits][block][4096]
+    uint64_t part_ml;   // f32 [splits][block][32][2]
+    uint pos0; uint splits; uint block;
 } p;
-const uint T = 16u, WINDOW = 2048u, STRIDE = 4096u;
+const uint WINDOW = 2048u, STRIDE = 4096u;
 
 // in uvec4: a staging tile [16][17] (Q, then K / V of 16 keys) and P [16][3]
 const uint TS = 17u, PO = 16u * TS;
@@ -36,7 +36,7 @@ void stage(Raw r, uint at) { sh[at] = r.a; sh[at + 1u] = r.b; sh[at + 2u] = r.c;
 void main() {
     uint kh = gl_WorkGroupID.x, tok0 = gl_WorkGroupID.y * 4u, sp = gl_WorkGroupID.z;
     uint lane = gl_SubgroupInvocationID, col = lane & 15u, r0 = (lane >> 4) * 8u;
-    uint start = p.pos0 + 1u > WINDOW ? p.pos0 + 1u - WINDOW : 0u, end = p.pos0 + T;
+    uint start = p.pos0 + 1u > WINDOW ? p.pos0 + 1u - WINDOW : 0u, end = p.pos0 + p.block;
     uint tiles = (end - start + 15u) >> 4, t0 = sp * tiles / p.splits, t1 = (sp + 1u) * tiles / p.splits;
 
     MA qa[8];
@@ -102,7 +102,7 @@ void main() {
     }
     [[unroll]] for (uint i = 0u; i < 8u; i++) {
         float L = rowsum16(l[i]);
-        uint r = r0 + i, h = (sp * T + tok0 + (r >> 2)) * 32u + kh * 4u + (r & 3u);
+        uint r = r0 + i, h = (sp * p.block + tok0 + (r >> 2)) * 32u + kh * 4u + (r & 3u);
         [[unroll]] for (uint j = 0u; j < 8u; j++) F32(p.part).v[h * 128u + 16u * j + col] = o[j][i];
         if (col == 0u) { F32(p.part_ml).v[2u * h] = m[i]; F32(p.part_ml).v[2u * h + 1u] = L; }
     }

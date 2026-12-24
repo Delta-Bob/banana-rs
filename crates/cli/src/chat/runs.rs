@@ -135,7 +135,7 @@ impl Tree {
             return;
         }
         let path = &self.paths[node];
-        if path.len() >= BLOCK - 1 || !e.has_drafter() {
+        if !e.has_drafter() || path.len() >= e.drafted(run.session) {
             return;
         }
         let (ids, scores) = e.draft_scores(run.session, path.len(), self.toks[node]);

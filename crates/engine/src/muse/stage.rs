@@ -10,7 +10,7 @@ use anyhow::Result;
 use vk::{Buffer, Cmd, Context, HostEvent, Mem, SparseBuffer};
 
 use super::cache::SNAPS;
-use super::draft::BLOCK;
+use super::draft::block;
 use super::{Engine, KV_PAGE, ROWS, Session};
 use crate::blocks::Keys;
 use crate::convo::mem_available;
@@ -396,7 +396,7 @@ impl Engine {
         let attention: f32 = rows.iter().map(|&(i, n)| self.sessions[i].pos as f32 * 1e-6 * (8.0 + 0.1 * n as f32)).sum();
         let spilled = self.plan(&rows.iter().map(|r| r.0).collect::<Vec<_>>()).len() * self.stride / 2 * self.sessions[0].global.len() / 2;
         let all: usize = rows.iter().map(|r| r.1).sum();
-        let step = 3.9 * rows.len().div_ceil(ROWS / BLOCK) as f32 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
+        let step = 3.9 * rows.len().div_ceil(ROWS / block(rows.len())) as f32 + 0.7 * rows.len() as f32 + WEIGHTS[all.div_ceil(16) - 1] + attention;
         step.max(5.5 + spilled as f32 / 51e6)
     }
 
