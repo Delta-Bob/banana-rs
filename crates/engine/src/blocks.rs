@@ -20,6 +20,12 @@ pub const KV_F16: u32 = 0;
 pub const KV_Q8: u32 = 1;
 pub const KV_Q4: u32 = 2;
 
+/// Bytes of a K or V head in 4 positions of the half-size cache, and of its parameters (kv_half.glsl).
+pub const HALF_BYTES: usize = 144;
+pub const HALF_PARAMS: usize = 99584;
+/// What `rope_kv` leaves for attention to such a cache per token (f32).
+pub const HALF_ROW: usize = 4096 + 128;
+
 /// The up to 32 tokens of a decode step form a tree, by each one's parent, an earlier token (the first: 0). 5 bits each, 12 to
 /// a word.
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +97,10 @@ impl Shape {
     pub fn kv_stride(&self, fmt: u32) -> usize {
         2 * self.kv_heads * head_bytes(fmt)
     }
+    /// ... in the half-size cache (which keeps them by 4).
+    pub fn half_stride(&self) -> usize {
+        2 * self.kv_heads * HALF_BYTES / 4
+    }
 }
 
 pub struct Blocks {
@@ -102,6 +112,9 @@ pub struct Blocks {
     glu: Arc<Pipeline>,
     rope_kv: Arc<Pipeline>,
     fattn: Arc<Pipeline>,
+    /// The same of half-size keys, and what writes them.
+    fattn_half: Arc<Pipeline>,
+    kv_half: Arc<Pipeline>,
     merge: Arc<Pipeline>,
     kv_copy: Arc<Pipeline>,
     kv_gather: Arc<Pipeline>,
@@ -111,11 +124,17 @@ pub struct Blocks {
 pub type A8 = (u64, u64);
 
 /// Where an attention finds its K/V.
+#[derive(Clone, Copy)]
 pub enum Keys {
     /// Of a window (positions): from `pos0` on at `new`, older ones in the ring at `ring`.
     Window { new: u64, ring: u64, window: usize },
     /// Of all positions: K at `at`, but from `from` on two runs, up to a position each, are elsewhere; V at `values`.
     All { at: u64, from: usize, staged: [(u64, usize); 2], values: u64 },
+    /// `All`, of a half-size cache whose positions (whole tiles of 64) are all before the tokens; for Q it takes what `rope_kv`
+    /// left for that.
+    Half { at: u64, from: usize, staged: [(u64, usize); 2], values: u64 },
+    /// Of all positions from `from` on, in a ring of `slots` at `at`.
+    Ring { at: u64, slots: usize, from: usize },
 }
 
 /// How attention goes over the keys: once, or first over the keys alone to find which tiles of 64 matter (what it needs to
@@ -142,6 +161,8 @@ impl Blocks {
             glu: pipe("glu", shaders::GLU)?,
             rope_kv: pipe("rope_kv", shaders::ROPE_KV)?,
             fattn: pipe("fattn", shaders::FATTN)?,
+            fattn_half: pipe("fattn_half", shaders::FATTN_HALF)?,
+            kv_half: pipe("kv_half", shaders::KV_HALF)?,
             merge: pipe("fattn_merge", shaders::FATTN_MERGE)?,
             kv_copy: pipe("kv_copy", shaders::KV_COPY)?,
             kv_gather: pipe("kv_gather", shaders::KV_GATHER)?,
@@ -188,10 +209,11 @@ impl Blocks {
 
     /// Q (in place in `qkv` [t][qkv]) and K normed by weights `qn`, `kn` and turned by `rope` (base), K/V in format `fmt` to
     /// `k` and `v`, a slot every `stride` bytes: token i to slot i, or of a ring (its slots, else 0) to slot pos0 + i.
-    /// `parents`: the tokens' tree.
+    /// `parents`: the tokens' tree. `half`: a half-size cache's parameters, and where Q goes for `Keys::Half` too.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), (k, v, stride): (u64, u64, usize), fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: Tree) -> Op {
-        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(k).u64(v).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(stride as u32);
+    pub fn rope_kv(&self, qkv: u64, (qn, kn, eps): (u64, u64, f32), (k, v, stride): (u64, u64, usize), fmt: u32, rope: Option<f32>, ring: usize, pos0: usize, t: usize, parents: Tree, half: Option<(u64, u64)>) -> Op {
+        let (params, turned) = half.unwrap_or_default();
+        let push = Push::new().u64(qkv).u64(qn).u64(kn).u64(k).u64(v).u32(pos0 as u32).u32(rope.is_some() as u32).u32(fmt).f32(eps).f32(rope.unwrap_or(1.0)).u32(ring as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(stride as u32).u64(params).u64(turned);
         Op { pl: self.rope_kv.clone(), groups: [t as u32, 1, 1], push }
     }
 
@@ -208,25 +230,35 @@ impl Blocks {
     }
 
     /// Causal attention of the t tokens at `pos0`, a workgroup per (KV head, tokens that share 16 waves, split of the key
-    /// range): partial outputs at `part`, for `merge`. `parents`: the tokens' tree.
-    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, part: u64, splits: usize, step: Step, pos0: usize, t: usize, parents: Tree) -> Op {
+    /// range): partial outputs at `part` and `ml`, for `merge`. `parents`: the tokens' tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend(&self, qkv: u64, k: &Keys, fmt: u32, (part, ml): (u64, u64), splits: usize, step: Step, pos0: usize, t: usize, parents: Tree) -> Op {
         let s = &self.shape;
         let (new, ring, local, window, mid, (ring2, staged), values) = match *k {
             Keys::Window { new, ring, window } => (new, ring, 1, window, 0, (0, 0), 0),
-            Keys::All { at, from, staged: [(ring, mid), rest], values } => (at, ring, 0, from, mid, rest, values),
+            Keys::All { at, from, staged: [(ring, mid), rest], values } | Keys::Half { at, from, staged: [(ring, mid), rest], values } => (at, ring, 0, from, mid, rest, values),
+            Keys::Ring { at, slots, from } => (at, 0, 2, from, slots, (0, 0), 0),
         };
         let (mode, mass, reps, seen) = match step { Step::All => (0, 0, 0, 0), Step::Exact => (3, 0, 0, 0), Step::Scan(m) => (1, m, 0, 0), Step::Pick(m, reps, seen) => (2, m, reps, seen) };
         assert!(!matches!(step, Step::Scan(_)) || t <= SCANNED);
-        let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(self.parts(part, splits, t).0)
+        let push = Push::new().u64(qkv).u64(new).u64(ring).u64(ring2).u64(part).u64(ml)
             .u32(pos0 as u32).u32(local).u32(fmt).u32(window as u32).u32(t as u32).u32(splits as u32).u64(parents.0[0]).u64(parents.0[1]).u64(parents.0[2]).u32(mid as u32).u32(staged as u32).u32(mode).u64(mass).u64(values).u64(reps).u32(seen as u32);
-        Op { pl: self.fattn.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
+        let pl = if let Keys::Half { .. } = k { &self.fattn_half } else { &self.fattn };
+        Op { pl: pl.clone(), groups: [s.kv_heads as u32, t.div_ceil(256 * s.kv_heads / s.heads) as u32, splits as u32], push }
+    }
+
+    /// Writes positions `from` to `to` (multiples of 4) of a ring of q4 rows to the half-size cache of `k` and `v`.
+    pub fn halve(&self, (ring, slots): (u64, usize), (k, v): (u64, u64), params: u64, from: usize, to: usize) -> Op {
+        let push = Push::new().u64(ring).u64(k).u64(v).u64(params).u32(slots as u32).u32((from / 4) as u32);
+        Op { pl: self.kv_half.clone(), groups: [2 * self.shape.kv_heads as u32, ((to - from) / 4) as u32, 1], push }
     }
 
     /// The attention's output (gated by the qkv rows' last columns if `gated`), as t rows of the `mp` of `o`'s GEMM input;
-    /// those from `t` to `rows` get zeros.
-    pub fn merge(&self, qkv: u64, part: u64, splits: usize, (a, scales): A8, t: usize, mp: usize, rows: usize) -> Op {
+    /// those from `t` to `rows` get zeros. `half`: how many of the splits, the first, are of `Keys::Half`, and the parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge(&self, qkv: u64, part: u64, splits: usize, (a, scales): A8, t: usize, mp: usize, rows: usize, (cold, params): (usize, u64)) -> Op {
         assert!(splits <= MAX_SPLITS);
-        let push = Push::new().u64(part).u64(self.parts(part, splits, t).0).u64(qkv).u64(a).u32(splits as u32).u32(t as u32).u32(mp as u32).u32(0).u64(scales);
+        let push = Push::new().u64(part).u64(self.parts(part, splits, t).0).u64(qkv).u64(a).u32(splits as u32).u32(t as u32).u32(mp as u32).u32(cold as u32).u64(scales).u64(params);
         Op { pl: self.merge.clone(), groups: [rows as u32, 1, 1], push }
     }
 
@@ -299,9 +331,9 @@ mod tests {
                 let steps = if window.is_none() && t == 13 { vec![Step::Scan(at(mass_at)), Step::Pick(at(mass_at), 0b1111_1010_0101_1110_0100, pos0)] } else { vec![Step::All, Step::Exact] };
                 for step in steps {
                     let t = if let Step::Scan(_) = step { SCANNED } else { t };
-                    b.attend(at(0), &keys, KV_F16, at(part_at), splits, step, pos0, t, parents).record(&cmd);
+                    b.attend(at(0), &keys, KV_F16, (at(part_at), b.parts(at(part_at), splits, t).0), splits, step, pos0, t, parents).record(&cmd);
                 }
-                b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp, mp).record(&cmd);
+                b.merge(at(0), at(part_at), splits, (at(a_at), at(sc_at)), t, mp, mp, (0, 0)).record(&cmd);
                 cmd.host_barrier().end()?;
                 cmd.submit_wait()?;
                 let (a, sc) = (buf.read::<i8>(a_at, t * s.hq()), buf.read::<f32>(sc_at, mp * s.hq() / 256));

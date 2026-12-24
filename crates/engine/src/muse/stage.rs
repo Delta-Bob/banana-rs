@@ -108,6 +108,10 @@ impl Stage {
         })
     }
 
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
     /// Says so if there is not the memory for `kv` bytes of K and V.
     pub fn check(&self, kv: u64) {
         let ram = mem_available().map_or(u64::MAX, |m| m.saturating_sub(RAM_SPARE));
@@ -293,10 +297,10 @@ impl Engine {
         Ok(true)
     }
 
-    /// Gives the global caches of session `i` room for `n` positions, in VRAM as long as there is some, and memory of its own
-    /// where it writes next.
+    /// Gives the global caches of session `i` room for the first `n` positions, in VRAM as long as there is some, and memory
+    /// of its own where it writes next.
     pub(super) fn make_room(&mut self, i: usize, n: usize) -> Result<()> {
-        let (bytes, end) = ((n * self.stride / 2) as u64, (self.sessions[i].pos * self.stride / 2) as u64);
+        let (bytes, end) = ((n * self.stride / 2) as u64, (self.kept(i) * self.stride / 2) as u64);
         let whole = end / KV_PAGE * KV_PAGE;
         let own = if self.sessions[i].global[0].shared(end) {
             // the page it is in the middle of goes through a buffer
@@ -338,20 +342,23 @@ impl Engine {
     /// What a step of `sessions` needs from system RAM.
     fn plan(&self, sessions: &[usize]) -> Plan {
         let mut p = Plan::default();
+        // a half-size cache keeps positions by 4
+        let (stride, by) = (self.stride / 2, if self.half.is_some() { 4 } else { 1 });
+        let whole = |bytes: u64| bytes as usize / stride / by * by;
         for &i in sessions {
             // the last step's rows may yet move (`accept`)
             let s = &self.sessions[i];
             if s.scan.is_some_and(|c| c.steps > 0 && c.steps < super::SCAN_EVERY) {
                 continue;   // no scan
             }
-            let to = self.moves.iter().find(|m| m.0 == i).map_or(s.pos, |m| m.1);
-            let from = s.global[0].bound().1 as usize / (self.stride / 2);
+            let to = self.moves.iter().find(|m| m.0 == i).map_or(self.kept(i), |m| m.1.min(self.kept(i)));
+            let from = whole(s.global[0].bound().1);
             if from + FEW >= to {
                 continue;
             }
             // the longest run it shares with one before it; the rest is its own
             let k = p.needs.len();
-            let common = |c: &Share| (s.global[0].common(&self.sessions[c.session].global[0]) as usize / (self.stride / 2)).min(c.to).min(to);
+            let common = |c: &Share| whole(s.global[0].common(&self.sessions[c.session].global[0])).min(c.to).min(to);
             let first = (0..p.shares.len()).filter(|&c| p.shares[c].from <= from).max_by_key(|&c| common(&p.shares[c])).filter(|&c| common(&p.shares[c]) > from + FEW);
             let mid = first.map_or(from, |c| common(&p.shares[c]));
             if let Some(c) = first {

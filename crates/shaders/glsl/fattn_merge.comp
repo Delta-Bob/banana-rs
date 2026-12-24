@@ -7,10 +7,14 @@
 #include "common.glsl"
 #include "shape.glsl"
 #include "kv.glsl"
+#include "kv_half.glsl"
+#include "kv_turn.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t part; uint64_t part_ml; uint64_t qkv; uint64_t dst;
-    uint splits; uint t; uint padrows; uint pad; uint64_t as8;
+    uint splits; uint t; uint padrows;
+    uint cold; uint64_t as8;   // the first `cold` splits are of a half-size cache (kv_half.glsl), in the dimensions of its V:
+    uint64_t params;           // the layer's parameters
 } p;
 const uint K = HQ / 1024u;
 shared vec2 ml[48][NH];
@@ -33,13 +37,39 @@ void main() {
         for (uint s = 0u; s < p.splits; s++) ml[s][tid].x = exp2(ml[s][tid].x - M) / L;
     }
     barrier();
+    if (p.cold > 0u) {
+        // their sum, turned back
+        uint head = tid >> 3, d0 = 16u * (tid & 7u);
+        [[unroll]] for (uint h = head; h < NH; h += 32u) {
+            vec4 a[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+            for (uint s = 0u; s < p.cold; s++) {
+                V4 v = V4(p.part + uint64_t(((s * p.t + tok) * HQ + h * HD + d0) * 4u));
+                [[unroll]] for (uint i = 0u; i < 4u; i++) a[i] += ml[s][h].x * v.v[i];
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++) { rows[h * HD / 2u + d0 / 2u + 2u * i] = packHalf2x16(a[i].xy); rows[h * HD / 2u + d0 / 2u + 2u * i + 1u] = packHalf2x16(a[i].zw); }
+        }
+        barrier();
+        ACF x[2];
+        uint kh = gl_SubgroupID >> 2, y = gl_SubgroupID & 3u, lane = gl_SubgroupInvocationID, h = kh * 16u + (lane & 15u);
+        uint64_t m = p.params + uint64_t((NKV + kh) * HALF_PARAMS);
+        turn(m + uint64_t(HALF_TURN), kh, y, x);
+        barrier();
+        float l = 0.0;
+        for (uint s = 0u; s < p.cold; s++) l += ml[s][h].x * ml[s][h].y;
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            uint d = 32u * y + 16u * j + (lane >> 4) * 8u;
+            F32 mu = F32(m + uint64_t(HALF_MU + 4u * d));
+            [[unroll]] for (uint i = 0u; i < 8u; i += 2u) rows[(h * HD + d + i) / 2u] = packHalf2x16(vec2(x[j][i] + l * mu.v[i], x[j][i + 1u] + l * mu.v[i + 1u]));
+        }
+        barrier();
+    }
     V4 part = V4(p.part), q = V4(p.qkv);
     uint gate_row = tok * (QKV / 4u) + (QKV - HQ) / 4u;
     vec4 o[K];
     [[unroll]] for (uint k = 0u; k < K; k++) {
         uint j = tid + k * 256u, head = j >> 5u;
-        vec4 a = vec4(0.0);
-        for (uint s = 0u; s < p.splits; s++) a += ml[s][head].x * part.v[(s * p.t + tok) * (HQ / 4u) + j];
+        vec4 a = p.cold > 0u ? vec4(unpackHalf2x16(rows[2u * j]), unpackHalf2x16(rows[2u * j + 1u])) : vec4(0.0);
+        for (uint s = p.cold; s < p.splits; s++) a += ml[s][head].x * part.v[(s * p.t + tok) * (HQ / 4u) + j];
         if (GATED != 0u) a /= vec4(1.0) + exp(-q.v[gate_row + j]);
         o[k] = a;
         float m = subgroupMax(max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))));

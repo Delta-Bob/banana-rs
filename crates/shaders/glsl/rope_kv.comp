@@ -7,12 +7,16 @@
 #include "common.glsl"
 #include "shape.glsl"
 #include "kv.glsl"
+#include "kv_half.glsl"
+#include "kv_turn.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t qkv; uint64_t qn; uint64_t kn; uint64_t k_dst; uint64_t v_dst;
     uint pos0; uint rope; uint fmt; float eps; float rope_base; uint ring;   // ring: slots of k_dst and v_dst (0: token t goes to slot t)
     uint64_t parents[3];   // of up to 32 tokens (`tree_path`)
     uint stride;
+    uint64_t params;       // for a half-size cache (else 0): the layer's parameters
+    uint64_t turned;       // ... and f32 [T][HALF_ROW]: Q in its dimensions, then the part of each head's scores that is mu's
 } p;
 
 vec4 apply_rope_pair(vec4 v, uint pos, uint lane, float base) {
@@ -43,6 +47,22 @@ void main() {
         }
         if (p.rope != 0u) v = apply_rope_pair(v, pos, lane, p.rope_base);
         V4(a).v[0] = v;
+        if (p.params != 0ul) {
+            rows[h * HD / 2u + 2u * lane] = packHalf2x16(v.xy);
+            rows[h * HD / 2u + 2u * lane + 1u] = packHalf2x16(v.zw);
+            float mu = subgroupAdd(dot(v, V4(p.params + uint64_t(h / G * HALF_PARAMS + HALF_MU + 4u * d0)).v[0]));
+            if (lane == 0u) F32(p.turned).v[t * HALF_ROW + HQ + h] = mu * inversesqrt(float(HD));
+        }
+    }
+    if (p.params != 0ul) {
+        barrier();
+        ACF x[2];
+        uint kh = warp >> 2, y = warp & 3u;
+        turn(p.params + uint64_t(kh * HALF_PARAMS + HALF_TURN), kh, y, x);
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            F32 z = F32(p.turned + uint64_t(t * HALF_ROW + (kh * 16u + (lane & 15u)) * HD + 32u * y + 16u * j + (lane >> 4) * 8u) * 4ul);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) z.v[i] = x[j][i];
+        }
     }
 
     // K heads, then V heads, a warp each

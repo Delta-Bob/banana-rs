@@ -4,6 +4,7 @@
 //!     dump writes each position's true-token and top 32 log-probabilities; cmp reports KL(file || now), top-1
 //!     agreement and the paired NLL difference. The last `decode steps` tokens are teacher-forced one by one.
 //!     MUSE_ABLATE: a direction to remove, as --ablate.
+//!     MUSE_KV: another KV format.
 
 use anyhow::{Result, ensure};
 
@@ -27,7 +28,7 @@ fn main() -> Result<()> {
     if let Some(f) = std::env::var_os("MUSE_ABLATE") {
         engine::set_ablation(Some(std::fs::read(f)?));
     }
-    let mut e = engine::muse::Engine::load_with(&a[2], 262_144, None, "q4r")?;
+    let mut e = engine::muse::Engine::load_with(&a[2], 262_144, None, &std::env::var("MUSE_KV").unwrap_or("q4r".into()))?;
     let mut out: Vec<u32> = Vec::new();
     let (mut kl, mut klmax, mut agree, mut nll, mut d) = (0f64, 0f64, 0usize, 0f64, Vec::new());
     let mut score = |r: usize, x: &[f32]| {

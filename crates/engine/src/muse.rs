@@ -4,10 +4,12 @@
 //! `pack`; token embeddings stay on the host). Linears are int8 GEMMs (`lin`), decode and
 //! verifying the drafts of `draft` up to 16 tokens at once. The 39 local layers keep a ring KV cache of the 2048
 //! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16, q8 (per-32 f32
-//! scale) or q4 (per-32 f16 scale/offset). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
+//! scale) or q4 (per-32 f16 scale/offset); the global ones' may
+//! also be half of that (`half`). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
 
 mod cache;
 pub mod draft;
+mod half;
 mod stage;
 pub mod vision;
 
@@ -20,7 +22,7 @@ use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
 pub use super::blocks::{CHAIN, Tree};
-use super::blocks::{A8, Blocks, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
+use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin};
 use super::pack::Packer;
@@ -54,6 +56,8 @@ const SPLITS: usize = 3;
 const MAX_SPLITS: usize = 28;
 /// From this context on, a decode step's attention in global layers takes two dispatches (`Step`).
 const FAR: usize = 8192;
+/// Splits of those steps for the newest positions, which a half-size cache leaves to a ring.
+const HOT_SPLITS: usize = 4;
 /// Steps that a scan serves. With 4, attention misses what a new token looks up: 15% worse perplexity in recall.
 const SCAN_EVERY: usize = 2;
 
@@ -75,13 +79,15 @@ struct LayerA {
 
 /// A conversation in VRAM: its caches, and where it is.
 struct Session {
-    /// The local layers' KV rings, then the drafter's.
+    /// The local layers' KV rings, with a half-size cache also the global layers', then the drafter's.
     rings: Buffer,
     /// The K of every global layer, then the V of each: caches whose memory grows with the context.
     global: Vec<SparseBuffer>,
     /// The prompt cache (`cache`): snapshots by position.
     snaps: Vec<Snap>,
     pos: usize,
+    /// The first position not in the half-size cache, if there is one (`half`).
+    cold: usize,
     tokens: Vec<u32>,
     images: Vec<Image>,
     /// Its rows in the last step (first, count), and their tree.
@@ -103,6 +109,7 @@ impl Session {
             global: (0..2 * n_global).map(|_| SparseBuffer::new(ctx, (max_ctx * stride / 2) as u64, KV_PAGE)).collect::<Result<_>>()?,
             snaps: Vec::new(),
             pos: 0,
+            cold: 0,
             tokens: Vec::new(),
             images: Vec::new(),
             rows: (0, 1),
@@ -118,8 +125,8 @@ impl Session {
 /// A scan of the keys (`Step::Scan`) serves its own step and those after it.
 #[derive(Clone, Copy)]
 struct Scan {
-    /// The step it was in.
-    pos0: usize,
+    /// The first position that it did not see.
+    seen: usize,
     /// The scanned token that stands for each of the last step's.
     reps: [u8; NT],
     /// The one for the token the next step begins with.
@@ -148,6 +155,8 @@ struct Span {
     r0: usize,
     t: usize,
     pos0: usize,
+    /// How many positions the global caches have in this step.
+    kept: usize,
     parents: Tree,
     /// Its attention leaves nothing out.
     exact: bool,
@@ -278,7 +287,11 @@ pub struct Engine {
     pub n_layers: usize,
     max_ctx: usize,
     kv_fmt: u32,
+    /// Bytes of a position's K/V in a ring, and in a global cache.
+    ring_stride: usize,
     stride: usize,
+    /// The parameters of the half-size cache, and the slots of the global layers' rings.
+    half: Option<(Buffer, usize)>,
     pub chunk: usize,
     pub vocab_size: usize,
     scratch_base: u64,
@@ -296,8 +309,8 @@ impl Engine {
         let kv_fmt = match kv {
             "f16" => KV_F16,
             "q8" => KV_Q8,
-            "q4r" | "q4" => KV_Q4,
-            v => bail!("KV format {v}: use f16, q8 or q4r"),
+            "q4r" | "q4" | "q2r" => KV_Q4,
+            v => bail!("KV format {v}: use f16, q8, q4r or q2r"),
         };
         let w = Weights::load(path)?;
         let c = w.cfg.clone();
@@ -354,18 +367,20 @@ impl Engine {
 
         // KV cache: per local layer a ring, per global layer `max_ctx` positions.
         ensure!(c.sliding_window + NT <= RING, "unexpected sliding window {}", c.sliding_window);
-        let stride = SHAPE.kv_stride(kv_fmt);
+        let ring_stride = SHAPE.kv_stride(kv_fmt);
+        let stride = if kv == "q2r" { SHAPE.half_stride() } else { ring_stride };
         let n_local = layers.iter().filter(|l| l.local).count() as u64;
         let n_global = layers.len() as u64 - n_local;
-        let ring_bytes = (RING * stride) as u64;
-        let local_bytes = n_local * ring_bytes + if draft.is_some() { draft::KV_BYTES as u64 } else { 0 };
-        let global_bytes = 2 * n_global * (max_ctx * stride / 2).next_multiple_of(KV_PAGE as usize) as u64;
-        let session = Session::new(&ctx, n_global as usize, max_ctx, stride, local_bytes)?;
-
         // 1024 tokens per chunk amortizes per-layer submits and attention workgroups while fitting VRAM at 262k;
         // prefill submits a few layers at a time so no submission runs long enough to trip radv's ~2 s queue timeout.
         let chunk = std::env::var("MUSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024);
         ensure!(chunk >= 2, "MUSE_CHUNK must be at least 2");
+        let half = if kv == "q2r" { Some((half::upload(&ctx, n_global as usize)?, half::slots(chunk.max(NT)))) } else { None };
+        let slots = n_local * RING as u64 + half.as_ref().map_or(0, |h| n_global * h.1 as u64);
+        let local_bytes = slots * ring_stride as u64 + if draft.is_some() { draft::KV_BYTES as u64 } else { 0 };
+        let global_bytes = 2 * n_global * (max_ctx * stride / 2).next_multiple_of(KV_PAGE as usize) as u64;
+        let session = Session::new(&ctx, n_global as usize, max_ctx, stride, local_bytes)?;
+
         let (_, text_scratch) = Scratch::new(0, chunk, kv_fmt, draft.is_some());
         let mut scratch_buf = SparseBuffer::new(&ctx, text_scratch.max(vision::SCRATCH_BYTES as u64), 2 << 20)?;
         scratch_buf.ensure_resident(text_scratch)?;
@@ -383,7 +398,7 @@ impl Engine {
         eprintln!(
             "  muse      {} layers ({} local, {} global), {} KV, chunk {}, weights {:.2} GiB, KV up to {:.2} GiB per conversation",
             c.n_layer, n_local, n_global,
-            match kv_fmt { KV_F16 => "f16", KV_Q8 => "q8", _ => "q4" },
+            if kv == "q4r" { "q4" } else { kv },
             chunk, total as f64 / (1<<30) as f64, (local_bytes + global_bytes) as f64 / (1<<30) as f64,
         );
         let e = Self {
@@ -417,7 +432,9 @@ impl Engine {
             n_layers: c.n_layer,
             max_ctx,
             kv_fmt,
+            ring_stride,
             stride,
+            half,
             chunk,
             vocab_size: vocab,
             scratch_base: sb,
@@ -451,7 +468,7 @@ impl Engine {
     pub fn reset(&mut self) -> Result<()> {
         self.stage.settle()?;
         let s = self.on_mut();
-        s.pos = 0;
+        (s.pos, s.cold) = (0, 0);
         s.scan = None;
         s.snaps.clear();
         s.tokens.clear();
@@ -463,6 +480,11 @@ impl Engine {
         &self.on().tokens
     }
 
+    pub fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// Tokens that the session has room for.
     pub fn room(&self) -> usize {
         self.max_ctx - self.on().pos
     }
@@ -471,9 +493,22 @@ impl Engine {
     fn kv_base(&self, session: usize, l: &LayerA) -> (u64, u64, usize) {
         let s = &self.sessions[session];
         if l.local {
-            return self.p.blocks.joint(s.rings.addr + (l.kv * RING * self.stride) as u64, self.kv_fmt);
+            return self.p.blocks.joint(s.rings.addr + (l.kv * RING * self.ring_stride) as u64, self.kv_fmt);
         }
         (s.global[l.kv].addr, s.global[l.kv + s.global.len() / 2].addr, self.stride / 2)
+    }
+
+    /// Where a global layer keeps the session's newest K/V, in how many slots, if older ones are in a half-size cache.
+    fn hot_ring(&self, session: usize, l: &LayerA) -> Option<(u64, usize)> {
+        let &(_, slots) = self.half.as_ref().filter(|_| !l.local)?;
+        let before = (self.n_layers - self.stage.layers()) * RING + l.kv * slots;
+        Some((self.sessions[session].rings.addr + (before * self.ring_stride) as u64, slots))
+    }
+
+    /// How many of session `i`'s positions are in the global caches.
+    fn kept(&self, i: usize) -> usize {
+        let s = &self.sessions[i];
+        if self.half.is_some() { s.cold } else { s.pos }
     }
 
     /// The K/V ring of the drafter's layer `i`.
@@ -492,8 +527,12 @@ impl Engine {
             let gather = |kv, slots, stride| self.p.blocks.gather(kv, slots, stride, pos0, path).push(&self.cmd);
             for l in &self.layers {
                 let (k, v, stride) = self.kv_base(i, l);
-                gather(k, if l.local { RING } else { self.max_ctx }, stride);
-                if !l.local {
+                if l.local {
+                    gather(k, RING, stride);
+                } else if let Some((ring, slots)) = self.hot_ring(i, l) {
+                    gather(ring, slots, self.ring_stride);
+                } else {
+                    gather(k, self.max_ctx, stride);
                     gather(v, self.max_ctx, stride);
                 }
             }
@@ -517,6 +556,8 @@ impl Engine {
         assert!(n <= RING - window || s.pos <= RING, "Muse rewind of {n} tokens at position {}", s.pos);
         if n > 0 {
             s.pos -= n;
+            // its ring still has them: what is where depends on the position alone
+            s.cold = s.cold.min(half::cold(s.pos));
             s.scan = None;
             s.snaps.retain(|x| x.at <= s.pos);
             s.tokens.truncate(s.pos);
@@ -621,15 +662,20 @@ impl Engine {
     fn attend(&self, layer: &LayerA, spans: &[Span], mp: usize) {
         let (b, s, c, cmd) = (&self.p.blocks, &self.s, &self.w.cfg, &self.cmd);
         let y = |x: &Span| s.y + (x.r0 * NQKV * 4) as u64;
+        // `rope_kv`'s for `Keys::Half`: the FFN's memory is free
+        let turned = |x: &Span| s.ff + (x.r0 * HALF_ROW * 4) as u64;
+        let params = self.half.as_ref().filter(|_| !layer.local).map(|h| half::params(&h.0, layer.kv));
         let new = |x: &Span| {
             if layer.local {
-                return b.joint(s.kv_tmp + (x.r0 * self.stride) as u64, self.kv_fmt);
+                return b.joint(s.kv_tmp + (x.r0 * self.ring_stride) as u64, self.kv_fmt);
             }
             let (k, v, stride) = self.kv_base(x.session, layer);
             (k + (x.pos0 * stride) as u64, v + (x.pos0 * stride) as u64, stride)
         };
         for x in spans {
-            b.rope_kv(y(x), (layer.q_norm, layer.k_norm, c.eps), new(x), self.kv_fmt, layer.local.then_some(c.rope_base), 0, x.pos0, x.t, x.parents).push(cmd);
+            let (to, slots) = self.hot_ring(x.session, layer).map_or_else(|| (new(x), 0), |(ring, slots)| (b.joint(ring, self.kv_fmt), slots));
+            let half = params.filter(|_| x.kept > 0).map(|p| (p, turned(x)));
+            b.rope_kv(y(x), (layer.q_norm, layer.k_norm, c.eps), to, self.kv_fmt, layer.local.then_some(c.rope_base), slots, x.pos0, x.t, x.parents, half).push(cmd);
         }
         cmd.barrier();
         let mut part = s.y + (mp * NQKV * 4) as u64;
@@ -641,40 +687,61 @@ impl Engine {
             // a scan of this step, or of one before
             let ses = &self.sessions[x.session];
             let scan = ses.scan.filter(|_| !layer.local).map(|c| (ses.mass.addr + layer.kv as u64 * mass_bytes(self.max_ctx), c));
-            spots.push((part, splits, scan));
+            // the first splits are for the global cache, the others for a ring next to it
+            let cold = match x.kept {
+                _ if params.is_none() => splits,
+                0 => 0,
+                _ if scan.is_some() => splits - HOT_SPLITS,
+                n => splits - (splits * (keys - n)).div_ceil(keys).min(splits - 1),
+            };
+            spots.push((part, splits, cold, scan));
             part = b.parts(part, splits, x.t).1.next_multiple_of(256);
         }
         let attend = |x: &Span, keys: &Keys, part, splits, step| {
             let t = if let Step::Scan(_) = step { x.t.min(SCANNED) } else { x.t };
-            b.attend(y(x), keys, self.kv_fmt, part, splits, step, x.pos0, t, x.parents).push(cmd)
+            let (q, pos0) = if let Keys::Half { .. } = keys { (turned(x), x.kept) } else { (y(x), x.pos0) };
+            b.attend(q, keys, self.kv_fmt, part, splits, step, pos0, t, x.parents).push(cmd)
         };
-        for (x, &(part, splits, scan)) in spans.iter().zip(&spots) {
-            if scan.is_some_and(|(_, c)| c.steps > 0) {
+        let all = |k: &Keys| match *k { Keys::All { at, from, staged, values } if params.is_some() => Keys::Half { at, from, staged, values }, k => k };
+        let newest = |x: &Span, (part, ml): (u64, u64), splits: usize, cold: usize, step| {
+            if let Some((at, slots)) = self.hot_ring(x.session, layer) {
+                let rows = (cold * x.t) as u64;
+                attend(x, &Keys::Ring { at, slots, from: x.kept }, (part + rows * (HQ * 4) as u64, ml + rows * (NHEAD * 8) as u64), splits - cold, step);
+            }
+        };
+        for (x, &(part, splits, cold, scan)) in spans.iter().zip(&spots) {
+            let out = (part, b.parts(part, splits, x.t).0);
+            if scan.is_none() {
+                newest(x, out, splits, cold, if x.exact { Step::Exact } else { Step::All });
+            }
+            if cold == 0 || scan.is_some_and(|(_, c)| c.steps > 0) {
                 continue;
             }
             let (at, values, stride) = self.kv_base(x.session, layer);
             let step = scan.map_or(if x.exact { Step::Exact } else { Step::All }, |(mass, _)| Step::Scan(mass));
             if layer.local {
-                attend(x, &Keys::Window { new: new(x).0, ring: at, window: c.sliding_window }, part, splits, step);
+                attend(x, &Keys::Window { new: new(x).0, ring: at, window: c.sliding_window }, out, splits, step);
             } else {
-                self.stage.read(cmd, x.session, layer.kv, (at, values), stride, |keys| attend(x, keys, part, splits, step));
+                self.stage.read(cmd, x.session, layer.kv, (at, values), stride, |keys| attend(x, &all(keys), out, cold, step));
             }
         }
-        if spots.iter().any(|s| s.2.is_some()) {
+        if spots.iter().any(|s| s.3.is_some()) {
             cmd.barrier();
         }
-        for (x, &(part, splits, scan)) in spans.iter().zip(&spots) {
+        for (x, &(part, splits, cold, scan)) in spans.iter().zip(&spots) {
             if let Some((mass, scan)) = scan {
+                let out = (part, b.parts(part, splits, x.t).0);
+                newest(x, out, splits, cold, Step::Exact);
                 // few tiles: read where they are
                 let (at, values, _) = self.kv_base(x.session, layer);
-                attend(x, &Keys::All { at, from: 0, staged: [(0, 0); 2], values }, part, splits, Step::Pick(mass, scan.bits(), scan.pos0));
+                attend(x, &all(&Keys::All { at, from: 0, staged: [(0, 0); 2], values }), out, cold, Step::Pick(mass, scan.bits(), scan.seen));
             }
         }
         assert!(part <= s.kv_tmp);
         cmd.barrier();
-        for (i, (x, (part, splits, _))) in spans.iter().zip(spots).enumerate() {
+        for (i, (x, (part, splits, cold, _))) in spans.iter().zip(spots).enumerate() {
             let rows = if i + 1 < spans.len() { x.t } else { mp - x.r0 }; // the last also clears the padding
-            b.merge(y(x), part, splits, (s.a8 + (x.r0 * HQ) as u64, s.as8 + 4 * x.r0 as u64), x.t, mp, rows).push(cmd);
+            b.merge(y(x), part, splits, (s.a8 + (x.r0 * HQ) as u64, s.as8 + 4 * x.r0 as u64), x.t, mp, rows, params.map_or((0, 0), |p| (cold, p))).push(cmd);
             if layer.local {
                 b.commit(new(x).0, self.kv_base(x.session, layer).0, self.kv_fmt, x.pos0, x.t).push(cmd);
             }
@@ -717,25 +784,26 @@ impl Engine {
             let s = &mut self.sessions[p.session];
             let (pos0, t) = (s.pos, p.toks.len());
             ensure!(pos0 + t <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-            spans.push(Span { session: p.session, r0: rows, t, pos0, parents: p.parents, exact: false });
+            let kept = if self.half.is_some() { s.cold.max(half::cold(pos0)) } else { pos0 + t };
+            spans.push(Span { session: p.session, r0: rows, t, pos0, kept, parents: p.parents, exact: false });
             rows += t;
         }
-        spans.iter().try_for_each(|x| self.make_room(x.session, x.pos0 + x.t))?;
+        spans.iter().try_for_each(|x| self.make_room(x.session, x.kept))?;
         let t = rows;
         assert!(t <= ROWS || parts.len() == 1);
         for x in &mut spans {
             let s = &mut self.sessions[x.session];
-            x.exact = self.exact && x.t <= NT && s.global[s.global.len() / 2].bound().1 >= ((x.pos0 + x.t) * self.stride / 2) as u64;
+            x.exact = self.exact && x.t <= NT && s.global[s.global.len() / 2].bound().1 >= (x.kept * self.stride / 2) as u64;
             if x.exact {
                 s.scan = None;
                 continue;
             }
             s.scan = s.scan.filter(|c| x.t <= NT && c.steps < SCAN_EVERY).map(|c| Scan { reps: [c.next; NT], ..c });
-            if s.scan.is_none() && x.t <= NT && x.pos0 + x.t >= FAR {
+            if s.scan.is_none() && x.t <= NT && x.kept >= FAR {
                 // the first tokens are the likeliest; the others go by the one before them
                 let mut reps = [0; NT];
                 (0..x.t).for_each(|i| reps[i] = if i < SCANNED { i as u8 } else { reps[x.parents.parent(i)] });
-                s.scan = Some(Scan { pos0: x.pos0, reps, next: 0, steps: 0 });
+                s.scan = Some(Scan { seen: x.kept.min(x.pos0), reps, next: 0, steps: 0 });
             }
         }
         let mp = if t <= ROWS { t.next_multiple_of(16) } else { t.next_multiple_of(256) };
@@ -751,6 +819,14 @@ impl Engine {
         self.staged(&sessions)?;
         self.begin()?;
         self.cmd.host_write_barrier();
+        if let Some((params, _)) = &self.half {
+            for x in spans.iter().filter(|x| x.kept > self.sessions[x.session].cold) {
+                for l in self.layers.iter().filter(|l| !l.local) {
+                    let (k, v, _) = self.kv_base(x.session, l);
+                    self.p.blocks.halve(self.hot_ring(x.session, l).unwrap(), (k, v), half::params(params, l.kv), self.sessions[x.session].cold, x.kept).push(&self.cmd);
+                }
+            }
+        }
         let (x, y, a8) = (self.s.x, self.s.y, (self.s.a8, self.s.as8));
         if gpu_embed {
             self.embed_gpu(t, x, false);
@@ -795,6 +871,7 @@ impl Engine {
         for (p, x) in parts.iter().zip(&spans) {
             let s = &mut self.sessions[p.session];
             s.pos += x.t;
+            s.cold = if self.half.is_some() { x.kept } else { 0 };
             s.tokens.extend_from_slice(p.toks);
             // rows without logits do not count: with one row of them it is row 0
             s.rows = (if logits == t { x.r0 } else { 0 }, x.t);
@@ -938,7 +1015,7 @@ mod tests {
             buf.write(0, &x);
             let norms = (buf.addr + qn as u64, buf.addr + kn as u64, eps);
             cmd.begin(false)?;
-            b.rope_kv(buf.addr, norms, b.joint(buf.addr + qkv_bytes as u64, KV_F16), KV_F16, Some(base), 0, pos0, t, parents).record(&cmd);
+            b.rope_kv(buf.addr, norms, b.joint(buf.addr + qkv_bytes as u64, KV_F16), KV_F16, Some(base), 0, pos0, t, parents, None).record(&cmd);
             cmd.host_barrier().end()?;
             cmd.submit_wait()?;
             let got_q = buf.read::<f32>(0, t * NQKV);

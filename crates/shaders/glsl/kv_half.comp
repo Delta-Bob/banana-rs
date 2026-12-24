@@ -1,0 +1,165 @@
+#version 460
+// Codes a record (kv_half.glsl) of the half-size KV cache: x (K heads, then V's) of block `first` + y, from the 4 positions' q4 rows in the
+// ring. A wave codes one half of one band by a Viterbi search over the 32 trellis states, one to a lane.
+// The scales of K minimize TAU |e|^2 + (g . e)^2 over the positions, g the direction its queries tend to look in: an error
+// along it shifts the score of a key for all of them. The next pass moves the target against what is left of that.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "shape.glsl"
+#include "kv.glsl"
+#include "kv_half.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t ring; uint64_t k; uint64_t v; uint64_t params; uint slots; uint first; } p;
+const uint PASSES = 3u;
+const float BT[16] = float[16](.5, .5, .5, .5, .5, .5, -.5, -.5, .5, -.5, -.5, .5, .5, -.5, .5, -.5);   // [band][position]
+shared float x[4][128], z[4][128], g[4][128], goal[4][128], y[4][128], lev[4][128];
+shared float cost[8][2][32], sc[8], ll[8], xl[8], c[8][4], o[4], m[8][9];
+shared uint back[8][192];   // [state][bit][64 values]: the bits that fell out on the best way there
+shared uint field[8][8];
+
+// row k of the f16 matrix at `at` times a[j]
+#define ROW_TIMES(at, k, a) { \
+    RoVec4 r_ = RoVec4((at) + uint64_t((k) * 256u)); \
+    [[unroll]] for (uint i_ = 0u; i_ < 128u; i_ += 8u) { \
+        uvec4 u_ = r_.v[i_ >> 3]; \
+        [[unroll]] for (uint e_ = 0u; e_ < 4u; e_++) { vec2 f_ = unpackHalf2x16(u_[e_]); s += f_.x * a[j][i_ + 2u * e_] + f_.y * a[j][i_ + 2u * e_ + 1u]; } \
+    } }
+
+#define SEARCH(name, R) void name(uint w, float inv) { \
+    uint b = w >> 1, d0 = 64u * (w & 1u), lane = gl_SubgroupInvocationID, won[R]; \
+    float lv[1u << R]; \
+    [[unroll]] for (uint j = 0u; j < 1u << R; j++) lv[j] = KV_TCQ[KV_TAB(R) + (lane | j << 5)]; \
+    [[unroll]] for (uint e = 0u; e < R; e++) won[e] = 0u; \
+    cost[w][0][lane] = lane == 0u ? 0.0 : 1e9; \
+    wave_sync(); \
+    for (uint i = 63u; i < 64u; i--) { \
+        float v = y[b][d0 + i] * inv, best = 1e30; \
+        uint k = 0u; \
+        [[unroll]] for (uint j = 0u; j < 1u << R; j++) { \
+            float d = v - lv[j], n = cost[w][~i & 1u][(lane | j << 5) >> R] + d * d; \
+            k = n < best ? j : k; \
+            best = min(best, n); \
+        } \
+        cost[w][i & 1u][lane] = best; \
+        [[unroll]] for (uint e = 0u; e < R; e++) won[e] |= (k >> e & 1u) << (i & 31u); \
+        if ((i & 31u) == 0u) [[unroll]] for (uint e = 0u; e < R; e++) { back[w][(lane * R + e) * 2u + (i >> 5)] = won[e]; won[e] = 0u; } \
+        wave_sync(); \
+    } \
+}
+SEARCH(search1, 1u)
+SEARCH(search2, 2u)
+SEARCH(search3, 3u)
+
+void main() {
+    uint t = gl_LocalInvocationID.x, w = gl_SubgroupID, lane = gl_SubgroupInvocationID, s4 = gl_WorkGroupID.x, block = p.first + gl_WorkGroupID.y;
+    uint64_t pa = p.params + uint64_t(s4 * HALF_PARAMS);
+    bool key = s4 < NKV;
+    if (t < 64u) {
+        uint j = t >> 4, i = t & 15u, hb = kv_head_bytes(MKV_Q4);
+        uint64_t a = p.ring + uint64_t(((block * 4u + j) % p.slots) * 2u * NKV * hb + s4 * hb);
+        vec2 u = q4_range(RwU32(a + uint64_t(4u * (i >> 3))).v[0] >> (16u * (i >> 2 & 1u)) & 0xFFFFu);
+        uint q = RwU32(a + uint64_t(8u + 4u * i)).v[0];
+        F32 mu = F32(pa + uint64_t(HALF_MU + 32u * i));
+        [[unroll]] for (uint e = 0u; e < 8u; e++) x[j][8u * i + e] = float(q >> (4u * e) & 15u) * u.x + u.y - mu.v[e];
+    }
+    barrier();
+    [[unroll]] for (uint n = t; n < 512u; n += 256u) {
+        uint j = n >> 7, k = n & 127u;
+        float s = 0.0;
+        ROW_TIMES(pa + HALF_AT, k, x)
+        z[j][k] = s;
+        goal[j][k] = s;
+    }
+    barrier();
+    [[unroll]] for (uint n = t; n < 512u; n += 256u) {
+        uint j = n >> 7, k = n & 127u;
+        float s = 0.0;
+        if (key) { ROW_TIMES(pa + HALF_G, k, z) s += F32(pa + HALF_G0).v[k]; }
+        g[j][k] = s;
+    }
+    float tau = key ? F32(pa + HALF_TAU).v[0] : 1.0;
+    uint b = w >> 1, d0 = 64u * (w & 1u), R = KV_RATE[w];
+    for (uint pass = 0u, passes = key ? PASSES : 1u; pass < passes; pass++) {
+        barrier();
+        [[unroll]] for (uint n = t; n < 512u; n += 256u) {
+            uint f = n >> 7, k = n & 127u;
+            y[f][k] = BT[4u * f] * goal[0][k] + BT[4u * f + 1u] * goal[1][k] + BT[4u * f + 2u] * goal[2][k] + BT[4u * f + 3u] * goal[3][k];
+        }
+        barrier();
+        float e0 = y[b][d0 + lane], e1 = y[b][d0 + lane + 32u], rms = sqrt(subgroupAdd(e0 * e0 + e1 * e1) / 64.0), inv = rms > 0.0 ? 1.0 / rms : 0.0;
+        if (R == 3u) search3(w, inv); else if (R == 2u) search2(w, inv); else search1(w, inv);
+        // the best path, from its end
+        float end = cost[w][0][lane], lo = subgroupMin(end);
+        uint s = subgroupMin(end == lo ? lane : 32u);
+        if (lane == 0u) {
+            uint bits = 0u;
+            for (uint i = 0u; i < 64u; i++) {
+                uint k = 0u;
+                [[unroll]] for (uint e = 0u; e < 3u; e++) if (e < R) k |= (back[w][(s * R + e) * 2u + (i >> 5)] >> (i & 31u) & 1u) << e;
+                uint z = s | k << 5;
+                lev[b][d0 + i] = KV_TCQ[KV_TAB(R) + z];
+                bits |= (z & ((1u << R) - 1u)) << ((i & 7u) * R);
+                s = z >> R;
+                if ((i & 7u) == 7u) { field[w][i >> 3] = bits; bits = 0u; }
+            }
+        }
+        wave_sync();
+        // the scales' least squares: what this one takes part in
+        float l2 = 0.0, lx = 0.0;
+        vec4 lg = vec4(0.0);
+        [[unroll]] for (uint i = d0 + lane; i < d0 + 64u; i += 32u) {
+            float l = lev[b][i], v = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) { v += BT[4u * b + j] * z[j][i]; lg[j] += BT[4u * b + j] * g[j][i] * l; }
+            l2 += l * l;
+            lx += v * l;
+        }
+        l2 = subgroupAdd(l2); lx = subgroupAdd(lx); lg = subgroupAdd(lg);
+        if (lane < 4u) c[w][lane] = lg[lane];
+        if (lane == 0u) { ll[w] = l2; xl[w] = lx; }
+        if (w < 4u) {
+            float a = 0.0;
+            [[unroll]] for (uint i = lane; i < 128u; i += 32u) a += g[w][i] * z[w][i];
+            a = subgroupAdd(a);
+            if (lane == 0u) o[w] = a;
+        }
+        barrier();
+        if (t < 72u) {
+            uint u = t >> 3, v = t & 7u;   // columns 0 to 7, and the right side
+            float a = u == 8u ? tau * xl[v] : u == v ? tau * ll[v] + 1e-12 : 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) a += c[v][j] * (u == 8u ? o[j] : c[u][j]);
+            m[v][u] = a;
+        }
+        barrier();
+        for (uint i = 0u; i < 8u; i++) {   // Gauss-Jordan, a column at a time
+            if (t < 72u) {
+                uint u = t >> 3, v = t & 7u;
+                float f = m[v][i] / m[i][i], a = m[i][u];
+                if (v != i && u > i) m[v][u] -= f * a;
+            }
+            barrier();
+        }
+        if (t < 8u) sc[t] = rne16(m[t][8] / m[t][t]);
+        barrier();
+        if (pass + 1u < passes && w < 4u) {
+            float r[4], e = 0.0, q = 0.0;
+            [[unroll]] for (uint n = 0u; n < 4u; n++) {
+                uint i = lane + 32u * n, hi = n >> 1;
+                r[n] = z[w][i];
+                [[unroll]] for (uint f = 0u; f < 4u; f++) r[n] -= BT[4u * f + w] * sc[2u * f + hi] * lev[f][i];
+                e += g[w][i] * r[n];
+                q += g[w][i] * g[w][i];
+            }
+            e = subgroupAdd(e); q = subgroupAdd(q);
+            [[unroll]] for (uint n = 0u; n < 4u; n++) goal[w][lane + 32u * n] += q > 0.0 ? e / q * g[w][lane + 32u * n] : 0.0;
+        }
+    }
+    RwU32 r = RwU32((key ? p.k : p.v) + uint64_t((block * NKV + s4 % NKV) * HALF_BYTES));
+    if (t < 4u) r.v[t] = pack16(sc[2u * t], sc[2u * t + 1u]);
+    if (t < 8u) {
+        r.v[4u + 4u * t] = field[0][t] | field[7][t] << 24;
+        r.v[5u + 4u * t] = field[2][t] | field[4][t] << 16;
+        r.v[6u + 4u * t] = field[6][t] | field[1][t] << 16;
+        r.v[7u + 4u * t] = field[3][t] | field[5][t] << 16;
+    }
+}

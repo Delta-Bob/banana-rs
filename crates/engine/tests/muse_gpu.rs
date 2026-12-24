@@ -555,7 +555,8 @@ fn muse_snapshot_restore() -> anyhow::Result<()> {
 fn muse_conversations() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     if std::env::var_os("MUSE_SNAP").is_none() { return Ok(()); }
-    let mut e = engine::muse::Engine::load_with(&path, 32768, None, "q4r")?;
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let mut e = engine::muse::Engine::load_with(&path, 32768, None, &kv)?;
     let seq = |n: usize, m: usize| -> Vec<u32> { (0..n).map(|i| 100 + ((i * m) % 10_000) as u32).collect() };
     let (system, a, b, more) = (seq(3000, 37), seq(6000, 53), seq(5000, 71), seq(64, 91));
     let a = [&system[..], &a, &more].concat();

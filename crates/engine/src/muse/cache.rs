@@ -1,6 +1,7 @@
 //! The prompt cache. The global layers' KV is append-only, so going back to an earlier position only needs the ring
-//! buffers of that time: `save` keeps some (`Snap`s). `resume` puts a prompt into one of the sessions: one it goes on
-//! from, or a copy of what it shares with any other. A conversation another one replaces moves to host memory (`Parked`).
+//! buffers of that time (with a half-size cache, those have the newest positions of all layers): `save` keeps some
+//! (`Snap`s). `resume` puts a prompt into one of the sessions: one it goes on from, or a copy of what it shares with any
+//! other. A conversation another one replaces moves to host memory (`Parked`).
 
 use anyhow::{Context as _, Result};
 use vk::{Buffer, Mem};
@@ -8,11 +9,13 @@ use vk::{Buffer, Mem};
 use super::{Engine, KV_PAGE, Session};
 use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
-/// Snapshots per conversation (~70 MB each).
+/// Snapshots per conversation (~70 MB each, ~90 with a half-size cache).
 pub(super) const SNAPS: usize = 16;
 
 pub(super) struct Snap {
     pub at: usize,
+    /// The session's then.
+    cold: usize,
     rings: Buffer,
 }
 
@@ -60,7 +63,7 @@ impl Engine {
 
     /// `save`, without dropping the snapshot at `keep` to make room.
     fn save_keeping(&mut self, keep: usize) -> Result<()> {
-        let at = self.on().pos;
+        let (at, cold) = (self.on().pos, self.on().cold);
         if self.saved() == Some(at) {
             return Ok(());
         }
@@ -69,7 +72,7 @@ impl Engine {
         self.begin()?;
         self.cmd.copy(&self.on().rings, 0, &rings, 0, size).end()?;
         self.cmd.submit_wait()?;
-        self.on_mut().snaps.push(Snap { at, rings });
+        self.on_mut().snaps.push(Snap { at, cold, rings });
         Ok(())
     }
 
@@ -92,12 +95,13 @@ impl Engine {
         self.on_mut().snaps.retain(|s| s.at <= at);
         self.begin()?;
         let s = self.on();
-        let rings = &s.snaps.last().filter(|s| s.at == at).context("no snapshot there")?.rings;
+        let &Snap { cold, ref rings, .. } = s.snaps.last().filter(|s| s.at == at).context("no snapshot there")?;
         self.cmd.copy(rings, 0, &s.rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
-        let bytes = (at * self.stride / 2) as u64;
         let s = self.on_mut();
-        s.pos = at;
+        (s.pos, s.cold) = (at, cold);
+        let bytes = (self.kept(self.cur) * self.stride / 2) as u64;
+        let s = self.on_mut();
         s.scan = None;
         s.tokens.truncate(at);
         s.images.retain(|im| im.start < at);
@@ -152,7 +156,7 @@ impl Engine {
     }
 
     /// Tokens in the sessions' caches, what they share counted once.
-    fn held(&self) -> usize {
+    pub fn held(&self) -> usize {
         let common = |a: &Session, b: &Session| (a.global[0].common(&b.global[0]) as usize / (self.stride / 2)).min(a.pos).min(b.pos);
         self.sessions.iter().enumerate().map(|(i, s)| s.pos - self.sessions[..i].iter().map(|o| common(s, o)).max().unwrap_or(0)).sum()
     }
@@ -186,12 +190,16 @@ impl Engine {
 
     /// Makes the first `at` tokens of session `from` the current one's too. They share the caches' whole pages.
     fn fork(&mut self, from: usize, at: usize) -> Result<()> {
-        let bytes = (at * self.stride / 2) as u64;
         self.reset()?;
-        let [a, b] = self.sessions.get_disjoint_mut([from, self.cur]).unwrap();
+        let cur = self.cur;
+        let a = &self.sessions[from];
+        let cold = a.snaps.iter().find(|s| s.at == at).map_or(a.cold, |s| s.cold);
+        let s = self.on_mut();
+        (s.pos, s.cold) = (at, cold);
+        let bytes = (self.kept(cur) * self.stride / 2) as u64;
+        let [a, b] = self.sessions.get_disjoint_mut([from, cur]).unwrap();
         a.global.iter().zip(&mut b.global).try_for_each(|(x, y)| y.share(x, bytes))?;
-        b.pos = at;
-        self.make_room(self.cur, at)?;
+        self.make_room(cur, self.kept(cur))?;
         self.begin()?;
         let (a, b) = (&self.sessions[from], self.on());
         let whole = bytes / KV_PAGE * KV_PAGE;
@@ -209,23 +217,22 @@ impl Engine {
 
     /// Copies the current conversation to host memory, if it is worth it; it can still go `back_to(at)`.
     fn park(&mut self, at: usize) -> Result<()> {
-        let pos = self.on().pos;
-        if pos < WORTH {
+        if self.on().pos < WORTH {
             return Ok(());
         }
         self.save_keeping(at)?;
-        let bytes = (pos * self.stride / 2) as u64;
+        let bytes = (self.kept(self.cur) * self.stride / 2) as u64;
         self.begin()?;
         let s = self.on();
-        let kv = Buffer::new(&self.ctx, bytes * s.global.len() as u64, Mem::Readback)?;
-        for (i, b) in s.global.iter().enumerate() {
+        let kv = Buffer::new(&self.ctx, (bytes * s.global.len() as u64).max(4), Mem::Readback)?;
+        for (i, b) in s.global.iter().enumerate().filter(|_| bytes > 0) {
             self.cmd.copy(b, 0, &kv, i as u64 * bytes, bytes);
         }
         let mut snaps = Vec::new();
         for s in s.snaps.iter().filter(|s| s.at <= at) {
             let rings = Buffer::new(&self.ctx, s.rings.size, Mem::Readback)?;
             self.cmd.copy(&s.rings, 0, &rings, 0, rings.size);
-            snaps.push(Snap { at: s.at, rings });
+            snaps.push(Snap { at: s.at, cold: s.cold, rings });
         }
         self.cmd.end()?;
         self.cmd.submit_wait()?;
@@ -248,19 +255,22 @@ impl Engine {
 
     /// Makes the first `at` tokens of `p` the current conversation. If that leaves much of it out, it also stays parked.
     fn unpark(&mut self, mut p: Parked, at: usize) -> Result<()> {
-        let (all, bytes) = ((p.tokens.len() * self.stride / 2) as u64, (at * self.stride / 2) as u64);
         self.reset()?;
-        self.make_room(self.cur, at)?;
+        let &Snap { cold, ref rings, .. } = p.snaps.iter().find(|s| s.at == at).context("no snapshot there")?;
+        let all = p.kv.size / self.on().global.len() as u64;
+        let s = self.on_mut();
+        (s.pos, s.cold) = (at, cold);
+        let kept = self.kept(self.cur);
+        let bytes = (kept * self.stride / 2) as u64;
+        self.make_room(self.cur, kept)?;
         self.begin()?;
         let s = self.on();
-        let rings = &p.snaps.iter().find(|s| s.at == at).context("no snapshot there")?.rings;
-        for (i, b) in s.global.iter().enumerate() {
+        for (i, b) in s.global.iter().enumerate().filter(|_| bytes > 0) {
             self.cmd.copy(&p.kv, i as u64 * all, b, 0, bytes);
         }
         self.cmd.copy(rings, 0, &s.rings, 0, rings.size).end()?;
         self.cmd.submit_wait()?;
         let s = self.on_mut();
-        s.pos = at;
         s.tokens = p.tokens[..at].to_vec();
         s.images = p.images.iter().filter(|im| im.start < at).cloned().collect();
         s.snaps.clear();

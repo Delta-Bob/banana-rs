@@ -173,7 +173,7 @@ impl Engine {
     /// Q (in `y`) and K normed and rotated, K/V to `kv`.
     fn draft_rope(&self, d: &Draft, l: &Layer, x: &Span, kv: u64, ring: usize) {
         let y = self.s.y + (x.r0 * QKV * 4) as u64;
-        d.blocks.rope_kv(y, (l.q_norm, l.k_norm, d.eps), d.blocks.joint(kv, KV_F16), KV_F16, Some(d.rope_base), ring, x.pos0, x.t, x.parents).push(&self.cmd);
+        d.blocks.rope_kv(y, (l.q_norm, l.k_norm, d.eps), d.blocks.joint(kv, KV_F16), KV_F16, Some(d.rope_base), ring, x.pos0, x.t, x.parents, None).push(&self.cmd);
     }
 
     /// Drafts the 15 tokens after `last`, the token the next step runs first.
@@ -212,7 +212,7 @@ impl Engine {
             let mut block = [d.mask; BLOCK];
             block[0] = last;
             self.prepare_embed_rows(&block, k * BLOCK)?;
-            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, parents: CHAIN, exact: false });
+            spans.push(Span { session, r0: k * BLOCK, t: BLOCK, pos0: self.sessions[session].pos, kept: 0, parents: CHAIN, exact: false });
         }
         let s = &self.s;
         let a8 = (s.a8, s.as8);
@@ -238,7 +238,7 @@ impl Engine {
             }
             self.cmd.barrier();
             for (x, &(part, _)) in spans.iter().zip(&parts) {
-                d.blocks.merge(y(x), part, SPLITS, (s.a8 + (x.r0 * HQ) as u64, s.as8 + 4 * x.r0 as u64), BLOCK, mp, BLOCK).push(&self.cmd);
+                d.blocks.merge(y(x), part, SPLITS, (s.a8 + (x.r0 * HQ) as u64, s.as8 + 4 * x.r0 as u64), BLOCK, mp, BLOCK, (0, 0)).push(&self.cmd);
             }
             self.cmd.barrier();
             self.gemm(&l.o, a8, s.y, D, mp, 0);
