@@ -83,6 +83,8 @@ all of them do chat, reasoning, tools and images over openai/anthropic apis.
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room. what conversations have in common is read and stored once.
 
+each conversation needs some vram of its own, which a desktop on the same gpu can take: the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
+
 ```bash
 # four agents with up to 262k each. needs 32 GB of ram, as that does not fit in 16 GB of vram
 ./target/release/banana serve -m muse:Q4_K -c 1048576
