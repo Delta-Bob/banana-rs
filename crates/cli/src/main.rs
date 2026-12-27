@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use api::{Api, Out};
 use http::Request;
-use log::{Doing, Now};
+use log::{Doing, Now, request};
 
 #[derive(Parser)]
 #[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
@@ -48,9 +48,9 @@ enum Cmd {
         /// KV cache format.
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
-        /// The most requests to work on at once, as far as the context pool and memory allow; others wait. Muse only: Qwen4
-        /// takes one after the other.
-        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
+        /// The most requests to work on at once. By default as many as the context pool and memory allow, up to 16; others wait.
+        /// Muse only: Qwen4 takes one after the other.
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=16))]
         parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -381,6 +381,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
     let others = hub::BUILDS.iter().filter(|b| !pinned && b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
     let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
     eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
+    log::begin();
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || http::serve(listener, move |req| match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => req.respond(204, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n", None),
@@ -489,7 +490,7 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                         waiting.tend();
                         if let chat::Ev::Progress(doing) = ev {
                             let (context, written) = match doing { Doing::Writing { context, tokens, .. } => (context, tokens), Doing::Reading { at, .. } => (at, 0), Doing::Waiting(_) => (0, 0) };
-                            log::status(false, || Now { rows: vec![(id, doing)], written, queued: waiting.jobs.len(), context: (context, of) });
+                            log::status(false, || Now { rows: vec![(id, doing)], written, queued: waiting.jobs.len(), context: (context, of, of) });
                             if beat.elapsed().as_secs() < 2 {
                                 return true;
                             }
@@ -593,13 +594,6 @@ fn reject(id: usize, Job { connection, endpoint, body, .. }: Job, e: &anyhow::Er
     fail(api, req, out, &e.to_string());
 }
 
-/// A line of the log about request `id`; `what` became of it, in up to 6 letters.
-fn request(id: usize, what: &str, more: &str) -> String {
-    // styles take no room
-    let letters = what.split_once('m').filter(|_| what.starts_with('\x1b')).map_or(what.len(), |(_, s)| s.len() - 4);
-    format!("{:<6} {what}{:pad$} {more}", format!("#{id}"), "", pad = 6usize.saturating_sub(letters))
-}
-
 fn outcome(f: &chat::Finish) -> String {
     match f {
         chat::Finish::Stop | chat::Finish::StopSeq(_) => "done".into(),
@@ -607,23 +601,6 @@ fn outcome(f: &chat::Finish) -> String {
         chat::Finish::Length => log::yellow("cut"), // at its limit, or the context's
         chat::Finish::Gone => log::yellow("gone"),
     }
-}
-
-/// A finished request that took `all` seconds: what it had in the context, what it wrote, and what it spent its time on.
-fn summary(d: &chat::Done, all: f64) -> String {
-    let (read, wrote) = (d.prompt_ms / 1e3, d.gen_ms / 1e3);
-    let mut s = format!("context {:>5}, {:>3}% cached | wrote {:>5} at {:>3.0} tok/s | {:>11}",
-        log::count(d.prompt + d.generated), 100 * d.cached / d.prompt.max(1), log::count(d.generated), d.generated as f64 / wrote.max(1e-3), log::time(all));
-    // of a client that left before it wrote, that is not known
-    if read > 0.0 {
-        let wait = all - read - wrote;
-        let parts = [(wait, "waiting".into()), (read, format!("reading {}", log::count(d.prompt - d.cached))), (wrote, "writing".into())];
-        let parts: Vec<String> = parts.iter().filter(|p| p.0 >= 1.0).map(|(t, w): &(f64, String)| format!("{} {w}", log::time(*t))).collect();
-        if parts.len() > 1 {
-            s += &format!(": {}", parts.join(", "));
-        }
-    }
-    s
 }
 
 struct JobReply {
@@ -642,7 +619,7 @@ impl JobReply {
         match result {
             Ok(d) => {
                 log::finished(d.generated);
-                log::line(&request(id, &outcome(&d.finish), &format!("{}  {}", summary(&d, at.elapsed().as_secs_f64()), log::dim(&about))));
+                log::line(&request(id, &outcome(&d.finish), &log::done(&d, at.elapsed().as_secs_f64())));
                 if let (Some(b), Some(req)) = (out.finish(&d), req) {
                     reply(req, 200, &b);
                 }
@@ -692,15 +669,6 @@ fn prepare_job(m: &chat::Model, id: usize, Job { at, connection, endpoint, body 
         what.push(format!("max {k}"));
     }
     Some((JobReply { api, id, at, about: what.join(", "), req, out }, g))
-}
-
-#[test]
-fn log_lines() {
-    let d = chat::Done { finish: chat::Finish::Tools, prompt: 104_210, cached: 103_880, generated: 612, prompt_ms: 400.0, gen_ms: 7286.0 };
-    assert_eq!(request(12, &outcome(&d.finish), &summary(&d, 7.7)), "#12    tools  context  105k,  99% cached | wrote   612 at  84 tok/s |       7.7 s");
-    let d = chat::Done { finish: chat::Finish::Stop, prompt: 98_000, cached: 0, generated: 1204, prompt_ms: 64_100.0, gen_ms: 15_240.0 };
-    assert_eq!(request(3, &outcome(&d.finish), &summary(&d, 82.4)), "#3     done   context 99.2k,   0% cached | wrote  1.2k at  79 tok/s |  1 min 22 s: 3.1 s waiting, 1 min 04 s reading 98.0k, 15.2 s writing");
-    assert_eq!(request(4, "\x1b[33mcut\x1b[0m", "x"), "#4     \x1b[33mcut\x1b[0m    x");
 }
 
 #[test]

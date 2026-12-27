@@ -219,8 +219,8 @@ impl Model {
         let prompt::Prompt { ids, thinking, .. } = p;
         let n = ids.len();
         if from < n - 1 {
-            out(Ev::Progress(Doing::Reading { at: from, of: n }));
-            self.e.prefill_with(&ids[from..n - 1], &mut |done| { out(Ev::Progress(Doing::Reading { at: from + done, of: n })); })?;
+            out(Ev::Progress(Doing::Reading { from, at: from, of: n, time: t0.elapsed() }));
+            self.e.prefill_with(&ids[from..n - 1], &mut |done| { out(Ev::Progress(Doing::Reading { from, at: from + done, of: n, time: t0.elapsed() })); })?;
         }
         self.e.save()?;
         if self.spec && let Engine::Qwen4(e, _) = &mut self.e {

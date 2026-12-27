@@ -309,7 +309,7 @@ impl Out {
     pub fn finish(mut self, d: &Done) -> Option<Value> {
         let n_gen = d.generated;
         let timings = json!({"cache_n": d.cached, "prompt_n": d.prompt - d.cached, "prompt_ms": d.prompt_ms, "predicted_n": n_gen, "predicted_ms": d.gen_ms,
-            "prompt_per_second": (d.prompt - d.cached) as f64 * 1e3 / d.prompt_ms.max(1e-9), "predicted_per_second": n_gen as f64 * 1e3 / d.gen_ms.max(1e-9)});
+            "prompt_per_second": (d.prompt - d.cached) as f64 * 1e3 / d.prompt_ms.max(1.0), "predicted_per_second": n_gen as f64 * 1e3 / d.gen_ms.max(1e-9)});
         let oa_finish = match d.finish {
             Finish::Stop | Finish::StopSeq(_) | Finish::Gone => "stop",
             Finish::Length => "length",

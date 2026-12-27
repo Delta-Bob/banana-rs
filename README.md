@@ -48,14 +48,19 @@ cargo build --release
 ./target/release/banana serve -m muse:Q4_K
 ```
 
-in a terminal it shows what every request is doing, below a line for each finished one. it looks the same with one agent or many:
+in a terminal it shows a line for each finished request, and below the heading what is running now:
 ```
-19:58:21  #12    tools  context  105k,  99% cached | wrote   612 at  84 tok/s |       7.7 s  84 messages, 14 tools, reasoning high
-  #13    writing    312 tokens,  78 tok/s, context 104k
-  #14    reading  62.0k of 98.0k tokens, 63%
-  1 writing, 1 reading | 78 tok/s | context 166k of 1.05M, 15%
+19:58:21  #12    tools      105k    330    825    612     84     7.7s       -    0.4s    7.3s
+19:59:40  #3     done      99.2k  98.0k   1529   1.2k     79    1m22s    3.1s   1m04s   15.2s
+time      req    state   context    new  tok/s  wrote  tok/s    total    wait    read   write
+          #13    writing    104k                  312     78
+          #14    reading   98.0k  96.0k   1500  63% read
+1 writing, 1 reading, 78 tok/s, context pool 166k of 1.05M (15% full, past 45% in system RAM)
 ```
-the word after the number is how it ended: `done`, `tools` (it called some), `cut` (at its token limit), `gone` (the client left) or `error`.
+- `context` is all the tokens of the conversation, `new` those of the prompt that were not in the cache, and how fast it read them. `wrote` is the answer, and its speed
+- `state` is how it ended: `done`, `tools` (it called some), `cut` (at its token limit), `gone` (the client left) or `error`
+- `total` is the time it took: waiting for its turn, reading the prompt and writing
+- `past 45% in system RAM`: when the pool is fuller than that, vram has no more room, and the rest goes to system ram. that costs a little speed
 
 ## Other cli options:
 
@@ -63,7 +68,7 @@ the word after the number is how it ended: `done`, `tools` (it called some), `cu
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | context in tokens. for muse a pool that all conversations share, each up to 262144 |
-| `--parallel <n>` | `8` | the most conversations muse decodes at the same time, up to 16 |
+| `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
@@ -83,7 +88,7 @@ all of them do chat, reasoning, tools and images over openai/anthropic apis.
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room. what conversations have in common is read and stored once.
 
-each conversation needs some vram of its own, which a desktop on the same gpu can take: the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
+each conversation needs ~150 MB of its own, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 
 ```bash
 # four agents with up to 262k each. needs 32 GB of ram, as that does not fit in 16 GB of vram

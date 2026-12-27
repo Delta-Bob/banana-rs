@@ -10,7 +10,9 @@ use super::{Engine, KV_PAGE, Session};
 use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
 
 /// Snapshots per conversation (~70 MB each, ~90 with a half-size cache).
-pub(super) const SNAPS: usize = 16;
+const SNAPS: usize = 16;
+/// ... when RAM is short.
+pub(super) const FEW_SNAPS: usize = 4;
 /// Conversations of fewer tokens than this are read again rather than parked: an agent's first turns are worth it already.
 const SMALL: usize = 512;
 
@@ -70,12 +72,23 @@ impl Engine {
             return Ok(());
         }
         let size = self.on().rings.size;
-        let rings = if self.on().snaps.len() < SNAPS { Buffer::new(&self.ctx, size, Mem::Readback)? } else { thin(&mut self.on_mut().snaps, keep).rings };
+        let n = self.on().snaps.len();
+        let rings = if n < FEW_SNAPS || n < SNAPS && self.ram() >= self.to_come() + size { Buffer::new(&self.ctx, size, Mem::Readback)? } else { thin(&mut self.on_mut().snaps, keep).rings };
         self.begin()?;
         self.cmd.copy(&self.on().rings, 0, &rings, 0, size).end()?;
         self.cmd.submit_wait()?;
         self.on_mut().snaps.push(Snap { at, cold, rings });
         Ok(())
+    }
+
+    /// Frees some RAM: the oldest parked conversation, or a snapshot of the session with the most. False: there is none to spare.
+    pub(super) fn forget(&mut self) -> bool {
+        if !self.parked.is_empty() {
+            self.parked.remove(0);
+            return true;
+        }
+        let s = self.sessions.iter_mut().max_by_key(|s| s.snaps.len()).filter(|s| s.snaps.len() > FEW_SNAPS);
+        s.map(|s| thin(&mut s.snaps, usize::MAX)).is_some()
     }
 
     /// The last snapshot's position.

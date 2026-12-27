@@ -77,7 +77,7 @@ struct LayerA {
     kv: usize,
 }
 
-/// A conversation in VRAM: its caches, and where it is.
+/// A conversation: its caches, and where it is.
 struct Session {
     /// The local layers' KV rings, with a half-size cache also the global layers', then the drafter's.
     rings: Buffer,
@@ -102,10 +102,10 @@ struct Session {
 }
 
 impl Session {
-    /// `n_global` global layers; `rings`: bytes of its rings.
-    fn new(ctx: &Arc<Context>, n_global: usize, max_ctx: usize, stride: usize, rings: u64) -> Result<Self> {
+    /// `n_global` global layers; `rings`: bytes of its rings; `mem`: where they are.
+    fn new(ctx: &Arc<Context>, n_global: usize, max_ctx: usize, stride: usize, rings: u64, mem: Mem) -> Result<Self> {
         Ok(Self {
-            rings: Buffer::new(ctx, rings, Mem::Device)?,
+            rings: Buffer::new(ctx, rings, mem)?,
             global: (0..2 * n_global).map(|_| SparseBuffer::new(ctx, (max_ctx * stride / 2) as u64, KV_PAGE)).collect::<Result<_>>()?,
             snaps: Vec::new(),
             pos: 0,
@@ -115,7 +115,7 @@ impl Session {
             rows: (0, 1),
             parents: CHAIN,
             drafted: Default::default(),
-            mass: Buffer::new(ctx, n_global as u64 * mass_bytes(max_ctx), Mem::Device)?,
+            mass: Buffer::new(ctx, n_global as u64 * mass_bytes(max_ctx), mem)?,
             scan: None,
             used: 0,
         })
@@ -384,7 +384,7 @@ impl Engine {
         let slots = n_local * RING as u64 + half.as_ref().map_or(0, |h| n_global * h.1 as u64);
         let local_bytes = slots * ring_stride as u64 + if draft.is_some() { draft::KV_BYTES as u64 } else { 0 };
         let global_bytes = 2 * n_global * (max_ctx * stride / 2).next_multiple_of(KV_PAGE as usize) as u64;
-        let session = Session::new(&ctx, n_global as usize, max_ctx, stride, local_bytes)?;
+        let session = Session::new(&ctx, n_global as usize, max_ctx, stride, local_bytes, Mem::Device)?;
 
         let (_, text_scratch) = Scratch::new(0, chunk, kv_fmt, draft.is_some());
         let mut scratch_buf = SparseBuffer::new(&ctx, text_scratch.max(vision::SCRATCH_BYTES as u64), 2 << 20)?;

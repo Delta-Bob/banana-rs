@@ -40,8 +40,7 @@ pub struct Run {
     last: u32,
     max: usize,
     pub generated: usize,
-    /// When it got its first session.
-    start: Instant,
+    /// The time of the steps that read some of its prompt.
     prompt_ms: f64,
     first: Instant,
     beat: Instant,
@@ -68,7 +67,8 @@ impl Run {
         match self.left() {
             _ if self.waits(runs) => Doing::Waiting("for another request that reads the same"),
             0 => Doing::Writing { context: self.prompt + self.generated, tokens: self.generated, time: self.first.elapsed() },
-            left => Doing::Reading { at: self.at, of: self.at + left },
+            // what a paused one reads again is not timed
+            left => Doing::Reading { from: self.cached.unwrap_or(0).min(self.at), at: self.at, of: self.at + left, time: Duration::from_secs_f64(if self.generated > 0 { 0.0 } else { self.prompt_ms / 1e3 }) },
         }
     }
 
@@ -234,7 +234,7 @@ impl Model {
 
     /// Whether there is, or can be, a session for a `Run` beside `n` others.
     pub fn admits(&mut self, n: usize) -> Result<bool> {
-        Ok(n == 0 || self.runs() && (n < self.muse().sessions() || self.muse().add_session()?))
+        Ok(n == 0 || self.runs() && (n < self.muse().sessions() || self.muse().insist()?))
     }
 
     /// How many `Run`s fit at once.
@@ -242,9 +242,9 @@ impl Model {
         self.muse().seats()
     }
 
-    /// Tokens in the context pool, of how many.
-    pub fn context(&mut self) -> (usize, usize) {
-        match &self.e { Engine::Muse(e, _) => (e.held(), e.pool()), Engine::Qwen4(e, _) => (self.ctx - e.room(), self.ctx) }
+    /// Tokens in the context pool, how many VRAM has room for, and of how many.
+    pub fn context(&mut self) -> (usize, usize, usize) {
+        match &self.e { Engine::Muse(e, _) => (e.held(), e.in_vram(), e.pool()), Engine::Qwen4(e, _) => (self.ctx - e.room(), self.ctx, self.ctx) }
     }
 
     /// Begins a generation: `seat` comes next.
@@ -269,7 +269,6 @@ impl Model {
             seen,
             max: g.max_tokens.unwrap_or(usize::MAX),
             generated: 0,
-            start,
             prompt_ms: 0.0,
             first: start,
             beat: start,
@@ -296,7 +295,7 @@ impl Model {
         let at = self.place_prompt(&r.p, busy)?;
         (r.session, r.at) = (self.muse().current(), at);
         if r.cached.is_none() {
-            (r.cached, r.start) = (Some(at), Instant::now());
+            r.cached = Some(at);
         }
         r.after = coming.filter(|c| c.0 >= at + WORTH).map(|(to, i)| {
             runs[i].shared.push(to);
@@ -344,7 +343,7 @@ impl Model {
     /// One step: a chunk of the `prompts`, the first one's first, and some tokens for each of `runs`, whose prompts are in, if
     /// there is room for them. `out` gets the events of the run at an index, false: its client is gone. Returns those that are done.
     pub fn round(&mut self, prompts: &mut [&mut Run], runs: &mut [&mut Run], out: &mut dyn FnMut(usize, Ev) -> bool) -> Result<Vec<(usize, Done)>> {
-        let chunk = self.muse().chunk;
+        let (chunk, begin) = (self.muse().chunk, Instant::now());
         let ends = self.reach(prompts, if runs.is_empty() { chunk } else { chunk - ROWS })?;
         let read: usize = prompts.iter().zip(&ends).map(|(r, end)| end - r.at).sum();
         if read + runs.len() == 0 {
@@ -354,8 +353,7 @@ impl Model {
         let room = if read + runs.len() <= ROWS { ROWS - read } else { ROWS.min(read.next_multiple_of(256) - read) };
         let runs = if room < runs.len() { &mut [] } else { runs };
         let (spec, eos) = (self.spec, self.eos.clone());
-        for (i, r) in runs.iter_mut().enumerate().filter(|(_, r)| r.prompt_ms == 0.0) {
-            r.prompt_ms = r.start.elapsed().as_secs_f64() * 1e3;
+        for (i, r) in runs.iter_mut().enumerate().filter(|(_, r)| r.generated == 0) {
             r.first = Instant::now();
             out(i, Ev::Start { prompt: r.prompt, cached: r.cached.unwrap_or(0) });
         }
@@ -393,6 +391,9 @@ impl Model {
             e.select(r.session);
             if r.shared.contains(&end) || r.left() == 0 || e.snap_due(n) {
                 e.save()?;
+            }
+            if r.generated == 0 {
+                r.prompt_ms += begin.elapsed().as_secs_f64() * 1e3;
             }
         }
         let mut done = Vec::new();
