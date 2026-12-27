@@ -73,7 +73,7 @@ impl Engine {
         }
         let size = self.on().rings.size;
         let n = self.on().snaps.len();
-        let rings = if n < FEW_SNAPS || n < SNAPS && self.ram() >= self.to_come() + size { Buffer::new(&self.ctx, size, Mem::Readback)? } else { thin(&mut self.on_mut().snaps, keep).rings };
+        let rings = if n < FEW_SNAPS || n < SNAPS && self.spare(self.sessions.len(), size) { Buffer::new(&self.ctx, size, Mem::Readback)? } else { thin(&mut self.on_mut().snaps, keep).rings };
         self.begin()?;
         self.cmd.copy(&self.on().rings, 0, &rings, 0, size).end()?;
         self.cmd.submit_wait()?;
@@ -134,7 +134,7 @@ impl Engine {
     pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32) -> Result<usize> {
         let free = |i: &usize| busy >> i & 1 == 0;
         let mut keeps: Vec<usize> = self.sessions.iter().map(|s| s.keeps(ids, images)).collect();
-        let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > 0);
+        let parked = self.parked.iter().map(|p| p.reusable(ids, images)).max().filter(|&p| p > 0);
         let at = self.reusable(ids, images);
         // a session that goes on: from its last prompt's end, or losing little. What only starts like it may be another agent
         // with the same system prompt. Else the emptiest or longest unused one
@@ -154,15 +154,9 @@ impl Engine {
             if at < self.on().pos {
                 self.back_to(at)?;
             }
-        } else if let Some((p, _)) = parked.filter(|p| p.1 == at) {
-            // `park` may have put another one behind it, or dropped the oldest
-            let p = p.min(self.parked.len() - 1);
-            let p = if self.parked[p].reusable(ids, images) == at { p } else {
-                match self.parked.iter().position(|p| p.reusable(ids, images) == at) {
-                    Some(p) => p,
-                    None => { self.reset()?; return Ok(0) }
-                }
-            };
+        } else if parked == Some(at) {
+            // `park` may have dropped it
+            let Some(p) = self.parked.iter().rposition(|p| p.reusable(ids, images) == at) else { self.reset()?; return Ok(0) };
             let p = self.parked.remove(p);
             self.unpark(p, at)?;
         } else {
@@ -239,6 +233,14 @@ impl Engine {
         }
         self.save_keeping(at)?;
         let bytes = (self.kept(self.cur) * self.stride / 2) as u64;
+        let s = self.on();
+        let need = bytes * s.global.len() as u64 + s.snaps.len() as u64 * s.rings.size;
+        while !self.spare(self.sessions.len(), need) {
+            if self.parked.is_empty() {
+                return Ok(());
+            }
+            self.parked.remove(0);
+        }
         self.begin()?;
         let s = self.on();
         let kv = Buffer::new(&self.ctx, (bytes * s.global.len() as u64).max(4), Mem::Readback)?;

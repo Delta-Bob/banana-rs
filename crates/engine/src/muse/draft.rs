@@ -30,9 +30,9 @@ pub const RANK: usize = 256;
 pub const BLOCK: usize = 16;
 
 /// Tokens that `draft_all` drafts at once for each of `n` sessions, the known first one included: whole blocks for as many as fit
-/// a pass, else halves, as a step has few rows for each then.
+/// a pass, else halves or quarters, as a step has few rows for each then.
 pub fn block(n: usize) -> usize {
-    if n * BLOCK > ROWS { BLOCK / 2 } else { BLOCK }
+    [BLOCK, BLOCK / 2].into_iter().find(|b| n * b <= ROWS).unwrap_or(BLOCK / 4)
 }
 /// Candidates per position.
 pub const TOP: usize = 16;

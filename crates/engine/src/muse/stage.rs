@@ -17,7 +17,7 @@ use crate::convo::mem_available;
 
 /// VRAM left to the desktop, and for the scratch that images take.
 const SPARE: u64 = 192 << 20;
-/// RAM left to everything else when sessions are added.
+/// RAM left to everything else, and of what the GPU may use of it: when that runs out, the driver loses the device.
 const RAM_SPARE: u64 = 2 << 30;
 /// Sessions' shares of a layer that the ring holds: the attention of a layer takes them faster than PCIe brings them.
 const RING: u64 = 4;
@@ -295,21 +295,16 @@ impl Engine {
     fn place(&self, n: usize, pool: u64, ring: u64, host: u64) -> Option<Mem> {
         let pages = (n as u64 + 1) * 2 * self.stage.layers as u64 * KV_PAGE;
         let (mem, host) = if pages + self.own() + ring <= pool.min(self.stage.cap) { (Mem::Device, host) } else { (Mem::Upload, host + self.own()) };
-        let snaps: usize = (0..=n).map(|i| FEW_SNAPS.saturating_sub(self.sessions.get(i).map_or(0, |s| s.snaps.len()))).sum();
-        let need = self.to_come() + snaps as u64 * self.on().rings.size + host;
-        (n < self.most && ring <= pool && self.ram() >= need).then_some(mem)
+        (n < self.most && ring <= pool && self.spare(n + 1, host)).then_some(mem)
     }
 
-    /// What the context pool can still grow by.
-    pub(super) fn to_come(&self) -> u64 {
-        let has: u64 = self.sessions.iter().flat_map(|s| &s.global).map(|b| b.bound().0).sum();
-        ((self.pool * self.stride * self.stage.layers) as u64).saturating_sub(has)
-    }
-
-    /// System RAM that is free, and that the GPU may use.
-    pub(super) fn ram(&self) -> u64 {
+    /// Whether there is RAM for `more` bytes beside what `n` sessions may still need: the rest of the context pool, and a few
+    /// snapshots each.
+    pub(super) fn spare(&self, n: usize, more: u64) -> bool {
+        let snaps: usize = (0..n).map(|i| FEW_SNAPS.saturating_sub(self.sessions.get(i).map_or(0, |s| s.snaps.len()))).sum();
+        let kv = (self.pool.saturating_sub(self.held()) * self.stride * self.stage.layers) as u64;
         let gpu = self.ctx.memory_budget().iter().filter(|h| !h.2).map(|h| h.0.saturating_sub(h.1)).max().unwrap_or(u64::MAX);
-        mem_available().map_or(u64::MAX, |m| m.saturating_sub(RAM_SPARE)).min(gpu)
+        mem_available().map_or(gpu, |m| m.min(gpu)) >= RAM_SPARE + kv + snaps as u64 * self.on().rings.size + more
     }
 
     /// Makes another session, if there may be one more and memory for it.
