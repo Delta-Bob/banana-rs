@@ -4,6 +4,7 @@
 //! `muse_vision_smoke` needs MUSE_MMPROJ and optionally MUSE_VISION_CPU=1.
 //! `muse_sliding_window_wrap` needs MUSE_WRAP=1 (it prefills ~2100 tokens twice).
 //! `muse_snapshot_restore` needs MUSE_SNAP=1 (it prefills ~6300 tokens).
+//! `muse_recall` needs MUSE_RECALL=1 and MUSE_TEXT=<file> (pass phrases in a 1M-token haystack).
 //! MUSE_KV_VRAM=<bytes> caps the KV cache's VRAM, so that sessions spill to system RAM as they do near 4 x 262k.
 
 fn top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
@@ -401,6 +402,62 @@ fn muse_bench() -> anyhow::Result<()> {
             eprintln!("round at {pos}: draft {:.1} ms, verify {:.1} ms", t[0], t[1] - t[0]);
         }
     }
+    Ok(())
+}
+
+/// MUSE_RECALL=1 (or a comma list of lengths) with MUSE_TEXT=<file>: three pass phrases at 10%, 50% and 90% of one
+/// 1M-token haystack of that text (repeated if it is shorter), then a question about each, answered greedily: each answer must
+/// hold its phrase. q4r unless MUSE_KV. A 1M prefill takes about 12 minutes on an RX 9070.
+#[test]
+fn muse_recall() -> anyhow::Result<()> {
+    let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
+    let Ok(lens) = std::env::var("MUSE_RECALL") else { return Ok(()) };
+    let lens: Vec<usize> = if lens == "1" { vec![1 << 20] } else { lens.split(',').map(|m| m.parse()).collect::<Result<_, _>>()? };
+    let file = std::env::var("MUSE_TEXT").map_err(|_| anyhow::anyhow!("MUSE_RECALL needs MUSE_TEXT=<a text file>"))?;
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
+    let tok = text::Tokenizer::from_gguf(&model::gguf::Gguf::open(&path)?)?;
+    let text = tok.encode(&std::fs::read_to_string(file)?, false);
+    anyhow::ensure!(!text.is_empty(), "MUSE_TEXT is empty");
+    let mut e = engine::muse::Engine::load_with(&path, *lens.iter().max().unwrap(), None, &kv)?;
+    let facts = [("red door", "BLUE-OTTER-4127"), ("green gate", "AMBER-FALCON-9053"), ("grey vault", "COPPER-LYNX-2716")];
+    let mut failed = Vec::new();
+    for len in lens {
+        let needles: Vec<Vec<u32>> = facts.iter().map(|(what, phrase)| tok.encode(&format!("\nThe pass phrase for the {what} is {phrase}.\n"), false)).collect();
+        let asks: Vec<Vec<u32>> = facts.iter()
+            .map(|(what, _)| tok.encode(&format!("\n\nQuestion: what is the pass phrase for the {what}, mentioned above? Answer: The pass phrase for the {what} is"), false))
+            .collect();
+        const ANSWER: usize = 12;
+        let most_ask = asks.iter().map(Vec::len).max().unwrap();
+        anyhow::ensure!(most_ask + ANSWER <= 64, "a question and its answer must fit in a rewind");
+        let hay = len - needles.iter().map(Vec::len).sum::<usize>() - most_ask - ANSWER;
+        let mut t: Vec<u32> = (0..hay).map(|i| text[i % text.len()]).collect();
+        // the deepest first, so that the others' places stay where they were
+        for (needle, depth) in needles.iter().zip([0.1, 0.5, 0.9]).rev() {
+            let at = (hay as f64 * depth) as usize;
+            t.splice(at..at, needle.iter().copied());
+        }
+        e.reset()?;
+        let t0 = std::time::Instant::now();
+        e.prefill(&t)?;
+        eprintln!("prefill {}: {:.0} s", t.len(), t0.elapsed().as_secs_f64());
+        for ((what, phrase), ask) in facts.iter().zip(&asks) {
+            let mut l = e.prefill(ask)?;
+            let mut out = Vec::new();
+            for _ in 0..ANSWER {
+                let n = top(&l, 1)[0].0 as u32;
+                out.push(n);
+                l = e.step(n)?;
+            }
+            e.rewind(ask.len() + ANSWER);
+            let s = tok.decode(&out);
+            let ok = s.contains(phrase);
+            eprintln!("len {len}, the {what}: {} {s:?}", if ok { "PASS" } else { "FAIL" });
+            if !ok {
+                failed.push(format!("{len} {what}"));
+            }
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "recall failed: {}", failed.join(", "));
     Ok(())
 }
 

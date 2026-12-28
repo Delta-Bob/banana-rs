@@ -54,6 +54,8 @@ const SPLITS: usize = 3;
 /// ... and at most per session in a decode step of up to 16 tokens, one token block per KV head: 2 x 28 workgroups are two for each of
 /// the 28 WGPs, whose shared memory holds no more.
 const MAX_SPLITS: usize = 28;
+/// The most positions a session can have: those steps' attention lists at most 1024 tiles of 64 for each split (fattn.glsl MOST).
+pub const MOST_KEYS: usize = 1024 * MAX_SPLITS * 64;
 /// From this context on, a decode step's attention in global layers takes two dispatches (`Step`).
 const FAR: usize = 8192;
 /// Splits of those steps for the newest positions, which a half-size cache leaves to a ring.
@@ -311,6 +313,7 @@ impl Engine {
     /// ... that can have `n` sessions of up to `max_ctx` tokens, one now, more by `add_session`. `pool`: tokens in all of them.
     pub fn load_sessions(path: impl AsRef<Path>, max_ctx: usize, drafter: Option<&Path>, kv: &str, n: usize, pool: usize) -> Result<Self> {
         ensure!(max_ctx >= 1, "context must be positive");
+        ensure!(max_ctx <= MOST_KEYS, "Muse takes at most {MOST_KEYS} tokens in a conversation, not {max_ctx}");
         let kv_fmt = match kv {
             "f16" => KV_F16,
             "q8" => KV_Q8,
@@ -1031,7 +1034,7 @@ mod tests {
         buf.write(qn, &qw);
         buf.write(kn, &vec![1f32; HD]);
         // a chain, and a tree of two branches from token 0
-        for (pos0, parents, depth) in [3usize, 1_500, 70_000, 250_000].into_iter().flat_map(|p| [(p, CHAIN, [0, 1, 2, 3]), (p, Tree::new(&[0, 0, 0, 1]), [0, 1, 1, 2])]) {
+        for (pos0, parents, depth) in [3usize, 1_500, 70_000, 250_000, 600_000, (1 << 20) - 4].into_iter().flat_map(|p| [(p, CHAIN, [0, 1, 2, 3]), (p, Tree::new(&[0, 0, 0, 1]), [0, 1, 1, 2])]) {
             let x: Vec<f32> = (0..t * NQKV).map(|i| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0).collect();
             buf.write(0, &x);
             let norms = (buf.addr + qn as u64, buf.addr + kn as u64, eps);

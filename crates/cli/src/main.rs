@@ -41,10 +41,17 @@ enum Cmd {
         /// the same flags. Vision loads from an mmproj*.gguf next to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
-        /// Context, in tokens. Muse: a pool that all conversations share, each up to 262144 of them; when it is full, the
-        /// newest one pauses until there is room.
+        /// Context, in tokens: a pool that all conversations share, the only thing that sizes the KV cache. Each one can
+        /// grow to --max-len of it; when it is full, the newest one pauses until there is room. Qwen4 has one at a time.
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
+        /// The most tokens one conversation can have, never more than -c. Default: the length the model was trained for
+        /// (Muse 1048576, Qwen4 262144). Longer prompts are rejected.
+        #[arg(long)]
+        max_len: Option<usize>,
+        /// Allows a --max-len past the length the model was trained for, where its answers are untested.
+        #[arg(long)]
+        max_len_override: bool,
         /// KV cache format.
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
@@ -118,12 +125,38 @@ fn base_model(g: &model::gguf::Gguf) -> Result<String> {
     Ok(name.replace(' ', "-"))
 }
 
-/// The context the models were trained for.
-const MAX_CTX: usize = 262144;
+/// The context a model was trained for, by its architecture.
+fn trained_len(arch: &str) -> usize {
+    match arch {
+        "muse-glimmer" => 1 << 20,
+        _ => 262144,
+    }
+}
+
+/// What a conversation with the model at `path` can have, as `conversation_cap` makes it (without its checks).
+fn cap_of(path: &Path, s: &Settings) -> usize {
+    let arch = model::gguf::Gguf::open(path).ok().and_then(|g| g.str("general.architecture").ok().map(String::from));
+    s.max_len.unwrap_or(trained_len(arch.as_deref().unwrap_or(""))).min(s.ctx)
+}
+
+/// The most tokens one conversation can have: --max-len (default: the trained length), clamped to the pool.
+fn conversation_cap(s: &Settings, trained: usize, name: &str) -> Result<usize> {
+    let want = s.max_len.unwrap_or(trained);
+    anyhow::ensure!(want <= trained || s.max_len_override,
+        "--max-len {want} is past the {trained} tokens {name} was trained for (--max-len-override allows it)");
+    if want > s.ctx {
+        let what = if s.max_len.is_some() { format!("--max-len {want}") } else { format!("{name}'s trained length, {want}") };
+        eprintln!("  note      {what} is more than the -c pool: a conversation can have up to {} tokens", s.ctx);
+    }
+    Ok(want.min(s.ctx))
+}
 
 /// What every model the server loads gets: the serve flags.
 struct Settings {
+    /// the context pool
     ctx: usize,
+    max_len: Option<usize>,
+    max_len_override: bool,
     kv: String,
     parallel: usize,
     spec: bool,
@@ -200,7 +233,8 @@ impl Router {
         if let Some(d) = &draft {
             eprintln!("  draft     {drafter}, {}", d.display());
         }
-        let mut m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), s.ctx.min(MAX_CTX), &s.kv, s.spec, (s.parallel, s.ctx))?;
+        let cap = conversation_cap(s, trained_len(arch), self.build.map_or(fallback.as_str(), |b| b.name))?;
+        let mut m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), cap, &s.kv, s.spec, (s.parallel, s.ctx))?;
         let sp = m.sampling;
         let ctx = if m.runs() {
             let (seats, full) = (m.seats(), s.ctx / m.ctx);
@@ -340,9 +374,9 @@ fn fail(api: Api, req: Option<Request>, out: Out, msg: &str) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { model, ctx_size, kv, parallel, host, port, spec_off, vision_off, ngram_ram, ablate } => {
+        Cmd::Serve { model, ctx_size, max_len, max_len_override, kv, parallel, host, port, spec_off, vision_off, ngram_ram, ablate } => {
             engine::NGRAM_RAM.store(ngram_ram, std::sync::atomic::Ordering::Relaxed);
-            let s = Settings { ctx: ctx_size, kv, parallel: parallel as usize, spec: !spec_off, vision: !vision_off, ablate };
+            let s = Settings { ctx: ctx_size, max_len, max_len_override, kv, parallel: parallel as usize, spec: !spec_off, vision: !vision_off, ablate };
             serve(model, host, port, s)
         }
         Cmd::Models => {
@@ -357,12 +391,13 @@ fn main() -> Result<()> {
 
 fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<()> {
     anyhow::ensure!(s.ctx >= 4 && s.ctx % 4 == 0, "--ctx-size must be a positive multiple of 4");
+    anyhow::ensure!(s.max_len.is_none_or(|n| n >= 4 && n % 4 == 0), "--max-len must be a positive multiple of 4");
     // the port first: a bad --host or a port in use fails before the load
     let listener = std::net::TcpListener::bind((host.as_str(), port)).with_context(|| format!("{host}:{port}"))?;
     // -m: serve that model alone, no swapping
     let pinned = model.is_some();
     let (path, build) = resolve_model(model, s.vision)?;
-    let (vision, ctx) = (s.vision, s.ctx.min(MAX_CTX));
+    let vision = s.vision;
     // Keep the API's advertised local model name, but recognize the cached alias for routing.
     // Otherwise the first request by name unloads and reloads identical weights.
     let loaded = build.or_else(|| hub::BUILDS.iter().find(|b| {
@@ -378,19 +413,21 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
             build.map_or(name, |b| b.name.to_string())
         }
     };
-    let others = hub::BUILDS.iter().filter(|b| !pinned && b.cached(vision).is_some() && b.name != first).map(|b| b.name.to_string());
-    let ids: Vec<String> = std::iter::once(first.clone()).chain(others).collect();
-    eprintln!("serving {} on http://{host}:{port}", ids.join(", "));
+    let others = hub::BUILDS.iter().filter(|b| !pinned && b.name != first).filter_map(|b| Some((b.name.to_string(), b.cached(vision)?)));
+    // each with what a conversation can have
+    let ids: Vec<(String, usize)> = std::iter::once((first.clone(), router.path.clone())).chain(others)
+        .map(|(id, p)| { let cap = cap_of(&p, &router.s); (id, cap) }).collect();
+    eprintln!("serving {} on http://{host}:{port}", ids.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(", "));
     log::begin();
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || http::serve(listener, move |req| match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => req.respond(204, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n", None),
         ("GET", "/health" | "/v1/health") => reply(req, 200, &json!({"status": "ok"})),
         ("GET", "/v1/models" | "/models") => {
-            let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": ctx}})).collect();
+            let data: Vec<Value> = ids.iter().map(|(id, cap)| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": cap}})).collect();
             reply(req, 200, &json!({"object": "list", "data": data}));
         }
-        ("GET", "/props") => reply(req, 200, &json!({"model_path": ids[0], "default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": vision}})),
+        ("GET", "/props") => reply(req, 200, &json!({"model_path": ids[0].0, "default_generation_settings": {"n_ctx": ids[0].1}, "modalities": {"vision": vision}})),
         ("POST", path) => {
             let Some(endpoint) = Endpoint::post(path) else { return not_found(req) };
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
