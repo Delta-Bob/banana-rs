@@ -51,7 +51,8 @@ shared uint wanted;   // the last tile, + 1, whose values some wave needs
 // A long context takes a decode step two dispatches: SCAN reads only the keys and finds `mass` and its sums, then PICK works on
 // the tiles that matter, for steps to come as well: tokens near each other look at about the same ones. Longer chunks go by the sums so far, from the newest tile on (ALL).
 // EXACT: ALL that leaves nothing out.
-const uint ALL = 0u, SCAN = 1u, PICK = 2u, EXACT = 3u, MOST = 512u;
+// MOST: tiles a split can have, as many as 1024 * splits * 64 positions take (muse.rs MOST_KEYS)
+const uint ALL = 0u, SCAN = 1u, PICK = 2u, EXACT = 3u, MOST = 1024u;
 shared uint list[MOST], listed;   // a tile, and a bit from the 16th on for each wave it matters to
 // A wave leaves out a tile to which none of its rows gives this share of its attention. PICK needs a finer one: ALL overrates
 // the tiles, and in a long context many small ones add up.
@@ -194,7 +195,7 @@ void main() {
                 m = mn;
             }
         }
-        if (tid < MOST) list[tid] = 0u;
+        for (uint i = tid; i < MOST; i += gl_WorkGroupSize.x) list[i] = 0u;
         barrier();
         // a wave's 32 lanes look at two tiles at a time, 8 pairs at once
         float least = m + log2(e * SHARE);

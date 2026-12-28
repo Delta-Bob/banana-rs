@@ -42,7 +42,7 @@ cargo build --release
 
 ## How to run
 ```bash
-# creates a server at 127.0.0.1:8080 with a default context of 262,144 tokens at q4_r kv quantisation.
+# creates a server at 127.0.0.1:8080 with a context pool of 262,144 tokens at q4_r kv quantisation.
 ./target/release/banana serve -m unsloth:UD-Q4_K_M
 # same for muse
 ./target/release/banana serve -m muse:Q4_K
@@ -67,7 +67,9 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 | flag | default | what it does |
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
-| `-c, --ctx-size <n>` | `262144` | context in tokens. for muse a pool that all conversations share, each up to 262144 |
+| `-c, --ctx-size <n>` | `262144` | the context pool in tokens: what all conversations share, and the only thing that sizes the kv cache |
+| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4. never more than `-c`; longer prompts are rejected |
+| `--max-len-override` | off | lets `--max-len` go past the trained length, where answers are untested |
 | `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
@@ -86,18 +88,24 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 all of them do chat, reasoning, tools and images over openai/anthropic apis.
 
 ## Several agents at once
-send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room. what conversations have in common is read and stored once.
+send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.
 
-each conversation needs ~150 MB of its own, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
+any one conversation can grow to `--max-len` of the pool: by default the 1,048,576 tokens muse was trained for, or all of `-c` if that is less.
+
+each conversation needs ~150 MB of its own at a cap of 262k, ~230 MB at 1M, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 
 ```bash
-# four agents with up to 262k each. needs 32 GB of ram, as that does not fit in 16 GB of vram
+# a pool of 1M: one conversation up to 1M, or several that share it. needs 32 GB of ram, as that does not fit in 16 GB of vram
 ./target/release/banana serve -m muse:Q4_K -c 1048576
+# one conversation up to 512k at a time, the others wait
+./target/release/banana serve -m muse:Q4_K -c 524288 --parallel 1
 ```
 
 | decode, all together | 4 agents busy | 4 agents that start together, until the last is done |
 |---|---:|---:|
 | 254k context each, all different | 346 tok/s | 258 tok/s |
+
+measured with `-c 1048576 --max-len 262144`.
 
 prompts are read one after another, a bit under 3 minutes for each 254k.
 
