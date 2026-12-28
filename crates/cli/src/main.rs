@@ -717,3 +717,19 @@ fn post_routes() {
     assert!(Endpoint::post("/v1/messages/count_tokens") == Some(Endpoint::CountTokens));
     assert!(Endpoint::post("/v1/messages/other").is_none());
 }
+
+#[test]
+fn conversation_caps() {
+    let s = |ctx, max_len, max_len_override| Settings { ctx, max_len, max_len_override, kv: "q4r".into(), parallel: 16, spec: true, vision: true, ablate: None };
+    let (muse, qwen4) = (trained_len("muse-glimmer"), trained_len("qwen4exp"));
+    assert_eq!((muse, qwen4), (1 << 20, 262144));
+    // the trained length, clamped to the pool
+    assert_eq!(conversation_cap(&s(262144, None, false), muse, "muse").unwrap(), 262144);
+    assert_eq!(conversation_cap(&s(524288, None, false), muse, "muse").unwrap(), 524288);
+    assert_eq!(conversation_cap(&s(2 << 20, None, false), muse, "muse").unwrap(), 1 << 20);
+    assert_eq!(conversation_cap(&s(1 << 20, None, false), qwen4, "qwen4").unwrap(), 262144);
+    // --max-len below it, and past it only with the override
+    assert_eq!(conversation_cap(&s(1 << 20, Some(131072), false), muse, "muse").unwrap(), 131072);
+    assert!(conversation_cap(&s(1 << 20, Some(524288), false), qwen4, "qwen4").is_err());
+    assert_eq!(conversation_cap(&s(1 << 20, Some(524288), true), qwen4, "qwen4").unwrap(), 524288);
+}
