@@ -478,6 +478,7 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
     let mut pending: Vec<(JobReply, chat::Run)> = Vec::new();
     // time that decoding is owed for a long prompt's chunks
     let mut owed = Duration::ZERO;
+    let mut turn = 0usize;
     loop {
         let idle = active.is_empty() && pending.is_empty() && waiting.jobs.is_empty();
         if let Some(m) = &mut router.m {
@@ -572,8 +573,7 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
         }
         let t = Instant::now();
         // prompts first: rounds pay with many sessions. Only a long prompt shares the time with those that already decode, beyond
-        // what they get in its steps. Next is the prompt that would be read first had each started when it came: short ones
-        // pass a long one, but not forever
+        // what they get in its steps
         let decoding = active.iter().any(|(_, r)| r.left() == 0);
         let waits: Vec<bool> = active.iter().map(|(_, r)| r.waits(active.iter().map(|a| &a.1))).collect();
         let (mut at, mut outs, mut runs, mut prompts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -583,10 +583,18 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                 outs.push(&mut reply.out);
                 runs.push(run);
             } else if !waits[i] && (!decoding || owed.is_zero()) {
-                prompts.push((reply.at + run.reads(), run));
+                prompts.push((reply.at, run));
             }
         }
-        prompts.sort_by_key(|p| p.0);
+        // the shortest first; but every third step is for the one that came first, or a long one might never get through
+        prompts.sort_by_key(|(at, r)| *at + 8 * r.reads());
+        if !prompts.is_empty() {
+            turn += 1;
+            if turn % 3 == 0 {
+                let first = (0..prompts.len()).min_by_key(|&i| prompts[i].0).unwrap();
+                prompts[..=first].rotate_right(1);
+            }
+        }
         let mut prompts: Vec<_> = prompts.into_iter().map(|p| p.1).collect();
         let long = decoding && prompts.first().is_some_and(|r| r.left() > LONG);
         match m.round(&mut prompts, &mut runs, &mut |i, ev| outs[i].ev(ev)) {
