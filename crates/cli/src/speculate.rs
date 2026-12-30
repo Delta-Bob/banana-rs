@@ -37,8 +37,8 @@ impl Lookahead {
         self.long.get(&suffix(history)?).copied().flatten()
     }
 
-    /// Verify up to `limit` tokens beginning with the most recently emitted token.
-    pub fn step(&mut self, engine: &mut Engine, emitted: &[u32], limit: usize) -> Result<Vec<u32>> {
+    /// Verify up to `limit` tokens beginning with the most recently emitted token. Also returns how many were drafts.
+    pub fn step(&mut self, engine: &mut Engine, emitted: &[u32], limit: usize) -> Result<(Vec<u32>, usize)> {
         self.observe(emitted);
         let limit = limit.min(NT).min(engine.room());
         let mut candidate = vec![*emitted.last().unwrap()];
@@ -70,6 +70,7 @@ impl Lookahead {
             }
         }
         let verified = engine.verify_top(&candidate)?;
+        let drafted = candidate.len() - 1;
         let accepted = verified
             .iter()
             .zip(&candidate[1..])
@@ -80,7 +81,7 @@ impl Lookahead {
         candidate.truncate(accepted + 1);
         candidate.remove(0);
         candidate.push(verified[accepted]);
-        Ok(candidate)
+        Ok((candidate, drafted))
     }
 }
 

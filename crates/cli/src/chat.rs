@@ -56,7 +56,7 @@ pub enum Ev {
     /// still working, with nothing to show yet (now and then)
     Wait,
     /// the same, and what it is at (Qwen4 only: Muse's `Run`s are asked)
-    Progress(Doing),
+    Progress(Doing, Counts),
     /// the prompt is in: its token count, of which `cached` came from the prompt cache
     Start { prompt: usize, cached: usize },
     Think(String),
@@ -76,11 +76,24 @@ pub enum Finish {
 
 pub struct Done {
     pub finish: Finish,
+    pub n: Counts,
+}
+
+/// What a request has had so far.
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
     pub prompt: usize,
+    /// Prompt tokens that came from the prompt cache, and those the model read: again, if it was paused.
     pub cached: usize,
+    pub read: usize,
     pub generated: usize,
+    /// Draft tokens, and how many of them the model agreed with.
+    pub drafted: usize,
+    pub accepted: usize,
     pub prompt_ms: f64,
     pub gen_ms: f64,
+    /// When it had its first token.
+    pub first: Option<Instant>,
 }
 
 enum Engine {
@@ -218,9 +231,14 @@ impl Model {
         let from = self.place_prompt(&p, 0)?;
         let prompt::Prompt { ids, thinking, .. } = p;
         let n = ids.len();
+        let mut c = Counts { prompt: n, cached: from, ..Counts::default() };
         if from < n - 1 {
-            out(Ev::Progress(Doing::Reading { from, at: from, of: n, time: t0.elapsed() }));
-            self.e.prefill_with(&ids[from..n - 1], &mut |done| { out(Ev::Progress(Doing::Reading { from, at: from + done, of: n, time: t0.elapsed() })); })?;
+            let mut reading = |read| {
+                let time = t0.elapsed();
+                out(Ev::Progress(Doing::Reading { from, at: from + read, of: n, time }, Counts { read, prompt_ms: time.as_secs_f64() * 1e3, ..c }));
+            };
+            reading(0);
+            self.e.prefill_with(&ids[from..n - 1], &mut reading)?;
         }
         self.e.save()?;
         if self.spec && let Engine::Qwen4(e, _) = &mut self.e {
@@ -230,35 +248,35 @@ impl Model {
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
         let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
-        let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        (c.read, c.prompt_ms) = (n - from, t0.elapsed().as_secs_f64() * 1e3);
         if !out(Ev::Start { prompt: n, cached: from }) {
-            return Ok(Done { finish: Finish::Gone, prompt: n, cached: from, generated: 0, prompt_ms, gen_ms: 0.0 });
+            return Ok(Done { finish: Finish::Gone, n: c });
         }
 
         let t1 = Instant::now();
+        c.first = Some(t1);
         let s = g.sampling;
         let mut rng = initial_seed(s);
         let vocab = logits.len();
         let mut p = Parser::new(thinking, &g.stop, &g.tools, self.muse);
         let max = g.max_tokens.unwrap_or(usize::MAX);
-        let mut generated = 0;
         let mut next = vec![sample(&logits, &s, &mut rng)];
         let profile_decode = std::env::var_os("BANANA_PROFILE").is_some();
-        let mut proposals = 0;
-        let mut accepted = 0;
         let mut draft_time = std::time::Duration::ZERO;
         let mut verify_time = std::time::Duration::ZERO;
         let mut beat = Instant::now();
         let finish = 'run: loop {
             // a tool call is only sent once complete
             if beat.elapsed().as_millis() >= 250 {
-                if !out(Ev::Progress(Doing::Writing { context: n + generated, tokens: generated, time: t1.elapsed() })) {
+                let time = t1.elapsed();
+                c.gen_ms = time.as_secs_f64() * 1e3;
+                if !out(Ev::Progress(Doing::Writing { context: n + c.generated, tokens: c.generated, time }, c)) {
                     break Finish::Gone;
                 }
                 beat = Instant::now();
             }
             for &t in &next {
-                generated += 1;
+                c.generated += 1;
                 if self.eos.contains(&t) {
                     break 'run p.end(out).unwrap_or(Finish::Stop);
                 }
@@ -267,7 +285,7 @@ impl Model {
                     None if !p.alive() => break 'run Finish::Gone,
                     None => {}
                 }
-                if generated >= max || self.e.room() == 0 {
+                if c.generated >= max || self.e.room() == 0 {
                     p.end(out);
                     break 'run Finish::Length;
                 }
@@ -278,7 +296,12 @@ impl Model {
                     vec![sample(engine.verify_view(&[x])?, &s, &mut rng)]
                 }
                 (Engine::Muse(..), _) => unreachable!("Muse generates in `Run`s"),
-                (Engine::Qwen4(e, _), Some(lookup)) => lookup.step(e, &next, max - generated + 1)?,
+                (Engine::Qwen4(e, _), Some(lookup)) => {
+                    let (next, drafted) = lookup.step(e, &next, max - c.generated + 1)?;
+                    c.drafted += drafted;
+                    c.accepted += next.len() - 1;
+                    next
+                }
                 (Engine::Qwen4(e, _), _) => {
                     let start_draft = profile_decode.then(Instant::now);
                     e.draft(&next)?;
@@ -289,12 +312,12 @@ impl Model {
                     let logits = e.verify_view(&[x, d])?;
                     if let Some(start) = start_verify { verify_time += start.elapsed(); }
                     let target = Distribution::new(&logits[..vocab], &s);
-                    proposals += 1;
+                    c.drafted += 1;
                     let offered = proposal.probability(d);
                     let wanted = target.probability(d);
                     let draw = uniform(&mut rng);
                     if wanted >= offered || draw * offered < wanted {
-                        accepted += 1;
+                        c.accepted += 1;
                         vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
                     } else {
                         e.rewind(1);
@@ -308,10 +331,11 @@ impl Model {
                 Engine::Qwen4(e, _) => (e.profile(false)?, e.cache_hit_rate()),
                 Engine::Muse(..) => (Vec::new(), 0.0), // preserve the profile log format
             };
-            eprintln!("  decode profile: {accepted}/{proposals} sampled drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
-                100.0 * hits, draft_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64,
-                verify_time.as_secs_f64() * 1000.0 / proposals.max(1) as f64, &kernels);
+            eprintln!("  decode profile: {}/{} drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
+                c.accepted, c.drafted, 100.0 * hits, draft_time.as_secs_f64() * 1000.0 / c.drafted.max(1) as f64,
+                verify_time.as_secs_f64() * 1000.0 / c.drafted.max(1) as f64, &kernels);
         }
-        Ok(Done { finish, prompt: n, cached: from, generated, prompt_ms, gen_ms: t1.elapsed().as_secs_f64() * 1e3 })
+        c.gen_ms = t1.elapsed().as_secs_f64() * 1e3;
+        Ok(Done { finish, n: c })
     }
 }

@@ -89,7 +89,7 @@ fn decode(engine: &mut Engine, prompt: &[u32], prefix: usize, output: usize) -> 
     let mut generated = 1;
     let start = Instant::now();
     while generated < output {
-        next = lookup.step(engine, &next, output - generated)?;
+        next = lookup.step(engine, &next, output - generated)?.0;
         generated += next.len();
     }
     Ok(output as f64 / start.elapsed().as_secs_f64())

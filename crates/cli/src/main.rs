@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use api::{Api, Out};
 use http::Request;
-use log::{Doing, Now, request};
+use log::{Doing, Now, Row, request};
 
 #[derive(Parser)]
 #[command(name = "banana", about = "Qwen4 / Muse Glimmer inference server")]
@@ -427,6 +427,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
             let data: Vec<Value> = ids.iter().map(|(id, cap)| json!({"id": id, "object": "model", "created": 0, "owned_by": "banana", "meta": {"n_ctx_train": cap}})).collect();
             reply(req, 200, &json!({"object": "list", "data": data}));
         }
+        ("GET", "/metrics") => req.respond(200, "", Some(&log::metrics())),
         ("GET", "/props") => reply(req, 200, &json!({"model_path": ids[0].0, "default_generation_settings": {"n_ctx": ids[0].1}, "modalities": {"vision": vision}})),
         ("POST", path) => {
             let Some(endpoint) = Endpoint::post(path) else { return not_found(req) };
@@ -481,15 +482,15 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
     let mut turn = 0usize;
     loop {
         let idle = active.is_empty() && pending.is_empty() && waiting.jobs.is_empty();
-        if let Some(m) = &mut router.m {
-            log::status(idle, || Now {
-                rows: active.iter().map(|(_, r)| (r.id, r.doing(active.iter().map(|a| &a.1))))
-                    .chain(pending.iter().map(|(_, r)| (r.id, Doing::Waiting("for room in the context pool")))).collect(),
-                written: active.iter().chain(&pending).map(|(_, r)| r.generated).sum(),
+        log::status(idle, || {
+            let row = |(j, r): &(JobReply, chat::Run), doing| Row { id: r.id, at: j.at, doing, n: r.counts() };
+            Now {
+                rows: active.iter().map(|a| row(a, a.1.doing(active.iter().map(|a| &a.1))))
+                    .chain(pending.iter().map(|p| row(p, Doing::Waiting("for room in the context pool")))).collect(),
                 queued: waiting.jobs.len(),
-                context: m.context(),
-            });
-        }
+                model: router.m.as_mut().map(|m| log::Model { name: router.build.map_or(m.name.clone(), |b| b.name.into()), max_len: m.ctx, context: m.context() }),
+            }
+        });
         if idle {
             match waiting.rx.recv() {
                 Ok(job) => waiting.jobs.push_back(job),
@@ -513,6 +514,7 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                     reject(id, job, &e);
                     continue;
                 }
+                let build = router.build;
                 let m = match router.model() {
                     Ok(m) => m,
                     Err(e) => {
@@ -523,12 +525,13 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                 let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
                 if !m.runs() {
                     let mut beat = Instant::now();
-                    let of = m.ctx;
+                    let (of, name, at) = (m.ctx, build.map_or(m.name.clone(), |b| b.name.into()), reply.at);
                     let result = m.generate(&g, &mut |ev| {
                         waiting.tend();
-                        if let chat::Ev::Progress(doing) = ev {
-                            let (context, written) = match doing { Doing::Writing { context, tokens, .. } => (context, tokens), Doing::Reading { at, .. } => (at, 0), Doing::Waiting(_) => (0, 0) };
-                            log::status(false, || Now { rows: vec![(id, doing)], written, queued: waiting.jobs.len(), context: (context, of, of) });
+                        if let chat::Ev::Progress(doing, n) = ev {
+                            let context = match doing { Doing::Writing { context, .. } => context, Doing::Reading { at, .. } => at, Doing::Waiting(_) => 0 };
+                            let model = || Some(log::Model { name: name.clone(), max_len: of, context: (context, of, of) });
+                            log::status(false, || Now { rows: vec![Row { id, at, doing, n }], queued: waiting.jobs.len(), model: model() });
                             if beat.elapsed().as_secs() < 2 {
                                 return true;
                             }
@@ -632,19 +635,17 @@ fn not_found(req: Request) {
 }
 
 /// Fails a request that no model could take.
-fn reject(id: usize, Job { connection, endpoint, body, .. }: Job, e: &anyhow::Error) {
+fn reject(id: usize, Job { at, connection, endpoint, body }: Job, e: &anyhow::Error) {
     let api = endpoint.api();
-    log::line(&request(id, &log::red("error"), &e.to_string()));
+    log::failed(id, at, &e.to_string());
     let (req, out) = connection.reply_to(api, body["model"].as_str().unwrap_or(""), &body);
     fail(api, req, out, &e.to_string());
 }
 
 fn outcome(f: &chat::Finish) -> String {
     match f {
-        chat::Finish::Stop | chat::Finish::StopSeq(_) => "done".into(),
-        chat::Finish::Tools => "tools".into(),
-        chat::Finish::Length => log::yellow("cut"), // at its limit, or the context's
-        chat::Finish::Gone => log::yellow("gone"),
+        chat::Finish::Length | chat::Finish::Gone => log::yellow(log::ended(f)),
+        _ => log::ended(f).into(),
     }
 }
 
@@ -663,14 +664,14 @@ impl JobReply {
         let Self { api, id, at, about, req, out } = self;
         match result {
             Ok(d) => {
-                log::finished(d.generated);
+                log::finished(id, at, &d);
                 log::line(&request(id, &outcome(&d.finish), &log::done(&d, at.elapsed().as_secs_f64())));
                 if let (Some(b), Some(req)) = (out.finish(&d), req) {
                     reply(req, 200, &b);
                 }
             }
             Err(e) => {
-                log::line(&request(id, &log::red("error"), &format!("{e}  {}", log::dim(&about))));
+                log::failed(id, at, &format!("{e}  {}", log::dim(&about)));
                 fail(api, req, out, &e.to_string());
             }
         }
@@ -685,7 +686,7 @@ fn prepare_job(m: &chat::Model, id: usize, Job { at, connection, endpoint, body 
     let g = match api::parse(api, &body, m) {
         Ok(g) => g,
         Err(e) => {
-            log::line(&request(id, &log::red("error"), &format!("bad request: {e}")));
+            log::failed(id, at, &format!("bad request: {e}"));
             fail(api, req, out, &e.to_string());
             return None;
         }
@@ -694,7 +695,7 @@ fn prepare_job(m: &chat::Model, id: usize, Job { at, connection, endpoint, body 
         match (m.count(&g), req) {
             (Ok(n), Some(req)) => reply(req, 200, &json!({"input_tokens": n})),
             (Err(e), req) => {
-                log::line(&request(id, &log::red("error"), &e.to_string()));
+                log::failed(id, at, &e.to_string());
                 fail(api, req, out, &e.to_string());
             }
             _ => {}

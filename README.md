@@ -62,6 +62,29 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 - `total` is the time it took: waiting for its turn, reading the prompt and writing
 - `past 45% in system RAM`: when the pool is fuller than that, vram has no more room, and the rest goes to system ram. that costs a little speed
 
+## Metrics
+`GET /metrics` has the same as JSON, for monitors. it never waits for the gpu, so ask as often as you like: it is updated about every 250 ms, or after the step that is running, but not while a model loads.
+
+```json
+{
+  "started": 1767139200000, "now_ms": 84210, "model": "muse:Q4_K",
+  "context": {"used": 166000, "vram": 471860, "size": 1048576, "max_len": 1048576},
+  "queued": 0,
+  "active": [{"id": 13, "state": "writing", "arrived_ms": 79800, "first_token_ms": 80310, "prompt": 103880, "cached": 103550, "read": 330,
+    "generated": 312, "drafted": 610, "accepted": 254, "read_ms": 400, "write_ms": 3900}],
+  "ended": [{"id": 12, "state": "tools", "ended_ms": 79100, "...": "as above"}],
+  "total": {"finished": 12, "errors": 0, "prompt": 951000, "cached": 902000, "read": 49000, "generated": 7300, "drafted": 14100, "accepted": 5900}
+}
+```
+- `started` is when the server did, in unix ms. every `_ms` that is a moment counts from there, and `now_ms` is when all of this was so
+- `total` only grows, and has the running requests in it: for a speed, divide how much it grew by how much `now_ms` did
+- `id` is the number in the log. `queued` requests have none yet
+- `state` in `active` is `reading`, `writing` or `waiting` (`why` says for what). `ended` has the last 64 requests, with the states of the log. an `error` has no counts
+- `read` are the prompt tokens that were not `cached`, so far. a paused request may read some again
+- `read_ms` and `write_ms` are how long it has been doing that, `first_token_ms` is null until there is one
+- `drafted` and `accepted` are tokens of speculative decoding: guessed, and right
+- `context` is the pool: tokens in it, how many vram has room for, its size, and the most one conversation can have. null until a model is loaded, like `model`
+
 ## Other cli options:
 
 | flag | default | what it does |

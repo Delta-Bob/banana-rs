@@ -1,14 +1,15 @@
 //! What `serve` prints: a table with a line for each request when it is over, and in a terminal, below them, its heading and
 //! what is going on now: a line per request and one for the whole. Without a terminal, only the latter, once a minute.
+//! `metrics` has the same for programs.
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::chat::Done;
-#[cfg(test)]
-use crate::chat::Finish;
+use serde_json::{Value, json};
+
+use crate::chat::{Counts, Done, Finish};
 
 /// What a request is at, and why it waits.
 #[derive(Clone, Copy)]
@@ -24,12 +25,29 @@ struct Log {
     /// The lines below the log, and when they were drawn.
     block: Vec<String>,
     drawn: Option<Instant>,
-    /// Tokens that finished requests wrote, and all written at some moments of the last seconds.
-    finished: usize,
+    /// All written at some moments of the last seconds.
     written: VecDeque<(Instant, usize)>,
+    /// The sums of the finished requests, how many there were, and how many failed.
+    total: Counts,
+    finished: usize,
+    errors: usize,
+    /// The last `KEPT` that ended, as `metrics` shows them.
+    ended: VecDeque<Value>,
+    /// What `metrics` answers, and when that was so.
+    metrics: String,
+    made: Option<Instant>,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { block: Vec::new(), drawn: None, finished: 0, written: VecDeque::new() });
+static LOG: Mutex<Log> = Mutex::new(Log::new());
+
+/// When the server started: `metrics` counts its times from here.
+static START: LazyLock<(Instant, SystemTime)> = LazyLock::new(|| (Instant::now(), SystemTime::now()));
+
+/// Requests that `metrics` still has after their end.
+const KEPT: usize = 64;
+
+/// How often what is going on is looked at.
+const EVERY: Duration = Duration::from_millis(250);
 
 /// The speed of the whole is that of this long.
 const WINDOW: Duration = Duration::from_secs(5);
@@ -74,7 +92,66 @@ pub fn time(s: f64) -> String {
     if s < 59.95 { format!("{s:.1}s") } else { format!("{}m{:02}s", s.round() as u64 / 60, s.round() as u64 % 60) }
 }
 
+fn since_start(t: Instant) -> u64 {
+    t.saturating_duration_since(START.0).as_millis() as u64
+}
+
+/// How a request ended, as the log and `metrics` call it.
+pub fn ended(f: &Finish) -> &'static str {
+    match f {
+        Finish::Stop | Finish::StopSeq(_) => "done",
+        Finish::Tools => "tools",
+        Finish::Length => "cut", // at its limit, or the context's
+        Finish::Gone => "gone",
+    }
+}
+
+/// A request in `metrics`.
+fn entry(id: usize, state: &str, at: Instant, n: &Counts) -> Value {
+    json!({"id": id, "state": state, "arrived_ms": since_start(at), "first_token_ms": n.first.map(since_start),
+        "prompt": n.prompt, "cached": n.cached, "read": n.read, "generated": n.generated, "drafted": n.drafted, "accepted": n.accepted,
+        "read_ms": n.prompt_ms.round() as u64, "write_ms": n.gen_ms.round() as u64})
+}
+
 impl Log {
+    const fn new() -> Self {
+        let total = Counts { prompt: 0, cached: 0, read: 0, generated: 0, drafted: 0, accepted: 0, prompt_ms: 0.0, gen_ms: 0.0, first: None };
+        Self { block: Vec::new(), drawn: None, written: VecDeque::new(), total, finished: 0, errors: 0, ended: VecDeque::new(), metrics: String::new(), made: None }
+    }
+
+    /// A request is over: `last` is what `metrics` says of it from now on.
+    fn end(&mut self, mut last: Value) {
+        last["ended_ms"] = since_start(Instant::now()).into();
+        self.ended.push_back(last);
+        if self.ended.len() > KEPT {
+            self.ended.pop_front();
+        }
+    }
+
+    fn measure(&mut self, now: &Now) {
+        let sum = |f: fn(&Counts) -> usize| f(&self.total) + now.rows.iter().map(|r| f(&r.n)).sum::<usize>();
+        let active: Vec<Value> = now.rows.iter().map(|r| match r.doing {
+            Doing::Waiting(why) => {
+                let mut e = entry(r.id, "waiting", r.at, &r.n);
+                e["why"] = why.into();
+                e
+            }
+            Doing::Reading { .. } => entry(r.id, "reading", r.at, &r.n),
+            Doing::Writing { .. } => entry(r.id, "writing", r.at, &r.n),
+        }).collect();
+        self.metrics = json!({
+            "started": START.1.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            "now_ms": since_start(Instant::now()),
+            "model": now.model.as_ref().map(|m| &m.name),
+            "context": now.model.as_ref().map(|m| json!({"used": m.context.0, "vram": m.context.1, "size": m.context.2, "max_len": m.max_len})),
+            "queued": now.queued,
+            "active": active,
+            "ended": self.ended,
+            "total": {"finished": self.finished, "errors": self.errors, "prompt": sum(|n| n.prompt), "cached": sum(|n| n.cached), "read": sum(|n| n.read),
+                "generated": sum(|n| n.generated), "drafted": sum(|n| n.drafted), "accepted": sum(|n| n.accepted)},
+        }).to_string();
+    }
+
     /// Prints `lines` where the block was, and the block again.
     fn draw(&self, before: usize, lines: &str) {
         let up = if before > 0 { format!("\x1b[{before}A\x1b[J") } else { String::new() };
@@ -85,12 +162,13 @@ impl Log {
 
     fn speed(&mut self, tokens: usize) -> f64 {
         let now = Instant::now();
-        self.written.push_back((now, self.finished + tokens));
+        let all = self.total.generated + tokens;
+        self.written.push_back((now, all));
         while self.written.len() > 2 && now - self.written[1].0 > WINDOW {
             self.written.pop_front();
         }
         let first = self.written[0];
-        (self.finished + tokens).saturating_sub(first.1) as f64 / (now - first.0).as_secs_f64().max(0.25)
+        all.saturating_sub(first.1) as f64 / (now - first.0).as_secs_f64().max(0.25)
     }
 }
 
@@ -105,22 +183,54 @@ pub fn clear() {
     let mut log = LOG.lock().unwrap();
     let before = std::mem::take(&mut log.block).len();
     log.draw(before, "");
-    log.drawn = None;
+    (log.drawn, log.made) = (None, None);
 }
 
-/// A request is over that wrote this many tokens.
-pub fn finished(tokens: usize) {
-    LOG.lock().unwrap().finished += tokens;
+/// Request `id`, which came `at`, is over.
+pub fn finished(id: usize, at: Instant, d: &Done) {
+    let mut log = LOG.lock().unwrap();
+    let (t, n) = (&mut log.total, &d.n);
+    for (t, n) in [(&mut t.prompt, n.prompt), (&mut t.cached, n.cached), (&mut t.read, n.read), (&mut t.generated, n.generated), (&mut t.drafted, n.drafted), (&mut t.accepted, n.accepted)] {
+        *t += n;
+    }
+    log.finished += 1;
+    log.end(entry(id, ended(&d.finish), at, n));
+}
+
+/// Request `id`, which came `at`, failed: prints why.
+pub fn failed(id: usize, at: Instant, why: &str) {
+    line(&request(id, &red("error"), why));
+    let mut log = LOG.lock().unwrap();
+    log.errors += 1;
+    log.end(json!({"id": id, "state": "error", "arrived_ms": since_start(at)}));
+}
+
+/// What is going on, in JSON (README.md has the fields): at most `EVERY` and an engine's step old.
+pub fn metrics() -> String {
+    LOG.lock().unwrap().metrics.clone()
 }
 
 /// What there is to show.
 pub struct Now {
-    /// The requests, by their number.
-    pub rows: Vec<(usize, Doing)>,
-    /// What they wrote so far.
-    pub written: usize,
+    pub rows: Vec<Row>,
     /// How many more wait.
     pub queued: usize,
+    /// None: none is loaded.
+    pub model: Option<Model>,
+}
+
+/// A request: its number, when it came, and what it is at.
+pub struct Row {
+    pub id: usize,
+    pub at: Instant,
+    pub doing: Doing,
+    pub n: Counts,
+}
+
+pub struct Model {
+    pub name: String,
+    /// The most tokens of a conversation.
+    pub max_len: usize,
     /// Tokens in the context, how many VRAM has room for, and of how many.
     pub context: (usize, usize, usize),
 }
@@ -128,13 +238,18 @@ pub struct Now {
 /// Shows `now` every now and then, or if it is `idle`.
 pub fn status(idle: bool, now: impl FnOnce() -> Now) {
     let mut log = LOG.lock().unwrap();
-    let every = Duration::from_millis(if terminal() { 250 } else { 60_000 });
-    if !(idle && terminal()) && log.drawn.is_some_and(|t| t.elapsed() < every) || idle && !terminal() {
+    if !idle && log.made.is_some_and(|t| t.elapsed() < EVERY) {
+        return;
+    }
+    log.made = Some(Instant::now());
+    let now = now();
+    log.measure(&now);
+    let Now { rows, queued, model: Some(Model { context, .. }) } = now else { return };
+    if !terminal() && (idle || log.drawn.is_some_and(|t| t.elapsed().as_secs() < 60)) {
         return;
     }
     let first = log.drawn.replace(Instant::now()).is_none();
-    let Now { rows, written, queued, context } = now();
-    let speed = log.speed(written);
+    let speed = log.speed(rows.iter().map(|r| r.n.generated).sum());
     let mut all = summary(&rows, queued, speed, context);
     let files = std::fs::read_dir("/proc/self/fdinfo").into_iter().flatten().flatten();
     let short = missing(files.filter_map(|f| std::fs::read_to_string(f.path()).ok())) >> 20;
@@ -143,7 +258,7 @@ pub fn status(idle: bool, now: impl FnOnce() -> Now) {
     }
     if terminal() {
         let before = log.block.len();
-        log.block = std::iter::once(dim(HEAD)).chain(rows.iter().map(|(id, d)| row(*id, d))).chain([all]).collect();
+        log.block = std::iter::once(dim(HEAD)).chain(rows.iter().map(|r| row(r.id, &r.doing))).chain([all]).collect();
         log.draw(before, "");
     } else if !first {
         eprintln!("{}  {all}", text::strftime_now("%H:%M:%S"));
@@ -162,6 +277,8 @@ fn missing(fdinfo: impl Iterator<Item = String>) -> usize {
 
 /// Without a terminal, where it is not always in sight, the heading comes first.
 pub fn begin() {
+    LazyLock::force(&START);
+    LOG.lock().unwrap().measure(&Now { rows: Vec::new(), queued: 0, model: None });
     if !terminal() {
         eprintln!("{HEAD}");
     }
@@ -175,7 +292,7 @@ pub fn request(id: usize, what: &str, more: &str) -> String {
 }
 
 /// The columns of a finished request that took `all` seconds.
-pub fn done(d: &Done, all: f64) -> String {
+pub fn done(Done { n: d, .. }: &Done, all: f64) -> String {
     let (read, wrote) = (d.prompt_ms / 1e3, d.gen_ms / 1e3);
     // of a client that left before it wrote, that is not known
     let wait = if wrote > 0.0 { all - read - wrote } else { 0.0 };
@@ -199,8 +316,8 @@ fn row(id: usize, doing: &Doing) -> String {
     format!("{:10}{}", "", request(id, &what, &more))
 }
 
-fn summary(rows: &[(usize, Doing)], queued: usize, speed: f64, (used, vram, of): (usize, usize, usize)) -> String {
-    let n = |f: fn(&Doing) -> bool| rows.iter().filter(|(_, d)| f(d)).count();
+fn summary(rows: &[Row], queued: usize, speed: f64, (used, vram, of): (usize, usize, usize)) -> String {
+    let n = |f: fn(&Doing) -> bool| rows.iter().filter(|r| f(&r.doing)).count();
     let counts = [(n(|d| matches!(d, Doing::Writing { .. })), "writing"), (n(|d| matches!(d, Doing::Reading { .. })), "reading"), (n(|d| matches!(d, Doing::Waiting(_))) + queued, "waiting")];
     let what: Vec<String> = counts.iter().filter(|c| c.0 > 0).map(|(n, w)| format!("{n} {w}")).collect();
     let what = if what.is_empty() { "idle".into() } else { format!("{}, {speed:.0} tok/s", what.join(", ")) };
@@ -214,8 +331,8 @@ fn numbers_and_lines() {
     assert_eq!([0, 999, 1000, 62_040, 99_960, 104_200, 999_499, 999_500, 1_048_576].map(count), ["0", "999", "1.0k", "62.0k", "100k", "104k", "999k", "1.00M", "1.05M"]);
     assert_eq!([0.04, 59.94, 59.96, 125.4].map(time), ["0.0s", "59.9s", "1m00s", "2m05s"]);
     assert_eq!(request(4, "\x1b[33mcut\x1b[0m", "x"), "#4     \x1b[33mcut\x1b[0m     x");
-    let tools = Done { finish: Finish::Tools, prompt: 104_210, cached: 103_880, generated: 612, prompt_ms: 400.0, gen_ms: 7286.0 };
-    let long = Done { finish: Finish::Stop, prompt: 98_000, cached: 0, generated: 1204, prompt_ms: 64_100.0, gen_ms: 15_240.0 };
+    let tools = Done { finish: Finish::Tools, n: Counts { prompt: 104_210, cached: 103_880, generated: 612, prompt_ms: 400.0, gen_ms: 7286.0, ..Counts::default() } };
+    let long = Done { finish: Finish::Stop, n: Counts { prompt: 98_000, generated: 1204, prompt_ms: 64_100.0, gen_ms: 15_240.0, ..Counts::default() } };
     let w = Doing::Writing { context: 104_200, tokens: 312, time: Duration::from_secs(4) };
     let lines = [
         HEAD.into(),
@@ -230,10 +347,37 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 19:59:40  #3     done      99.2k  98.0k   1529   1.2k     79    1m22s    3.1s   1m04s   15.2s
           #7     writing    104k                  312     78
           #14    reading   98.0k  96.0k   1500  63% read");
-    assert_eq!(summary(&[(7, w)], 0, 78.0, (104_200, 262_144, 262_144)), "1 writing, 78 tok/s, context pool 104k of 262k (39% full)");
-    assert_eq!(summary(&[(7, w), (8, w), (9, Doing::Waiting(""))], 2, 150.0, (166_000, 471_860, 2_097_152)), "2 writing, 3 waiting, 150 tok/s, context pool 166k of 2.10M (7% full, past 22% in system RAM)");
+    let at = |id, doing| Row { id, at: Instant::now(), doing, n: Counts::default() };
+    assert_eq!(summary(&[at(7, w)], 0, 78.0, (104_200, 262_144, 262_144)), "1 writing, 78 tok/s, context pool 104k of 262k (39% full)");
+    assert_eq!(summary(&[at(7, w), at(8, w), at(9, Doing::Waiting(""))], 2, 150.0, (166_000, 471_860, 2_097_152)), "2 writing, 3 waiting, 150 tok/s, context pool 166k of 2.10M (7% full, past 22% in system RAM)");
     let gpu = |total, here| format!("drm-driver:\tamdgpu\ndrm-total-vram:\t{total} KiB\ndrm-resident-vram:\t{here} KiB\n");
     assert_eq!(missing(["pos:\t0\n".into(), gpu(5000, 5000), gpu(5000, 4000)].into_iter()), 1000 << 10);
     assert_eq!(missing([String::new()].into_iter()), 0);
     assert_eq!(summary(&[], 0, 0.0, (5, 10, 10)), "idle, context pool 5 of 10 (50% full)");
+}
+
+#[test]
+fn metrics_add_up() {
+    LazyLock::force(&START);
+    let at = Instant::now();
+    let n = Counts { prompt: 100, cached: 60, read: 40, generated: 10, drafted: 20, accepted: 8, prompt_ms: 20.4, gen_ms: 99.6, first: Some(at) };
+    let mut log = Log::new();
+    (log.total, log.finished) = (n, 1);
+    (0..KEPT + 1).for_each(|id| log.end(entry(id, "done", at, &n)));
+    let waiting = Row { id: 71, at, doing: Doing::Waiting("for room"), n: Counts { prompt: 5, ..Counts::default() } };
+    let writing = Row { id: 70, at, doing: Doing::Writing { context: 110, tokens: 10, time: EVERY }, n };
+    log.measure(&Now { rows: vec![writing, waiting], queued: 3, model: Some(Model { name: "m".into(), max_len: 50, context: (1, 2, 3) }) });
+    let v: Value = serde_json::from_str(&log.metrics).unwrap();
+    // those that are done and those that go on
+    assert_eq!(v["total"], json!({"finished": 1, "errors": 0, "prompt": 205, "cached": 120, "read": 80, "generated": 20, "drafted": 40, "accepted": 16}));
+    assert_eq!((&v["context"], &v["queued"]), (&json!({"used": 1, "vram": 2, "size": 3, "max_len": 50}), &json!(3)));
+    let (a, b) = (&v["active"][0], &v["active"][1]);
+    assert_eq!((&a["state"], &a["read_ms"], &a["write_ms"], &a["first_token_ms"]), (&json!("writing"), &json!(20), &json!(100), &a["arrived_ms"]));
+    assert_eq!((&b["state"], &b["why"], &b["first_token_ms"]), (&json!("waiting"), &json!("for room"), &Value::Null));
+    // the oldest went
+    let ended = v["ended"].as_array().unwrap();
+    assert_eq!((ended.len(), &ended[0]["id"]), (KEPT, &json!(1)));
+    assert!(ended[0]["ended_ms"].is_u64());
+    log.measure(&Now { rows: Vec::new(), queued: 0, model: None });
+    assert!(serde_json::from_str::<Value>(&log.metrics).unwrap()["context"].is_null());
 }
