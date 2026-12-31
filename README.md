@@ -111,11 +111,6 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 
 all of them do chat, reasoning, tools and images over openai/anthropic apis. muse does videos, too.
 
-## Videos
-muse takes videos as `video_url`, `input_video` or anthropic-style `video` parts: a base64 `data:` url or the path of a file on the server, as with images. http urls are not fetched. it needs `ffmpeg` and `ffprobe` in the path.
-
-it sees 2 frames a second, 600 at most (longer videos get them spread evenly), without the sound. every second of video is up to 256 tokens and about 11 for its time: a minute is ~16k, and 5 minutes or more ~80k.
-
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.
 
