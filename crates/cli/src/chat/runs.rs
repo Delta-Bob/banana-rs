@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use super::parser::Parser;
 use super::prompt::Prompt;
 use super::sampling::{dice, initial_seed, sample_capped};
-use super::{Done, Engine, Ev, Finish, Gen, Model, Sampling};
+use super::{Counts, Done, Engine, Ev, Finish, Gen, Model, Sampling};
 use crate::log::Doing;
 use crate::repeats::Repeats;
 
@@ -40,9 +40,15 @@ pub struct Run {
     last: u32,
     max: usize,
     pub generated: usize,
+    /// Prompt tokens that steps have read, draft tokens, and how many of those the model agreed with.
+    read: usize,
+    drafted: usize,
+    accepted: usize,
     /// The time of the steps that read some of its prompt.
     prompt_ms: f64,
     first: Instant,
+    /// When it had its first token.
+    token: Option<Instant>,
     beat: Instant,
 }
 
@@ -72,9 +78,16 @@ impl Run {
         }
     }
 
+    pub fn counts(&self) -> Counts {
+        let Self { prompt, generated, drafted, accepted, prompt_ms, .. } = *self;
+        let gen_ms = if generated > 0 { self.first.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+        // the last one of a prompt runs with the first round
+        let read = self.read + (generated > 0) as usize;
+        Counts { prompt, cached: self.cached.unwrap_or(0), read, generated, drafted, accepted, prompt_ms, gen_ms, first: self.token }
+    }
+
     fn done(&self, finish: Finish) -> Done {
-        let gen_ms = if self.generated > 0 { self.first.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
-        Done { finish, prompt: self.prompt, cached: self.cached.unwrap_or(0), generated: self.generated, prompt_ms: self.prompt_ms, gen_ms }
+        Done { finish, n: self.counts() }
     }
 
     /// It ends here because its client is gone.
@@ -269,8 +282,12 @@ impl Model {
             seen,
             max: g.max_tokens.unwrap_or(usize::MAX),
             generated: 0,
+            read: 0,
+            drafted: 0,
+            accepted: 0,
             prompt_ms: 0.0,
             first: start,
+            token: None,
             beat: start,
             p,
         })
@@ -387,6 +404,7 @@ impl Model {
         }).collect();
         for (r, end) in prompts {
             let n = end - std::mem::replace(&mut r.at, end);
+            r.read += n;
             let e = self.muse();
             e.select(r.session);
             if r.shared.contains(&end) || r.left() == 0 || e.snap_due(n) {
@@ -397,7 +415,10 @@ impl Model {
             }
         }
         let mut done = Vec::new();
-        for (i, (r, (node, new))) in runs.iter_mut().zip(news).enumerate() {
+        for (i, ((r, (node, new)), tree)) in runs.iter_mut().zip(news).zip(&trees).enumerate() {
+            r.token.get_or_insert_with(Instant::now);
+            r.drafted += tree.toks.len() - 1;
+            r.accepted += new.len() - 1;
             self.muse().select(r.session);
             self.muse().accept(node)?;
             let room = self.muse().room();
