@@ -309,7 +309,7 @@ impl Model {
         if !self.muse().make_way(more, Some((ids, &r.p.images, coming.map_or(0, |c| c.0))), busy)? && !runs.is_empty() {
             return Ok(false);
         }
-        let at = self.place_prompt(&r.p, busy)?;
+        let at = self.e.resume(&r.p.ids, &r.p.images, busy)?;
         (r.session, r.at) = (self.muse().current(), at);
         if r.cached.is_none() {
             r.cached = Some(at);
@@ -365,6 +365,10 @@ impl Model {
         let read: usize = prompts.iter().zip(&ends).map(|(r, end)| end - r.at).sum();
         if read + runs.len() == 0 {
             return Ok(Vec::new()); // the cache had the rest of the prompts
+        }
+        for (r, &end) in prompts.iter().zip(&ends).filter(|(r, end)| **end > r.at) {
+            self.muse().select(r.session);
+            self.bring_images(&r.p, r.at, end)?;
         }
         // more than `ROWS` cost what the next 256 do: the others get what is left of those
         let room = if read + runs.len() <= ROWS { ROWS - read } else { ROWS.min(read.next_multiple_of(256) - read) };

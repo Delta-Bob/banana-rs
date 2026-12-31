@@ -1,4 +1,6 @@
 //! Muse Glimmer 1.5 vision encoder (`muse-glimmer-1.5` mmproj) on the GPU.
+//! A video is encoded by pairs of frames, each on its own as an image is (which stands for a pair of the same frame); several
+//! go through together, stacked to a grid that is higher.
 //! The host prepares image patches, bilinear position embeddings and patch ordering; the 50-layer ViT streams
 //! each layer's weights (Q4_1 / Q8_0) through a host staging buffer and runs tiled GEMMs on the shared `q4_gemm_dense`
 //! kernels, 2D-RoPE qkv epilogue, window-masked cooperative-matrix attention, pixel shuffle and the 3-layer BF16
@@ -21,9 +23,15 @@ pub const CELL: usize = 28;
 /// llama.cpp's default cap for Muse Glimmer images (32 x 32 merged tokens).
 pub const MAX_TOKENS: usize = 32 * 32;
 
+/// Most merged tokens of a pair of a video's frames (Meta's processor config).
+pub const PAIR_TOKENS: usize = 256;
+
 const PATCH: usize = 14;
-const PATCH_K: usize = 3 * PATCH * PATCH; // 588 input weights per patch
-const PATCH_KPAD: usize = 608; // next multiple of 32 for the dense GEMM
+const PATCH_K: usize = 3 * PATCH * PATCH; // 588 input weights per patch and frame
+/// Of one frame or two: the next multiple of 32, for the dense GEMM.
+const fn patch_kpad(frames: usize) -> usize {
+    (frames * PATCH_K).next_multiple_of(32)
+}
 const E: usize = 1536;
 pub(super) const SHAPE: Shape = Shape { e: E, erf: true, adjacent: true };
 const HD: usize = E / HEADS;
@@ -59,8 +67,8 @@ pub struct Vision {
     g: Gguf,
     n_layer: usize,
     eps: f32,
-    /// summed temporal patch filter, padded to 608 columns: [E][608]
-    patch: Vec<f32>,
+    /// patch filter, padded to `patch_kpad`: of images [E][608], both frames' summed, and of pairs [E][1184]
+    patch: [Vec<f32>; 2],
     /// learned position embeddings [side * side][E]
     pos: Vec<f32>,
     side: usize,
@@ -70,7 +78,12 @@ pub struct Vision {
 
 /// Image target size in pixels: sides multiples of 28, <= MAX_TOKENS merged cells, aspect ratio kept.
 pub fn target_size(w: usize, h: usize) -> (usize, usize) {
-    let max_tokens = MAX_TOKENS as f64;
+    target_size_within(w, h, MAX_TOKENS)
+}
+
+/// ... with at most `most` merged cells.
+pub fn target_size_within(w: usize, h: usize, most: usize) -> (usize, usize) {
+    let max_tokens = most as f64;
     let mut i_nph = h as f64 / CELL as f64;
     let mut i_npw = w as f64 / CELL as f64;
     let ratio = if i_nph > 0.0 { i_npw / i_nph } else { 1.0 };
@@ -84,7 +97,7 @@ pub fn target_size(w: usize, h: usize) -> (usize, usize) {
     let (mut best_nph, mut best_npw, mut best_d) = (-1i64, -1i64, 0.0f64);
     for &nph in &hs {
         for &npw in &ws {
-            if nph < 1 || npw < 1 || nph * npw > MAX_TOKENS as i64 {
+            if nph < 1 || npw < 1 || nph * npw > most as i64 {
                 continue;
             }
             let d = ((nph as f64) / (npw as f64) - target_ar).abs();
@@ -126,12 +139,14 @@ impl Vision {
         let w0 = f32s(raw("v.patch_embd.weight")?)?;
         let w1 = f32s(raw("v.patch_embd.weight.1")?)?;
         ensure!(w0.len() == E * PATCH_K && w1.len() == E * PATCH_K, "unexpected patch embedding shape");
-        let mut patch = vec![0f32; E * PATCH_KPAD];
+        let mut patch = [1, 2].map(|frames| vec![0f32; E * patch_kpad(frames)]);
         for e in 0..E {
             let src = e * PATCH_K;
-            let dst = e * PATCH_KPAD;
+            let (one, two) = (e * patch_kpad(1), e * patch_kpad(2));
             for k in 0..PATCH_K {
-                patch[dst + k] = w0[src + k] + w1[src + k];
+                patch[0][one + k] = w0[src + k] + w1[src + k];
+                patch[1][two + k] = w0[src + k];
+                patch[1][two + PATCH_K + k] = w1[src + k];
             }
         }
         let pos = f32s(raw("v.position_embd.weight")?)?;
@@ -177,26 +192,30 @@ impl Vision {
         Ok(Self { g, n_layer, eps, patch, pos, side, dim })
     }
 
-    /// The encoder's host inputs for an RGB image (w x h, both multiples of 28): patch grid, merged grid,
-    /// pixel patches as f16 bits [n_pad][608], and bilinear position embeddings [n][E].
-    fn prep(&self, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, usize, usize, usize, usize, usize, Vec<u16>, Vec<f32>)> {
-        ensure!(w.is_multiple_of(CELL) && h.is_multiple_of(CELL) && rgb.len() == 3 * w * h, "image size");
-        let (gw, gh) = (w / PATCH, h / PATCH);
-        let (nx, ny) = (gw / 2, gh / 2);
-        let n = gw * gh;
-        ensure!(n <= MAX_PATCHES, "image has {n} patches, maximum is {MAX_PATCHES}");
+    /// How many pairs of w x h frames `encode_pairs` takes.
+    pub fn pairs_at_once(w: usize, h: usize) -> usize {
+        MAX_PATCHES / (w / PATCH * (h / PATCH))
+    }
+
+    /// The encoder's host inputs for `items` of `K` RGB frames each (w x h, both multiples of 28), one below the other:
+    /// pixel patches as f16 bits [n_pad][`patch_kpad(K)`], and bilinear position embeddings [n][E].
+    fn prep<const K: usize>(&self, items: &[[&[u8]; K]], w: usize, h: usize) -> Result<(Vec<u16>, Vec<f32>)> {
+        ensure!(w.is_multiple_of(CELL) && h.is_multiple_of(CELL) && items.iter().flatten().all(|f| f.len() == 3 * w * h), "image size");
+        let (gw, gh, kpad) = (w / PATCH, h / PATCH, patch_kpad(K));
+        let n = gw * gh * items.len();
+        ensure!((1..=MAX_PATCHES).contains(&n), "{n} image patches, maximum is {MAX_PATCHES}");
         let n_pad = n.next_multiple_of(256);
-        let n_out = n / 4;
-        let n_out_pad = n_out.next_multiple_of(256);
-        let mut pix = vec![0u16; n_pad * PATCH_KPAD];
-        pix.par_chunks_mut(PATCH_KPAD).take(n).enumerate().for_each(|(i, row)| {
-            let (py, px) = (i / gw, i % gw);
-            for c in 0..3 {
-                for ky in 0..PATCH {
-                    let src_row = (py * PATCH + ky) * w + px * PATCH;
-                    for kx in 0..PATCH {
-                        let v = rgb[(src_row + kx) * 3 + c] as f32 / 127.5 - 1.0;
-                        row[c * PATCH * PATCH + ky * PATCH + kx] = f16_bits(v);
+        let mut pix = vec![0u16; n_pad * kpad];
+        pix.par_chunks_mut(kpad).take(n).enumerate().for_each(|(i, row)| {
+            let (py, px) = (i / gw % gh, i % gw);
+            for (rgb, row) in items[i / (gw * gh)].iter().zip(row.chunks_exact_mut(PATCH_K)) {
+                for c in 0..3 {
+                    for ky in 0..PATCH {
+                        let src_row = (py * PATCH + ky) * w + px * PATCH;
+                        for kx in 0..PATCH {
+                            let v = rgb[(src_row + kx) * 3 + c] as f32 / 127.5 - 1.0;
+                            row[c * PATCH * PATCH + ky * PATCH + kx] = f16_bits(v);
+                        }
                     }
                 }
             }
@@ -205,7 +224,7 @@ impl Vision {
         let y_taps: Vec<[(usize, f32); 2]> = (0..gh).map(|y| axis_taps(y, gh, self.side)).collect();
         let mut pos = vec![0f32; n * E];
         pos.par_chunks_mut(E).enumerate().for_each(|(i, out)| {
-            let (py, px) = (i / gw, i % gw);
+            let (py, px) = (i / gw % gh, i % gw);
             let xt = x_taps[px];
             let yt = y_taps[py];
             for e in 0..E {
@@ -223,7 +242,7 @@ impl Vision {
                 out[e] = v;
             }
         });
-        Ok((n, gw, gh, nx, ny, n_pad, n_out_pad, pix, pos))
+        Ok((pix, pos))
     }
 }
 
@@ -246,8 +265,20 @@ fn axis_taps(i: usize, size: usize, side: usize) -> [(usize, f32); 2] {
 impl Engine {
     /// Encode an RGB image into merged vision embeddings [nx*ny][dim] (rows in raster merged-token order).
     pub fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
-        let (n, gw, gh, nx, ny, n_pad, n_out_pad, pix, pos) = v.prep(rgb, w, h)?;
+        Ok((w / CELL, h / CELL, self.encode(v, &[[rgb]], w, h)?))
+    }
+
+    /// Encode pairs of a video's frames, up to `Vision::pairs_at_once`, into embeddings [pairs][nx*ny][dim].
+    pub fn encode_pairs(&mut self, v: &Vision, pairs: &[[&[u8]; 2]], w: usize, h: usize) -> Result<Vec<f32>> {
+        self.encode(v, pairs, w, h)
+    }
+
+    fn encode<const K: usize>(&mut self, v: &Vision, items: &[[&[u8]; K]], w: usize, h: usize) -> Result<Vec<f32>> {
+        let (pix, pos) = v.prep(items, w, h)?;
+        let (gw, gh, kpad, patch) = (w / PATCH, h / PATCH, patch_kpad(K), &v.patch[K - 1]);
+        let n = gw * gh * items.len();
         let n_out = n / 4;
+        let (n_pad, n_out_pad) = (n.next_multiple_of(256), n_out.next_multiple_of(256));
         self.scratch.ensure_resident(SCRATCH_BYTES as u64)?;
         let base = self.scratch_base;
         let (ax, aqkv, aattn, ay, aa16, apos, arope, astage) = (
@@ -289,10 +320,10 @@ impl Engine {
             let a = (i / Q + 1) as f64 * 1e4f64.powf(-((i % Q) as f64) / Q as f64);
             (a.cos() as f32, a.sin() as f32)
         }).collect();
-        let rope: Vec<(f32, f32)> = (0..n).flat_map(|i| [i % gw, i / gw]).flat_map(|at| &turn[at * Q..][..Q]).copied().collect();
+        let rope: Vec<(f32, f32)> = (0..n).flat_map(|i| [i % gw, i / gw % gh]).flat_map(|at| &turn[at * Q..][..Q]).copied().collect();
         let hrope = put0.bytes(as_bytes(&rope));
         let hw = put0.off as u64;
-        let pw = put0.bytes(as_bytes(&v.patch)) - hw;
+        let pw = put0.bytes(as_bytes(patch)) - hw;
         let pre_w = put0.vec(t("v.pre_ln.weight")?)? - hw;
         let pre_b = put0.vec(t("v.pre_ln.bias")?)? - hw;
         cmd.begin(false)?;
@@ -303,7 +334,7 @@ impl Engine {
         copy(host.addr + hw, astage, (put0.off - hw as usize) / 4);
         for r0 in (0..n_pad).step_by(256) {
             let valid = (n - r0).min(256);
-            gemm(ids.0, aqkv + (r0 * PATCH_KPAD * 2) as u64, astage + pw, ay, E, E, PATCH_KPAD)?;
+            gemm(ids.0, aqkv + (r0 * kpad * 2) as u64, astage + pw, ay, E, E, kpad)?;
             vit.set(ax, ay, 0, apos, Tile { r0, n: valid, rows: 256 }).record(cmd);
         }
         // pre_ln replaces the residual stream (there is no residual around ln_pre)
@@ -349,16 +380,18 @@ impl Engine {
             // attention: global layers every 4th and the last, otherwise 32x32-patch windows
             let global = (li + 1) % 4 == 0 || li + 1 == v.n_layer;
             let mut wins = Vec::new();
-            if global {
-                wins.push((0usize, 0usize, gw, gh));
-            } else {
+            for y0 in (0..items.len()).map(|i| i * gh) {
+                if global {
+                    wins.push((0usize, y0, gw, gh));
+                    continue;
+                }
                 for wy in (0..gh).step_by(WINDOW) {
                     for wx in (0..gw).step_by(WINDOW) {
-                        wins.push((wx, wy, (gw - wx).min(WINDOW), (gh - wy).min(WINDOW)));
+                        wins.push((wx, y0 + wy, (gw - wx).min(WINDOW), (gh - wy).min(WINDOW)));
                     }
                 }
             }
-            vit.attend(cmd, aqkv, aattn, n_pad, (gw, gh), &wins, 1.0 / (HD as f32).sqrt());
+            vit.attend(cmd, aqkv, aattn, n_pad, (gw, gh * items.len()), &wins, 1.0 / (HD as f32).sqrt());
             // attn_out projection + residual
             for r0 in (0..n_pad).step_by(256) {
                 let valid = (n - r0).min(256);
@@ -427,14 +460,13 @@ impl Engine {
         }
         cmd.host_barrier().end()?;
         cmd.submit_wait()?;
-        let emb = out.read::<f32>(0, n_out * v.dim);
-        Ok((nx, ny, emb))
+        Ok(out.read::<f32>(0, n_out * v.dim))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{axis_taps, target_size};
+    use super::{PAIR_TOKENS, axis_taps, target_size, target_size_within};
 
     #[test]
     fn target_sizes_follow_llama_cpp_grid() {
@@ -445,6 +477,8 @@ mod tests {
         assert_eq!(target_size(896, 448), (896, 448));
         assert_eq!(target_size(500, 300), (504, 308));
         assert_eq!(target_size(28, 784), (28, 784)); // 1 x 28 tokens
+        assert_eq!(target_size_within(1920, 1080, PAIR_TOKENS), (588, 336)); // 21 x 12
+        assert_eq!(target_size_within(720, 1280, PAIR_TOKENS), (336, 588));
     }
 
     #[test]

@@ -7,7 +7,8 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
-use crate::chat::{TOO_LONG, Done, Ev, Finish, Gen, Model, Sampling};
+use crate::chat::{TOO_LONG, Done, Ev, Finish, Gen, Media, Model, Sampling};
+use crate::video;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Api {
@@ -15,19 +16,58 @@ pub enum Api {
     Anthropic,
 }
 
-fn image_bytes(url: &str) -> Result<Vec<u8>> {
+/// The file of a data URL or a path. `what` it should be.
+fn file_bytes(url: &str, what: &str) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (_, data) = rest.split_once(',').ok_or_else(|| anyhow!("bad data URL"))?;
         return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        bail!("image URLs are not fetched: send the image as a base64 data URL");
+        bail!("{what} URLs are not fetched: send the {what} as a base64 data URL");
     }
     Ok(std::fs::read(url.strip_prefix("file://").unwrap_or(url))?)
 }
 
-/// Template content from API content: text parts stay, images become {"type": "image"} (bytes to `imgs`).
-fn content(c: &Value, imgs: &mut Vec<Vec<u8>>) -> Result<Value> {
+/// The file in the `source` of an Anthropic part.
+fn source_bytes(src: &Value, what: &str) -> Result<Vec<u8>> {
+    match src["type"].as_str() {
+        Some("base64") => Ok(base64::engine::general_purpose::STANDARD.decode(src["data"].as_str().unwrap_or("").trim())?),
+        _ => file_bytes(src["url"].as_str().ok_or_else(|| anyhow!("{what} without data"))?, what),
+    }
+}
+
+/// The file of a video part: `video_url` as vLLM has it, `input_video` like OpenAI's `input_audio`, `video` like Anthropic's
+/// `image`. None: it is something else.
+fn video_bytes(p: &Value) -> Option<Result<Vec<u8>>> {
+    let url = |v: &Value| file_bytes(v["url"].as_str().or(v.as_str()).ok_or_else(|| anyhow!("video without url"))?, "video");
+    Some(match p["type"].as_str()? {
+        "video_url" => url(&p["video_url"]),
+        "input_video" => match p["input_video"]["data"].as_str() {
+            Some(d) => base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(Into::into),
+            None => url(&p["input_video"]),
+        },
+        "video" => source_bytes(&p["source"], "video"),
+        _ => return None,
+    })
+}
+
+/// Decodes a request's videos, for `parse` to find them done: it runs where all requests wait for it. Errors are `parse`'s to
+/// tell.
+pub fn decode_videos(b: &Value) {
+    let parts = |c: &Value| c.as_array().cloned().unwrap_or_default();
+    for p in b["messages"].as_array().into_iter().flatten().flat_map(|m| m["content"].as_array()).flatten() {
+        let inner = if p["type"] == "tool_result" { parts(&p["content"]) } else { Vec::new() };
+        for p in std::iter::once(p).chain(&inner) {
+            if let Some(Ok(file)) = video_bytes(p) {
+                let _ = video::load(&file);
+            }
+        }
+    }
+}
+
+/// Template content from API content: text parts stay, images and videos become {"type": "image"} and {"type": "video"}, and
+/// go to `media`.
+fn content(c: &Value, media: &mut Vec<Media>) -> Result<Value> {
     let Some(parts) = c.as_array() else { return Ok(c.clone()) };
     let mut out = Vec::new();
     for p in parts {
@@ -35,16 +75,16 @@ fn content(c: &Value, imgs: &mut Vec<Vec<u8>>) -> Result<Value> {
             Some("text") | Some("input_text") => out.push(json!({"type": "text", "text": p["text"]})),
             Some("image_url") => {
                 let u = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).ok_or_else(|| anyhow!("image_url without url"))?;
-                imgs.push(image_bytes(u)?);
+                media.push(Media::Image(file_bytes(u, "image")?));
                 out.push(json!({"type": "image"}));
             }
             Some("image") => {
-                let src = &p["source"];
-                imgs.push(match src["type"].as_str() {
-                    Some("base64") => base64::engine::general_purpose::STANDARD.decode(src["data"].as_str().unwrap_or("").trim())?,
-                    _ => image_bytes(src["url"].as_str().ok_or_else(|| anyhow!("image without data"))?)?,
-                });
+                media.push(Media::Image(source_bytes(&p["source"], "image")?));
                 out.push(json!({"type": "image"}));
+            }
+            Some("video_url" | "input_video" | "video") => {
+                media.push(Media::Video(video::load(&video_bytes(p).unwrap()?)?));
+                out.push(json!({"type": "video"}));
             }
             Some(t) => bail!("unsupported content part {t}"),
             None => out.push(p.clone()),
@@ -81,7 +121,7 @@ fn stops(v: &Value) -> Vec<String> {
 }
 
 pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
-    let mut imgs = Vec::new();
+    let mut media = Vec::new();
     let mut messages = Vec::new();
     let mut tools: Vec<Value> = b["tools"].as_array().cloned().unwrap_or_default();
     let effort;
@@ -90,7 +130,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
             for msg in b["messages"].as_array().ok_or_else(|| anyhow!("messages missing"))? {
                 let mut msg = msg.as_object().cloned().ok_or_else(|| anyhow!("bad message"))?;
                 if let Some(c) = msg.get("content") {
-                    let c = content(c, &mut imgs)?;
+                    let c = content(c, &mut media)?;
                     msg.insert("content".into(), c);
                 }
                 if let Some(Value::Array(calls)) = msg.get_mut("tool_calls") {
@@ -125,7 +165,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
                     match bl["type"].as_str().unwrap_or("") {
                         "tool_result" => {
                             let c = &bl["content"];
-                            let c = if c.is_array() { content(&Value::from(c.as_array().unwrap().iter().filter(|p| p["type"] != "tool_reference").cloned().collect::<Vec<_>>()), &mut imgs)? } else { c.clone() };
+                            let c = if c.is_array() { content(&Value::from(c.as_array().unwrap().iter().filter(|p| p["type"] != "tool_reference").cloned().collect::<Vec<_>>()), &mut media)? } else { c.clone() };
                             messages.push(json!({"role": "tool", "tool_call_id": bl["tool_use_id"], "content": c}));
                         }
                         "thinking" => think += bl["thinking"].as_str().unwrap_or(""),
@@ -139,7 +179,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
                 }
                 let mut o = Map::new();
                 o.insert("role".into(), role.into());
-                o.insert("content".into(), content(&Value::from(parts), &mut imgs)?);
+                o.insert("content".into(), content(&Value::from(parts), &mut media)?);
                 if !think.is_empty() {
                     o.insert("reasoning_content".into(), think.into());
                 }
@@ -170,7 +210,7 @@ pub fn parse(api: Api, b: &Value, m: &Model) -> Result<Gen> {
     }
     let max_tokens = b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64()).map(|v| v as usize);
     let stop = stops(if api == Api::OpenAi { &b["stop"] } else { &b["stop_sequences"] });
-    Ok(Gen { messages, tools, images: imgs, effort, max_tokens, sampling: sampling(b, m.sampling), stop })
+    Ok(Gen { messages, tools, media, effort, max_tokens, sampling: sampling(b, m.sampling), stop })
 }
 
 fn now() -> u64 {

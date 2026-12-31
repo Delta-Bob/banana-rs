@@ -19,6 +19,7 @@ speeds are the median across the whole context range (8k to 262k)
 - an RDNA4 gpu (see below)
 - linux with a vulkan radv driver
 - `glslangValidator` for the shaders (only to build)
+- `ffmpeg` with `ffprobe`, only for videos
 - free disk space for model
 
 ### Which gpus
@@ -98,7 +99,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |
-| `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
+| `--vision-off` | off | no image or video input: the mmproj is neither downloaded nor loaded |
 | `--ablate` | off | removes refusals |
 
 `banana models` lists the models banana runs and which are downloaded.
@@ -108,7 +109,12 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 - `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
 
-all of them do chat, reasoning, tools and images over openai/anthropic apis.
+all of them do chat, reasoning, tools and images over openai/anthropic apis. muse does videos, too.
+
+## Videos
+muse takes videos as `video_url`, `input_video` or anthropic-style `video` parts: a base64 `data:` url or the path of a file on the server, as with images. http urls are not fetched. it needs `ffmpeg` and `ffprobe` in the path.
+
+it sees 2 frames a second, 600 at most (longer videos get them spread evenly), without the sound. every second of video is up to 256 tokens and about 11 for its time: a minute is ~16k, and 5 minutes or more ~80k.
 
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.

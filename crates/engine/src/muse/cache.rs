@@ -163,6 +163,8 @@ impl Engine {
             let from = keeps.iter().position(|&k| k == at).unwrap();
             self.fork(from, at)?;
         }
+        // those of a prompt that was not read to its end
+        self.on_mut().images.retain(|im| im.start < at);
         Ok(at)
     }
 
