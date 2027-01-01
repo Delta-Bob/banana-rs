@@ -19,10 +19,11 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float1
 layout(constant_id = 0) const uint HD = 96u;
 layout(constant_id = 1) const uint HP = 96u;
 const uint VHU = HP / 8u;      // uvec4 per row of HP halves
-const uint SS = 16u * HP, NK = HP / 16u, NO = HP / 2u;   // floats of Ss per subgroup, tiles across HP, outputs per lane
+const uint HW = HP > 96u ? 64u : HP;   // columns of P V at once: all, if shared memory has room
+const uint SS = 16u * HW, NK = HP / 16u, NO = HP / 2u;   // floats of Ss per subgroup, tiles across HP, outputs per lane
 
 shared uvec4 Ks[64 * VHU], Vs[64 * VHU], Ps[4 * 16 * 8];
-shared float Ss[4 * SS];       // scores [16][64] or P V [16][HP] per subgroup
+shared float Ss[4 * SS];       // scores [16][64] or P V [16][HW] per subgroup
 shared float rowv[4 * 16];
 
 uint tok_of(uint j) {
@@ -108,32 +109,34 @@ void main() {
         if (h == 0u) rowv[sg * 16u + r] = corr;
         subgroupMemoryBarrierShared();
         subgroupBarrier();
-        // the block's P V [16][96] into Ss, then into the running output
-        [[unroll]] for (uint d = 0u; d < NK; d++) {
+        // the block's P V [16][HW] into Ss, then into the running output
+        [[unroll]] for (uint b = 0u; b < HP / HW; b++) {
+        [[unroll]] for (uint d = 0u; d < HW / 16u; d++) {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
             [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
                 coopMatLoad(pa, Ps, sg * 128u + 2u * kk, 8u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(vb, Vs, 16u * kk * VHU + 2u * d, VHU, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(vb, Vs, 16u * kk * VHU + 2u * (b * HW / 16u + d), VHU, gl_CooperativeMatrixLayoutRowMajor);
                 acc = coopMatMulAdd(pa, vb, acc);
             }
-            coopMatStore(acc, Ss, sg * SS + 16u * d, HP, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc, Ss, sg * SS + 16u * d, HW, gl_CooperativeMatrixLayoutRowMajor);
         }
         subgroupMemoryBarrierShared();
         subgroupBarrier();
-        [[unroll]] for (uint j = 0u; j < NO; j++) {
-            uint e = lane + 32u * j;
-            o[j] = o[j] * rowv[sg * 16u + e / HP] + Ss[sg * SS + e];
+        [[unroll]] for (uint j = 0u; j < HW / 2u; j++) {
+            uint e = lane + 32u * j, i = b * HW / 2u + j;
+            o[i] = o[i] * rowv[sg * 16u + e / HW] + Ss[sg * SS + e];
         }
         subgroupBarrier();
+        }
     }
     if (h == 0u) rowv[sg * 16u + r] = l;
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     [[unroll]] for (uint j = 0u; j < NO; j++) {
-        uint e = lane + 32u * j, row = e / HP, d = e % HP, ql = q0 + 16u * sg + row;
+        uint e = lane + 32u * (j % (HW / 2u)), row = e / HW, d = j / (HW / 2u) * HW + e % HW, ql = q0 + 16u * sg + row;
         if (d < HD && ql < wintok) {
             uint tok = tok_of(ql);
             float val = o[j] / rowv[sg * 16u + row];

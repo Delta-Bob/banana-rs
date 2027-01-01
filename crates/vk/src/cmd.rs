@@ -45,6 +45,11 @@ impl Cmd {
         Self::on(ctx, ctx.dma.0, ctx.dma.1)
     }
 
+    /// The same for the second DMA engine.
+    pub fn dma2(ctx: &Arc<Context>) -> Result<Self> {
+        Self::on(ctx, ctx.dma2, ctx.dma.1)
+    }
+
     fn on(ctx: &Arc<Context>, queue: vk::Queue, family: u32) -> Result<Self> {
         let d = &ctx.device;
         let pool = unsafe {

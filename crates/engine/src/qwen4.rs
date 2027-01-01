@@ -1323,7 +1323,7 @@ impl Engine {
         }
         let c = Cmd::new(&self.ctx)?;
         c.begin(false)?;
-        let r = Rec { cmds: std::slice::from_ref(&c), cur: Default::default(), p: &self.p, prof: None, labels: Default::default(), tn: 1 };
+        let r = Rec { cmds: std::slice::from_ref(&c), cur: Default::default(), p: &self.p, prof: None, labels: Default::default(), side: Default::default(), tn: 1 };
         for l in &self.g.layers {
             if let MixA::Delta { state, ck, .. } = &l.mix {
                 copy(&r, ck + ((self.from as usize - 1) * 32 * 128 * 128 * 4) as u64, *state, 32 * 128 * 128, false);
@@ -1760,7 +1760,7 @@ impl Graph {
     /// (`cold.rs`): from that layer's routed experts on (for one use: `begin(false)`).
     fn record_from(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, from: Option<usize>) -> Result<Vec<String>> {
         let cmds = std::slice::from_ref(cmd);
-        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: nt };
+        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), side: Default::default(), tn: nt };
         cmd.begin(from.is_none())?;
         if let Some(ts) = prof {
             cmd.reset_timestamps(ts).timestamp(ts, 0);
@@ -1799,7 +1799,7 @@ impl Graph {
     /// in s.h): its last row's logits go to `dlogits`.
     fn record_mtp(&self, cmd: &Cmd, p: &Pipes, nt: usize, output: bool) -> Result<()> {
         let m = self.mtp.as_ref().expect("no MTP block");
-        let r = Rec { cmds: std::slice::from_ref(cmd), cur: Default::default(), p, prof: None, labels: Default::default(), tn: nt };
+        let r = Rec { cmds: std::slice::from_ref(cmd), cur: Default::default(), p, prof: None, labels: Default::default(), side: Default::default(), tn: nt };
         let (s, io) = (&self.s, self.io);
         cmd.begin(true)?;
         let push = Push::new().u64(io + (256 + 8 * D * NT) as u64).u64(s.proj).u64(s.h).u64(m.norms).u64(s.h + (HC * D * 4) as u64);
@@ -1951,7 +1951,7 @@ impl Graph {
         pio: u64,
         group: usize,
     ) -> Result<(Vec<String>, usize, Vec<usize>)> {
-        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn };
+        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), side: Default::default(), tn };
         let gates = std::cell::RefCell::new(Vec::new());
         r.cmd().begin(false)?;
         if let Some(ts) = prof {
@@ -2219,7 +2219,7 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32], i8: bool) -> Result
     let ps = PScratch::new(sb.addr, m, 256, 1).0;
     let cmd = Cmd::new(&ctx)?;
     cmd.begin(false)?;
-    let r = Rec { cmds: std::slice::from_ref(&cmd), cur: Default::default(), p: &p, prof: None, labels: Default::default(), tn: m };
+    let r = Rec { cmds: std::slice::from_ref(&cmd), cur: Default::default(), p: &p, prof: None, labels: Default::default(), side: Default::default(), tn: m };
     let push = Push::new().u64(xb.addr).u64(x16.addr).u64(0).u64(0).u64(0).f32(0.0);
     assert!(m * k % D == 0);
     r.go("to_f16", &p.bat[TO_F16], [(m * k / D) as u32, 1, 1], push, true);
@@ -2232,13 +2232,13 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32], i8: bool) -> Result
 
 /// The draft's output head over the tokens the context has seen (CLOCK eviction), starting from the lowest ids
 /// (the most common BPE pieces): 1/8 of the full head's bytes. Drafts only steer speculation: speed, not output.
-struct DraftVocab {
-    buf: Buffer,
-    row: usize,
+pub(crate) struct DraftVocab {
+    pub buf: Buffer,
+    pub row: usize,
     ty: GgmlType,
     k: usize,
     /// slot -> token, token -> slot (u32::MAX: absent), the CLOCK reference bits and hand
-    token: Vec<u32>,
+    pub token: Vec<u32>,
     slot: Vec<u32>,
     used: Vec<bool>,
     hand: usize,
@@ -2249,7 +2249,7 @@ struct DraftVocab {
 const DRAFT_VOCAB: usize = 32768;
 
 impl DraftVocab {
-    fn new(ctx: &Arc<Context>, out: &Tensor) -> Result<Self> {
+    pub fn new(ctx: &Arc<Context>, out: &Tensor) -> Result<Self> {
         let n = DRAFT_VOCAB.min(out.rows());
         let row = gpu_row_bytes(out.ty, out.cols());
         let buf = Buffer::new(ctx, (n * row) as u64, Mem::Rebar)?;
@@ -2263,16 +2263,26 @@ impl DraftVocab {
         Ok(Self { buf, row, ty: out.ty, k: out.cols(), token: (0..n as u32).collect(), slot, used: vec![false; n], hand: 0, seen: 0 })
     }
 
-    fn lin(&self) -> Lin {
+    pub fn lin(&self) -> Lin {
         Lin::gguf(self.ty, self.buf.addr, self.token.len(), self.k)
     }
 
     /// Adds the history's new tokens and `toks`.
     fn sync(&mut self, history: &[u32], toks: &[u32], out: &Tensor) {
+        let mut b = Vec::with_capacity(self.row);
+        for (h, t) in self.take(history, toks) {
+            b.clear();
+            gpu_rows(out, t as usize, 1, &mut b);
+            self.buf.write(h * self.row, &b);
+        }
+    }
+
+    /// `sync`, but for the rows: which slots now need those of which tokens, in order (a slot can come twice).
+    pub fn take(&mut self, history: &[u32], toks: &[u32]) -> Vec<(usize, u32)> {
         self.seen = self.seen.min(history.len());
         let new: Vec<u32> = history[self.seen..].iter().chain(toks).copied().collect();
         self.seen = history.len();
-        let mut b = Vec::with_capacity(self.row);
+        let mut rows = Vec::new();
         for t in new {
             let s = self.slot[t as usize];
             if s != u32::MAX {
@@ -2287,9 +2297,8 @@ impl DraftVocab {
             self.slot[self.token[h] as usize] = u32::MAX;
             (self.token[h], self.slot[t as usize], self.used[h]) = (t, h as u32, true);
             self.hand = (h + 1) % self.token.len();
-            b.clear();
-            gpu_rows(out, t as usize, 1, &mut b);
-            self.buf.write(h * self.row, &b);
+            rows.push((h, t));
         }
+        rows
     }
 }

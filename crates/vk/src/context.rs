@@ -75,6 +75,8 @@ pub struct Context {
     pub queue2: vk::Queue,
     /// The DMA engine's queue and its family (else `queue2`): copies at full PCIe speed beside the shaders
     pub dma: (vk::Queue, u32),
+    /// A second one, for the other DMA engine (the same if there is only one).
+    pub dma2: vk::Queue,
     pub queue_family: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -237,7 +239,7 @@ impl Context {
             .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
             .map(|i| i as u32);
         let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prios[..n_queues])];
-        qinfo.extend(dma_family.map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prios[..1])));
+        qinfo.extend(dma_family.map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prios[..families[f as usize].queue_count.min(2) as usize])));
         let exts: Vec<*const i8> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
@@ -258,6 +260,7 @@ impl Context {
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let queue2 = unsafe { device.get_device_queue(queue_family, n_queues as u32 - 1) };
         let dma = dma_family.map_or((queue2, queue_family), |f| (unsafe { device.get_device_queue(f, 0) }, f));
+        let dma2 = dma_family.filter(|&f| families[f as usize].queue_count > 1).map_or(dma.0, |f| unsafe { device.get_device_queue(f, 1) });
         let ext_cond = ash::ext::conditional_rendering::Device::new(&instance, &device);
 
         let cache_path = std::env::var_os("HOME")
@@ -277,6 +280,7 @@ impl Context {
             queue,
             queue2,
             dma,
+            dma2,
             queue_family,
             props,
             mem_props,

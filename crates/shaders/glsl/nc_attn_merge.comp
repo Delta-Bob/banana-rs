@@ -1,0 +1,39 @@
+#version 460
+// NemoChonk: merges nc_attn's SPLITS parts for head h (workgroup x) of token t (y): part [t][16][splits][258] -> f16 dst [t][4096], a
+// thread per dim. q4_attn_merge without its gate, and with all loads at once. With 4-bit KV (kvf) V is stored rotated: back again.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPLITS = 16u;
+layout(push_constant) uniform P { uint64_t part; uint64_t dst; uint kvf; } p;
+shared float xs[256];
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
+    F32 pt = F32(p.part + uint64_t((tok * 16u + h) * SPLITS * 258u) * 4ul);
+    float m[SPLITS], l[SPLITS], x[SPLITS], M = -1e30, L = 0.0, o = 0.0;
+    [[unroll]] for (uint s = 0u; s < SPLITS; s++) { m[s] = pt.v[s * 258u]; l[s] = pt.v[s * 258u + 1u]; x[s] = pt.v[s * 258u + 2u + t]; }
+    [[unroll]] for (uint s = 0u; s < SPLITS; s++) M = max(M, m[s]);
+    [[unroll]] for (uint s = 0u; s < SPLITS; s++) {
+        float f = exp(m[s] - M);
+        L += f * l[s];
+        o += f * x[s];
+    }
+    o /= L;
+    if (p.kvf != 0u) {
+        xs[t] = o;
+        barrier();
+        for (uint hh = 1u; hh < 256u; hh <<= 1) {
+            if (t < 128u) {
+                uint i = ((t & ~(hh - 1u)) << 1) | (t & (hh - 1u));
+                float a = xs[i], b = xs[i + hh];
+                xs[i] = a + b; xs[i + hh] = a - b;
+            }
+            barrier();
+        }
+        o = xs[t] * 0.0625;
+    }
+    H16(p.dst).v[tok * 4096u + h * 256u + t] = float16_t(rne16(o));
+}

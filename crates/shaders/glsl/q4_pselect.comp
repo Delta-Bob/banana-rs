@@ -1,7 +1,7 @@
 #version 460
 // Qwen4 QSA block selection in prefill: q4_select's result (the `top` highest-scoring of the nv = (pos + 1) / 4
 // blocks of token t = t0 + workgroup x, ties to the lower index, as sorted ids in sel [t][top]) from two reads of
-// the scores instead of six. Scores are >= 0, so their bits order like the floats, f32 (31 bits) or f16 (15).
+// the scores instead of six. (NemoChonk: POOL 1, scores in all 16 bits, see q4_iscore.) Scores are >= 0, so their bits order like the floats, f32 (31 bits) or f16 (15).
 //  1. Histograms of 12, then 12, then 7 bits (f16: 12, then 3) from the top narrow the `top`-th score down to one bin (prefix P under
 //     mask M), until that bin holds at most CAP blocks (usually after the first).
 //  2. One read sets a bit per block whose high bits beat P (the sure winners) in a bitmask in shared memory, and
@@ -12,9 +12,13 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
 layout(local_size_x = 1024) in;
-layout(constant_id = 0) const uint HALF = 0u;   // 1: f16 scores (stride even)
+layout(constant_id = 0) const uint HALF = 0u;   // 1: f16 scores (stride even); 2: 16-bit unsigned
+layout(constant_id = 8) const uint POOL = 4u;
+layout(constant_id = 9) const uint AHEAD = 8u;   // reads a lane asks for at once (HALF 2)
+const uint LV = HALF == 0u ? 3u : 2u, LOW = HALF == 1u ? 3u : 4u;   // f16: levels, bits of the last
 layout(push_constant) uniform P { uint64_t scores; uint64_t sel; uint64_t params; uint top; uint t0; uint stride; } p;
 const uint CAP = 2048u;
 shared uint U[8192];            // the histogram, then the bitmask
@@ -37,17 +41,24 @@ uint scan(uint v, out uint total) {
 
 void main() {
     uint t = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, tok = p.t0 + row;
-    uint nv = (RwU32(p.params).v[0] + tok + 1u) / 4u;
+    uint nv = (RwU32(p.params).v[0] + tok + 1u) / POOL;
     if (nv <= p.top) return;
     RwU32 sc = RwU32(p.scores + uint64_t(row * p.stride) * (HALF == 0u ? 4ul : 2ul));
     uint nw = (nv + 31u) / 32u, P = 0u, M = 0u, want = p.top, cnt = 0u, tot;
     // 1. narrow down
-    for (uint lv = 0u; lv < 3u - HALF; lv++) {
-        uint sh = lv == 0u ? 19u - 16u * HALF : lv == 1u ? 7u - 7u * HALF : 0u, nb = lv < 2u - HALF ? 4096u : HALF == 0u ? 128u : 8u;
+    for (uint lv = 0u; lv < LV; lv++) {
+        uint sh = lv == 0u ? (HALF == 0u ? 19u : LOW) : lv == 1u && HALF == 0u ? 7u : 0u, nb = lv < LV - 1u ? 4096u : HALF == 0u ? 128u : 1u << LOW;
         for (uint i = t; i < 8192u; i += 1024u) U[i] = 0u;
         barrier();
         uint shard = t & 1u;
-        for (uint b = t; b < nv; b += 1024u) {
+        if (HALF == 2u) for (uint i0 = t; 8u * i0 < nv; i0 += 1024u * AHEAD) {     // 8 scores a read
+            uvec4 qs[AHEAD];
+            [[unroll]] for (uint a = 0u; a < AHEAD; a++) qs[a] = RoVec4(uint64_t(sc)).v[min(i0 + 1024u * a, (nv - 1u) >> 3)];
+            [[unroll]] for (uint a = 0u; a < AHEAD; a++) [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                uint i = i0 + 1024u * a, u = (qs[a][k >> 1] >> (16u * (k & 1u))) & 0xffffu, bin = (u >> sh) & (nb - 1u);
+                if (8u * i + k < nv && (u & M) == P) atomicAdd(U[shard * 4096u + (bin ^ shard)], 1u);
+            }
+        } else for (uint b = t; b < nv; b += 1024u) {
             uint u = score(sc, b);
             uint bin = (u >> sh) & (nb - 1u);
             if ((u & M) == P) atomicAdd(U[shard * 4096u + (bin ^ shard)], 1u);
@@ -76,7 +87,23 @@ void main() {
     bool eqmode = cnt > CAP;   // M covers every bit: all cnt candidates are equal
     // One coalesced score read per lane. A wave32 ballot puts winners in increasing
     // block order, including a short final word. Candidates retain the same total order.
-    for (uint w = gl_SubgroupID; w < nw; w += gl_NumSubgroups) {
+    if (HALF == 2u) for (uint g0 = gl_SubgroupID; 8u * g0 < nw; g0 += gl_NumSubgroups * AHEAD) {      // 8 words at a time, a byte a lane
+      uint lane = gl_SubgroupInvocationID;
+      uvec4 qs[AHEAD];
+      [[unroll]] for (uint a = 0u; a < AHEAD; a++) qs[a] = RoVec4(uint64_t(sc)).v[min(32u * (g0 + gl_NumSubgroups * a) + lane, (nv - 1u) >> 3)];
+      [[unroll]] for (uint a = 0u; a < AHEAD; a++) {
+        uint g = g0 + gl_NumSubgroups * a, b0 = 256u * g + 8u * lane, bits = 0u;
+        if (8u * g >= nw) break;
+        uvec4 q = qs[a];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint b = b0 + k, u = (q[k >> 1] >> (16u * (k & 1u))) & 0xffffu, hi = u & M;
+            if (b < nv && hi > P) bits |= 1u << k;
+            if (b < nv && hi == P && !eqmode) cand[atomicAdd(ncand, 1u)] = (uint64_t(u) << 32) | uint64_t(~b);
+        }
+        bits = subgroupClusteredOr(bits << (8u * (lane & 3u)), 4u);
+        if ((lane & 3u) == 0u) U[8u * g + (lane >> 2)] = bits;
+      }
+    } else for (uint w = gl_SubgroupID; w < nw; w += gl_NumSubgroups) {
         uint b = 32u * w + gl_SubgroupInvocationID;
         uint u = b < nv ? score(sc, b) : 0u, hi = u & M;
         uint bits = subgroupBallot(b < nv && hi > P).x;

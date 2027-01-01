@@ -29,10 +29,19 @@ struct MuseTokens {
     message: u32,
 }
 
+/// How a model marks reasoning and tool calls.
+#[derive(Clone, Copy)]
+enum Markup {
+    Qwen4,
+    Muse(MuseTokens),
+    NemoChonk,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Arch {
     Qwen4,
     Muse,
+    NemoChonk,
 }
 
 /// A generation request, API-independent.
@@ -99,36 +108,59 @@ pub struct Counts {
 enum Engine {
     Qwen4(engine::qwen4::Engine, Option<engine::qwen4::vision::Vision>),
     Muse(engine::muse::Engine, Option<engine::muse::vision::Vision>),
+    NemoChonk(engine::nemochonk::Engine, Option<engine::nemochonk::vision::Vision>),
 }
 
 impl Engine {
     fn arch(&self) -> Arch {
-        match self { Self::Qwen4(..) => Arch::Qwen4, Self::Muse(..) => Arch::Muse }
+        match self { Self::Qwen4(..) => Arch::Qwen4, Self::Muse(..) => Arch::Muse, Self::NemoChonk(..) => Arch::NemoChonk }
     }
     fn has_vision(&self) -> bool {
-        matches!(self, Self::Qwen4(_, Some(_)) | Self::Muse(_, Some(_)))
+        matches!(self, Self::Qwen4(_, Some(_)) | Self::Muse(_, Some(_)) | Self::NemoChonk(_, Some(_)))
     }
     /// `busy`: the sessions it must leave alone (Muse only).
     fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32) -> Result<usize> {
-        match self { Engine::Qwen4(e, _) => e.resume(ids, images), Engine::Muse(e, _) => e.resume(ids, images, busy) }
+        match self { Engine::Qwen4(e, _) => e.resume(ids, images), Engine::Muse(e, _) => e.resume(ids, images, busy), Engine::NemoChonk(e, _) => e.resume(ids, images) }
     }
     fn save(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save() }
+        match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save(), Engine::NemoChonk(e, _) => e.save() }
     }
     fn room(&self) -> usize {
-        match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room() }
+        match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room(), Engine::NemoChonk(e, _) => e.max_ctx - e.tokens.len() }
+    }
+    /// The MTP block's scores for the token after `next`.
+    fn draft(&mut self, next: &[u32]) -> Result<(Vec<f32>, Option<&[u32]>)> {
+        match self {
+            Engine::Qwen4(e, _) => { e.draft(next)?; Ok(e.draft_scores()) }
+            Engine::NemoChonk(e, _) => { let (scores, ids) = e.draft(next)?; Ok((scores.to_vec(), Some(ids))) }
+            Engine::Muse(..) => unreachable!("Muse generates in `Run`s"),
+        }
+    }
+    /// The scores for the token after `token`, drafted after `rows` tokens, if that is likely enough to pay: it is `sure` of `token`.
+    fn draft_next(&mut self, token: u32, rows: usize, sure: f32) -> Result<Option<(Vec<f32>, Option<&[u32]>)>> {
+        match self {
+            Engine::NemoChonk(e, _) if sure >= engine::nemochonk::SECOND[0] && e.max_ctx - e.tokens.len() > 2 => {
+                let (scores, ids) = e.draft_next(token, rows)?;
+                Ok(Some((scores.to_vec(), Some(ids))))
+            }
+            _ => Ok(None),
+        }
+    }
+    /// Takes back the last `n` tokens, drafts.
+    fn rewind(&mut self, n: usize) {
+        match self { Engine::Qwen4(e, _) => e.rewind(n), Engine::NemoChonk(e, _) => e.rewind(n), Engine::Muse(..) => unreachable!("Muse generates in `Run`s") }
     }
     fn can_draft(&self) -> bool {
-        match self { Engine::Qwen4(e, _) => e.has_mtp(), Engine::Muse(e, _) => e.has_drafter() }
+        match self { Engine::Qwen4(e, _) => e.has_mtp(), Engine::Muse(e, _) => e.has_drafter(), Engine::NemoChonk(e, _) => e.has_mtp() }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e, _) => e.prefill(tokens), Engine::Muse(e, _) => e.prefill(tokens) }
+        match self { Engine::Qwen4(e, _) => e.prefill(tokens), Engine::Muse(e, _) => e.prefill(tokens), Engine::NemoChonk(e, _) => e.prefill(tokens) }
     }
     fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, &mut |n| { progress(n); true }) }
+        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, &mut |n| { progress(n); true }), Engine::NemoChonk(e, _) => e.prefill_with(tokens, progress) }
     }
     fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens) }
+        match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens), Engine::NemoChonk(e, _) => e.verify_view(tokens) }
     }
 }
 
@@ -138,10 +170,10 @@ pub struct Model {
     e: Engine,
     tok: text::Tokenizer,
     tpl: text::ChatTemplate,
-    muse: Option<MuseTokens>,
+    markup: Markup,
     eos: Vec<u32>,
     pad: u32,
-    image_bounds: Option<(u32, u32)>,
+    image_bounds: [Option<u32>; 2],
     bos: String,
     pub sampling: Sampling,
     pub spec: bool,
@@ -160,18 +192,21 @@ impl Model {
         let arch = match g.str("general.architecture")? {
             "muse-glimmer" => Arch::Muse,
             "qwen4exp" => Arch::Qwen4,
+            "nemochonk" => Arch::NemoChonk,
             other => bail!("unsupported model architecture {other}"),
         };
         let tok = text::Tokenizer::from_gguf(g)?;
         let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
         let eos = match arch {
-            Arch::Muse => ["<|end_of_text|>", "<|eot|>"],
-            Arch::Qwen4 => ["<|im_end|>", "<|endoftext|>"],
+            Arch::Muse => &["<|end_of_text|>", "<|eot|>"][..],
+            Arch::Qwen4 => &["<|im_end|>", "<|endoftext|>"],
+            Arch::NemoChonk => &["</s>"],
         }.iter().filter_map(|s| tok.special(s)).collect();
         let f = |k: &str, d: f32| g.f32(&format!("general.sampling.{k}")).unwrap_or(d);
         let (dt, dk, dp) = match arch {
             Arch::Muse => (1.0, 64, 0.95),
             Arch::Qwen4 => (0.8, 40, 0.95),
+            Arch::NemoChonk => (1.0, 0, 1.0),
         };
         let sampling = Sampling {
             temp: f("temp", dt),
@@ -183,17 +218,21 @@ impl Model {
         let bos = g.u64("tokenizer.ggml.bos_token_id").ok()
             .map(|id| String::from_utf8_lossy(&tok.token_bytes(id as u32)).into_owned())
             .unwrap_or_default();
-        let (pad, image_bounds, muse_ids) = match arch {
+        let (pad, image_bounds, markup) = match arch {
             Arch::Muse => {
                 let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("Muse tokenizer has no {s} token"));
                 let patch = sp("<|patch|>")?;
-                let bounds = (sp("<|image_start|>")?, sp("<|image_end|>")?);
+                let bounds = [Some(sp("<|image_start|>")?), Some(sp("<|image_end|>")?)];
                 let ids = MuseTokens { eom: sp("<|eom|>")?, eot: sp("<|eot|>")?, start: sp("<|start|>")?, message: sp("<|message|>")? };
-                (patch, Some(bounds), Some(ids))
+                (patch, bounds, Markup::Muse(ids))
             }
             Arch::Qwen4 => {
                 let pad = g.u64("qwen4exp.ple.image_token_id").unwrap_or(248056) as u32;
-                (pad, None, None)
+                (pad, [None; 2], Markup::Qwen4)
+            }
+            Arch::NemoChonk => {
+                let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("NemoChonk tokenizer has no {s} token"));
+                (sp(prompt::IMG)?, [None, Some(sp("[IMG_END]")?)], Markup::NemoChonk)
             }
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf");
@@ -219,9 +258,13 @@ impl Model {
                 };
                 Engine::Qwen4(e, vision)
             }
+            Arch::NemoChonk => {
+                let vision = mmproj.map(engine::nemochonk::vision::Vision::load).transpose()?;
+                Engine::NemoChonk(engine::nemochonk::Engine::load_with(path, ctx, kv, draft.filter(|_| spec))?, vision)
+            }
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, tok, tpl, muse: muse_ids, eos, pad, image_bounds, bos, sampling, spec, dates: Vec::new() })
+        Ok(Self { name, ctx, e, tok, tpl, markup, eos, pad, image_bounds, bos, sampling, spec, dates: Vec::new() })
     }
 
     /// Runs a request on Qwen4 (Muse: `start`); `out` gets the events and returns false to stop (the client is gone).
@@ -247,7 +290,7 @@ impl Model {
             e.draft_history(&ids[n - 1..])?;
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
-        let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
+        let mut lookahead = (self.spec && g.sampling.temp <= 0.0 && matches!(self.e, Engine::Qwen4(..))).then(|| Lookahead::new(&ids));
         (c.read, c.prompt_ms) = (n - from, t0.elapsed().as_secs_f64() * 1e3);
         if !out(Ev::Start { prompt: n, cached: from }) {
             return Ok(Done { finish: Finish::Gone, n: c });
@@ -258,13 +301,14 @@ impl Model {
         let s = g.sampling;
         let mut rng = initial_seed(s);
         let vocab = logits.len();
-        let mut p = Parser::new(thinking, &g.stop, &g.tools, self.muse);
+        let mut p = Parser::new(thinking, &g.stop, &g.tools, self.markup);
         let max = g.max_tokens.unwrap_or(usize::MAX);
         let mut next = vec![sample(&logits, &s, &mut rng)];
         let profile_decode = std::env::var_os("BANANA_PROFILE").is_some();
         let mut draft_time = std::time::Duration::ZERO;
         let mut verify_time = std::time::Duration::ZERO;
         let mut beat = Instant::now();
+        let mut sent = 0; // of `next`
         let finish = 'run: loop {
             // a tool call is only sent once complete
             if beat.elapsed().as_millis() >= 250 {
@@ -275,7 +319,8 @@ impl Model {
                 }
                 beat = Instant::now();
             }
-            for &t in &next {
+            for (i, &t) in next.iter().enumerate() {
+                sent = i + 1;
                 c.generated += 1;
                 if self.eos.contains(&t) {
                     break 'run p.end(out).unwrap_or(Finish::Stop);
@@ -302,33 +347,63 @@ impl Model {
                     c.accepted += next.len() - 1;
                     next
                 }
-                (Engine::Qwen4(e, _), _) => {
+                (e, _) => {
                     let start_draft = profile_decode.then(Instant::now);
-                    e.draft(&next)?;
-                    let proposal = Distribution::from_draft(e.draft_scores(), e.vocab, &s);
-                    let d = proposal.draw(&mut rng);
+                    let mut drafts: Vec<(u32, Distribution)> = Vec::new();
+                    // (how sure it is of its token, whatever the sampling)
+                    let guess = |scores: (Vec<f32>, Option<&[u32]>), rng: &mut u64| {
+                        let all = scores.1.map(|ids| (scores.0.clone(), ids));
+                        let proposal = Distribution::from_draft(scores, vocab, &s);
+                        let d = proposal.draw(rng);
+                        let at = all.and_then(|(l, ids)| Some((ids.iter().position(|&t| t == d)?, l)));
+                        (d, proposal, at.map_or(0.0, |(i, l)| engine::nemochonk::sure(&l, i)))
+                    };
+                    let (d, proposal, sure) = guess(e.draft(&next)?, &mut rng);
+                    drafts.push((d, proposal));
+                    if let Some(scores) = e.draft_next(d, next.len(), sure)? {
+                        let (d, proposal, then) = guess(scores, &mut rng);
+                        if sure * then >= engine::nemochonk::SECOND[1] {
+                            drafts.push((d, proposal));
+                        }
+                    }
                     if let Some(start) = start_draft { draft_time += start.elapsed(); }
                     let start_verify = profile_decode.then(Instant::now);
-                    let logits = e.verify_view(&[x, d])?;
+                    let tokens: Vec<u32> = [x].into_iter().chain(drafts.iter().map(|d| d.0)).collect();
+                    let logits = e.verify_view(&tokens)?;
                     if let Some(start) = start_verify { verify_time += start.elapsed(); }
-                    let target = Distribution::new(&logits[..vocab], &s);
-                    c.drafted += 1;
-                    let offered = proposal.probability(d);
-                    let wanted = target.probability(d);
-                    let draw = uniform(&mut rng);
-                    if wanted >= offered || draw * offered < wanted {
-                        c.accepted += 1;
-                        vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
-                    } else {
-                        e.rewind(1);
-                        vec![target.residual(&proposal).draw(&mut rng)]
+                    c.drafted += drafts.len();
+                    let (mut new, mut taken) = (Vec::new(), 0);
+                    for ((d, proposal), logits) in drafts.iter().zip(logits.chunks(vocab)) {
+                        let target = Distribution::new(logits, &s);
+                        let offered = proposal.probability(*d);
+                        let wanted = target.probability(*d);
+                        let draw = uniform(&mut rng);
+                        if wanted >= offered || draw * offered < wanted {
+                            new.push(*d);
+                            taken += 1;
+                        } else {
+                            new.push(target.residual(proposal).draw(&mut rng));
+                            break;
+                        }
                     }
+                    c.accepted += taken;
+                    if taken == drafts.len() {
+                        new.push(Distribution::new(&logits[taken * vocab..], &s).draw(&mut rng));
+                    } else {
+                        e.rewind(drafts.len() - taken);
+                    }
+                    new
                 }
             };
         };
+        // (the engine keeps only what was sent, so that the next turn finds it: all but the last of `next` have run)
+        if let Engine::NemoChonk(e, _) = &mut self.e && sent + 1 < next.len() {
+            e.rewind(next.len() - 1 - sent);
+        }
         if profile_decode {
             let (kernels, hits) = match &self.e {
                 Engine::Qwen4(e, _) => (e.profile(false)?, e.cache_hit_rate()),
+                Engine::NemoChonk(e, _) => (e.profile()?, e.cache_hit_rate()),
                 Engine::Muse(..) => (Vec::new(), 0.0), // preserve the profile log format
             };
             eprintln!("  decode profile: {}/{} drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",

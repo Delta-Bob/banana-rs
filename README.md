@@ -1,8 +1,8 @@
 # banana-rs
-super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4 (RX 9070 / 9070 XT). rust + vulkan.
+super fast Qwen4 35B A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B A7B on RDNA4 (RX 9070 / 9070 XT). rust + vulkan.
 
 - built for rdna4 only, so the kernels don't compromise
-- speculative decoding (mtp for qwen4, dflash-2 for muse)
+- speculative decoding (mtp for qwen4 and nemochonk, dflash-2 for muse)
 - `--ablate` removes refusals without touching the weights
 
 ## Speeds
@@ -20,6 +20,7 @@ speeds are the median across the whole context range (8k to 262k)
 - linux with a vulkan radv driver
 - `glslangValidator` for the shaders (only to build)
 - free disk space for model
+- 32 GB of system ram for nemochonk, about 22 GB of it free: most of its experts are kept there, the most used in vram. with less it still runs, but reads from disk all the time
 
 ### Which gpus
 | gpu | vram | status |
@@ -91,7 +92,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | the context pool in tokens: what all conversations share, and the only thing that sizes the kv cache |
-| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4. never more than `-c`; longer prompts are rejected |
+| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4 and nemochonk. never more than `-c`; longer prompts are rejected |
 | `--max-len-override` | off | lets `--max-len` go past the trained length, where answers are untested |
 | `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
@@ -107,6 +108,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 - `unsloth:UD-Q4_K_M` - qwen4-35b-a3b, unsloth's 4-bit
 - `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
+- `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit. only `f16` and `q4r` kv
 
 all of them do chat, reasoning, tools and images over openai/anthropic apis.
 

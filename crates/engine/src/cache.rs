@@ -93,6 +93,12 @@ pub fn load_profile(name: &str, n_runs: usize, n_experts: usize) -> Vec<Vec<f32>
 }
 
 /// Replaces the profile file whole, so being killed half way leaves the old one.
+pub fn save_profile(name: &str, scores: &[Vec<f32>]) {
+    if let Some(p) = profile_path(name) {
+        write_profile(&p, &scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    }
+}
+
 fn write_profile(p: &Path, b: &[u8]) {
     let tmp = p.with_extension("tmp");
     let _ = std::fs::create_dir_all(p.parent().unwrap());

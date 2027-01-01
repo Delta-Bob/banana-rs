@@ -18,7 +18,7 @@ pub struct Build {
     model: &'static str,
     /// Additional shards or a bundled drafter, required even with vision disabled.
     required: &'static [&'static str],
-    mmproj: &'static str,
+    mmproj: Option<&'static str>,
     /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
     alias: Option<(&'static str, &'static str)>,
     /// a build whose MTP block drafts for this one when it is cached (never downloaded for it)
@@ -33,7 +33,7 @@ pub const BUILDS: &[Build] = &[
         repo: "unsloth/Qwen4-35B-A3B-GGUF",
         model: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         required: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
-        mmproj: "mmproj-BF16.gguf",
+        mmproj: Some("mmproj-BF16.gguf"),
         alias: None,
         draft: None,
     },
@@ -45,7 +45,7 @@ pub const BUILDS: &[Build] = &[
         // perplexity
         model: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
         required: &["ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
-        mmproj: "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        mmproj: Some("mmproj-Qwen4-35B-A3B-BF16.gguf"),
         alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")),
         // GSQ keeps the MTP block at Q4_K, unsloth at Q5_K: with unsloth's, 75-81% of the drafts verify instead
         // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
@@ -57,7 +57,17 @@ pub const BUILDS: &[Build] = &[
         repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
         model: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
         required: &["dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
-        mmproj: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        mmproj: Some("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"),
+        alias: None,
+        draft: None,
+    },
+    Build {
+        name: "nemochonk:IQ2_S",
+        about: "NemoChonk Nano 95B A7B, ISTA-DASLab GSQ-RCO 2-bit (34 GB + 3.5 GB drafter + 1.8 GB vision): most experts in RAM (needs 32 GB)",
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        model: "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+        required: &["mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"],
+        mmproj: Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
         alias: None,
         draft: None,
     },
@@ -85,7 +95,7 @@ impl Build {
 
     /// The build's files, without the mmproj unless `vision`.
     fn files(&self, vision: bool) -> impl Iterator<Item = &'static str> {
-        std::iter::once(self.model).chain(self.required.iter().copied()).chain(vision.then_some(self.mmproj))
+        std::iter::once(self.model).chain(self.required.iter().copied()).chain(self.mmproj.filter(|_| vision))
     }
 
     /// The first model file in a snapshot holding all the build's files (the mmproj only if `vision`; refs/main's

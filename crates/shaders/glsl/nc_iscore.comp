@@ -1,0 +1,70 @@
+#version 460
+// NemoChonk's index scores in prefill, as q4_iscore (q4r, a key per position): for tokens t0 + 128 y + i (i < 128, t < t0 + g;
+// pos = params[0] + t) and the 256 keys of workgroup x's page, scores [t - t0][stride] [b] = sum over the 4 heads h of
+// relu(q_th . key[b]) wts[t][h] / sqrt(512) as f16 bits in an order-preserving unsigned form, for b <= pos. Each wave has the
+// 64 query rows of 16 tokens in registers; the 8 waves share the keys, so that they are read once per 128 tokens.
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint WS = 1u;   // floats per token in wts
+layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; uint64_t wts; } p;
+shared uvec4 As[512 * 4];   // 32 of the 128 columns of all query rows, then the keys [2][16][16]
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+uint ordered(uint x) { uint neg = (x >> 15 & 0x10001u) * 0xffffu; return x ^ (neg | 0x80008000u); }   // both halves
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint tb = 128u * gl_WorkGroupID.y, nt = min(128u, p.g - tb), pos0 = RwU32(p.params).v[0] + p.t0 + tb;
+    uint nvmax = pos0 + nt, b0 = 256u * gl_WorkGroupID.x;
+    if (b0 >= nvmax) return;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[32];   // [16 rows][16 of the 128 columns]
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        // (rows past the last token are its)
+        [[unroll]] for (uint u = tid; u < 2048u; u += 256u) {
+            uint row = u >> 2, tok = min(row >> 2, nt - 1u);
+            V4 q = V4(p.iqr + (uint64_t(p.t0 + tb + tok) * 512ul + uint64_t((row & 3u) * 128u + 32u * c + 8u * (u & 3u))) * 4ul);
+            vec4 a = q.v[0], b = q.v[1];
+            As[u] = uvec4(pack16(a.x, a.y), pack16(a.z, a.w), pack16(b.x, b.y), pack16(b.z, b.w));
+        }
+        barrier();
+        [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint k = 0u; k < 2u; k++)
+            coopMatLoad(ma[8u * j + 2u * c + k], As, 256u * sg + 64u * j + 2u * k, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+    }
+    float w[4][4][2];   // [row tile][head][token]: of this lane's tokens
+    [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint e = 0u; e < 2u; e++) {
+        uint ti = 16u * sg + 4u * j + 2u * (lane >> 4) + e;
+        [[unroll]] for (uint h = 0u; h < 4u; h++) w[j][h][e] = F32(p.wts).v[(p.t0 + tb + min(ti, nt - 1u)) * WS + h] * inversesqrt(512.0);
+    }
+    // 16 keys at a time, in two places in turn; the next ones are on their way meanwhile
+    RoVec4 page = RoVec4(p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 12));
+    uint n = min(256u, nvmax - b0);
+    uvec4 key = page.v[tid];
+    for (uint bt = 0u; bt < n; bt += 16u) {
+        uint at = (bt & 16u) * 16u;
+        As[at + tid] = key;
+        barrier();
+        if (bt + 16u < n) key = page.v[16u * bt + 256u + tid];
+        ACC c[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = ACC(0.0);
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+            coopMatLoad(mb, As, at + 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = coopMatMulAdd(ma[8u * j + k], mb, c[j]);
+        }
+        uint b = b0 + bt + (lane & 15u);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint e = 0u; e < 2u; e++) {
+            uint ti = 16u * sg + 4u * j + 2u * (lane >> 4) + e;
+            float s = 0.0;
+            [[unroll]] for (uint h = 0u; h < 4u; h++) s += max(c[j][4u * e + h], 0.0) * w[j][h][e];
+            // two keys to a word (one past the token's last may be written, within the row: stride is even)
+            float n2 = subgroupShuffleXor(s, 1u);
+            if ((lane & 1u) == 0u && ti < nt && b <= pos0 + ti) RwU32(p.scores).v[((tb + ti) * p.stride + b) >> 1] = ordered(pack16(s, n2));
+        }
+    }
+}

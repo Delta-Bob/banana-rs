@@ -17,9 +17,16 @@ const WAVE: u32 = 32;
 /// Rows the decode GEMM (vgemm8) takes at once.
 pub const FEW: usize = 64;
 
+/// log2 of the most lanes that share a row in nc_mv.comp: more rows in flight hide the decoding (32 lanes: 4% more per step).
+const LANES: u32 = 3;
+
 /// `gemm` flags: y is f16 instead of f32; add to y (f32). Only for weights that take int8 input.
+/// The other GGUF weights take HALF too, and RELU2: y = f16 relu(16 tanh(y / 16))^2.
 pub const HALF: u32 = 1;
 pub const ADD: u32 = 2;
+pub const RELU2: u32 = 4;
+/// In tiles of 512 rows if it can (q4_gemm_dense.comp): the same sums, faster for some shapes.
+pub const TALL: u32 = 8;
 
 /// `mv` modes (see q4_mv.comp)
 pub const PLAIN: u32 = 0;
@@ -69,6 +76,13 @@ impl Lin {
     }
     /// Concatenates the rows of `ts` (same column count); consecutive tensors of one type share a part.
     pub fn new(pk: &mut Pack, ts: &[&Tensor]) -> Result<Self> {
+        Self::pack(pk, ts, false)
+    }
+    /// `new`, with f32 weights as bf16 if that holds all of them exactly.
+    pub fn narrow(pk: &mut Pack, ts: &[&Tensor]) -> Result<Self> {
+        Self::pack(pk, ts, true)
+    }
+    fn pack(pk: &mut Pack, ts: &[&Tensor], narrow: bool) -> Result<Self> {
         let k = ts[0].cols();
         let mut lin = Self { k, parts: Vec::new() };
         for ts in ts.chunk_by(|a, b| a.ty == b.ty) {
@@ -78,7 +92,11 @@ impl Lin {
                 gpu_rows(t, 0, t.rows(), &mut b);
             }
             let n = ts.iter().map(|t| t.rows()).sum();
-            lin.parts.push(Part { fmt: Fmt::Gguf(ty_id(ts[0].ty)?), w: pk.put(&b), h: 0, n, r0: lin.n() });
+            let mut ty = ts[0].ty;
+            if narrow && ty == GgmlType::F32 && b.chunks_exact(4).all(|v| v[0] | v[1] == 0) {
+                (ty, b) = (GgmlType::BF16, b.chunks_exact(4).flat_map(|v| [v[2], v[3]]).collect());
+            }
+            lin.parts.push(Part { fmt: Fmt::Gguf(ty_id(ty)?), w: pk.put(&b), h: 0, n, r0: lin.n() });
         }
         Ok(lin)
     }
@@ -168,7 +186,7 @@ impl Kernels {
         Ok(Self { ctx: ctx.clone(), pipes: Default::default(), grid })
     }
 
-    fn pipe(&self, name: &'static str, spv: &[u8], s: [u32; 5]) -> Arc<Pipeline> {
+    pub(crate) fn pipe(&self, name: &'static str, spv: &[u8], s: [u32; 5]) -> Arc<Pipeline> {
         self.pipes.lock().unwrap().entry((name, s)).or_insert_with(|| {
             let opts = PipelineOptions { spec: vec![s[0], s[1], s[2], s[3], s[4], 0, 0, WAVE], subgroup_size: Some(WAVE) };
             Arc::new(Pipeline::new(&self.ctx, name, spv, &opts).unwrap_or_else(|e| panic!("{name}: {e:#}")))
@@ -201,7 +219,7 @@ impl Kernels {
     pub fn gemm_cols(&self, lin: &Lin, (k0, kl): (usize, usize), x: Input, m: usize, y: u64, ldy: usize, flags: u32) -> impl Iterator<Item = Op> {
         lin.parts.iter().map(move |p| {
             let (n, k, whole) = (p.n, lin.k, kl == lin.k);
-            let y = y + ((if flags & HALF != 0 { 2 } else { 4 }) * p.r0) as u64;
+            let y = y + ((if flags & (HALF | RELU2) != 0 { 2 } else { 4 }) * p.r0) as u64;
             let int8 = |w: u64, m: usize| {
                 Push::new().u64(x.a8 + k0 as u64).u64(x.scales + (4 * (k0 / 256) * m) as u64).u64(w).u64(p.h).u64(y)
                     .u32(n as u32).u32(kl as u32).u32(ldy as u32).u32(m as u32).u32(flags).u32(k as u32)
@@ -231,15 +249,49 @@ impl Kernels {
                     return Op { pl, groups: [(m / 256) as u32, n.div_ceil(128) as u32, 1], push: int8(w, m) };
                 }
             };
-            assert!(x.f16 != 0 && flags == 0, "these weights take f16 rows and write f32");
+            assert!(x.f16 != 0 && flags & ADD == 0, "these weights take f16 rows");
+            let mode = gemm_mode(flags);
             let push = Push::new().u64(x.f16 + 2 * k0 as u64).u64(p.w + gpu_row_bytes(ty_of(ty), k0) as u64).u64(y).u64(0).u64(0).u64(0)
-                .u32(m as u32).u32(n as u32).u32(k as u32).u32(0).u32(ldy as u32).u32(0).u32(if whole { 0 } else { kl as u32 }).u64(self.grid.addr);
+                .u32(m as u32).u32(n as u32).u32(k as u32).u32(mode).u32(ldy as u32).u32(0).u32(if whole { 0 } else { kl as u32 }).u64(self.grid.addr);
             // Full rows and aligned 16-column fragments can load and store directly. The general kernel retains all tail,
             // split-K and expert-list handling.
-            let dense = whole && m % 256 == 0 && n % 16 == 0 && ldy % 4 == 0 && y % 16 == 0;
-            let pl = if dense { self.pipe("q4_gemm_dense", shaders::Q4_GEMM_DENSE, [ty, 0, 0, 0, 0]) } else { self.f16_gemm(ty) };
-            Op { pl, groups: [n.div_ceil(64) as u32, m.div_ceil(256) as u32, 1], push }
+            let dense = whole && mode == 0 && m % 256 == 0 && n % 16 == 0 && ldy % 4 == 0 && y % 16 == 0;
+            let tall = dense && flags & TALL != 0 && m % 512 == 0;
+            let pl = if dense { self.pipe("q4_gemm_dense", shaders::Q4_GEMM_DENSE, [ty, tall as u32, 0, 0, 0]) } else { self.f16_gemm(ty) };
+            Op { pl, groups: [n.div_ceil(64) as u32, m.div_ceil(256 << tall as usize) as u32, 1], push }
         })
+    }
+
+    /// `gemm` for a few rows of f16 input on GGUF weights, faster than it up to about 4 (nc_mv.comp).
+    pub fn few(&self, lin: &Lin, a: u64, m: usize, y: u64, ldy: usize, flags: u32) -> impl Iterator<Item = Op> {
+        let mode = gemm_mode(flags);
+        lin.parts.iter().map(move |p| {
+            let Fmt::Gguf(ty) = p.fmt else { panic!("few takes GGUF weights") };
+            let y = y + (if mode == 0 { 4 } else { 2 } * p.r0) as u64;
+            self.few_op(ty, (p.n, lin.k), (1, m), Push::new().u64(a).u64(p.w).u64(y).u64(0).u64(0), [mode, ldy as u32, 0, 1])
+        })
+    }
+
+    /// nc_mv.comp, or nc_mvi.comp, on matrices [n][k], for `rows` = (columns of workgroups, rows each); `push`: its addresses, `rest`: what follows n and k.
+    pub fn few_op(&self, ty: u32, (n, k): (usize, usize), rows: (usize, usize), push: Push, rest: [u32; 4]) -> Op {
+        // log2 of a row's lanes, measured. Not by the rows at once: the lanes set the order of the sums, and a drafted token must come
+        // out as it would alone.
+        let most = match ty {
+            8 | 9 if n <= 768 => 5,
+            12 if n <= 768 => 3,
+            _ => LANES,
+        };
+        let lanes = (k / 64).trailing_zeros().min(most);
+        let push = rest.iter().fold(push.u64(self.grid.addr).u32(n as u32).u32(k as u32), |p, &v| p.u32(v));
+        if k == 768 && (8..=11).contains(&ty) { // (experts)
+            return Op { pl: self.pipe("nc_mvu", shaders::NC_MVU, [ty, rows.1 as u32, 4, k as u32, 0]), groups: [n.div_ceil(64) as u32, rows.0 as u32, 1], push };
+        }
+        // the codebook formats in integers: decoding them to floats is slower than the memory
+        let pl = match ty {
+            8..=13 if k % 256 == 0 && k <= 4096 => self.pipe("nc_mvi", shaders::NC_MVI, [ty, rows.1 as u32, 1 << most, k as u32, 0]),
+            _ => self.pipe("nc_mv", shaders::NC_MV, [ty, rows.1 as u32, 1 << most, 0, 0]),
+        };
+        Op { pl, groups: [n.div_ceil(256 >> lanes) as u32, rows.0 as u32, 1], push }
     }
 
     /// Decode: y = x * lin^T for `nt` tokens of f32 input on GGUF weights, a dispatch per part (they write disjoint rows,
@@ -284,10 +336,15 @@ impl Kernels {
     }
 }
 
+/// The mode of q4_gemm.comp and nc_mv.comp.
+fn gemm_mode(flags: u32) -> u32 {
+    if flags & RELU2 != 0 { 3 } else if flags & HALF != 0 { 2 } else { 0 }
+}
+
 /// The ggml type of a `q4.glsl` type id.
 fn ty_of(id: u32) -> GgmlType {
     use GgmlType::*;
-    [F32, F16, BF16, Q8_0, Q4K, Q5K, Q6K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1M, Q4_1][id as usize]
+    [F32, F16, BF16, Q8_0, Q4K, Q5K, Q6K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1M, Q4_1, MXFP4][id as usize]
 }
 
 /// Rows r0 .. r0 + n of a matrix in the GPU layout: Q6_K blocks get 6 pad bytes at the end, IQ3_S blocks move their
@@ -301,8 +358,19 @@ pub fn gpu_rows(t: &Tensor, r0: usize, n: usize, out: &mut Vec<u8>) {
             out.extend_from_slice(&b[2..]);
             out.extend_from_slice(&[b[0], b[1], 0, 0]);
         }),
+        GgmlType::MXFP4 => src.chunks_exact(136).for_each(|b| out.extend_from_slice(&mxfp4(b))),
         _ => out.extend_from_slice(src),
     }
+}
+
+/// 256 MXFP4 values: the 8 exponents, then the codes.
+pub fn mxfp4(b: &[u8]) -> [u8; 136] {
+    let mut o = [0; 136];
+    for (i, b) in b.chunks_exact(17).enumerate() {
+        o[i] = b[0];
+        o[8 + 16 * i..][..16].copy_from_slice(&b[1..]);
+    }
+    o
 }
 
 pub fn gpu_row_bytes(t: GgmlType, k: usize) -> usize {

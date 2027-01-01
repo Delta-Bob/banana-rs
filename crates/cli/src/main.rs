@@ -227,6 +227,7 @@ impl Router {
         engine::set_ablation(rows);
         let (drafter, draft) = match arch {
             "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),
+            "nemochonk" => ("MTP", find_beside(path, "mtp")),
             _ => ("MTP", self.build.and_then(|b| b.draft_from())),
         };
         let draft = draft.filter(|_| s.spec);

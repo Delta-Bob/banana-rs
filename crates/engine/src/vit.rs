@@ -63,7 +63,7 @@ impl Vit {
         Op { pl: self.steps.clone(), groups: [groups[0] as u32, groups[1] as u32, 1], push }
     }
 
-    /// o f16 = the layer norm of x f32 (`full`: o is f32), with 0 in invalid rows.
+    /// o f16 = the layer norm of x f32 (without a bias: the RMS norm; `full`: o is f32), with 0 in invalid rows.
     pub fn norm(&self, x: u64, (w, b): (u64, u64), eps: f32, o: u64, t: Tile, full: bool) -> Op {
         self.op(0, [1, t.rows], [x, 0, b, w, o, 0], t, self.e, full as usize, eps)
     }
@@ -79,12 +79,16 @@ impl Vit {
     pub fn gelu(&self, y: u64, b: u64, o: u64, t: Tile, cols: usize, kp: usize) -> Op {
         self.op(2, [kp.div_ceil(512), t.rows], [0, y, b, 0, o, 0], t, cols, kp, 0.0)
     }
-    /// y [][3 e] + b -> `attend`'s q, k, v for `total` patches, turned by the angles `rope` (cos, sin); q times `scale`.
+    /// o f16 = silu(gate) * up, rows as `gelu`'s.
+    pub fn swiglu(&self, gate: u64, up: u64, o: u64, t: Tile, cols: usize) -> Op {
+        self.op(2, [cols.div_ceil(512), t.rows], [0, gate, 0, 0, o, up], t, cols, cols, 0.0)
+    }
+    /// y [][3 e] + b (or 0) -> `attend`'s q, k, v for `total` patches, turned by the angles `rope` (cos, sin); q times `scale`.
     #[allow(clippy::too_many_arguments)]
     pub fn qkv(&self, y: u64, b: u64, rope: u64, o: u64, t: Tile, total: usize, scale: f32) -> Op {
         self.op(3, [(3 * HEADS * self.hp / 2).div_ceil(256), t.n], [0, y, b, 0, o, rope], Tile { rows: total, ..t }, 0, 0, scale)
     }
-    /// o f32 = y + b.
+    /// o f32 = y + b (or 0).
     pub fn bias(&self, y: u64, b: u64, o: u64, n: usize, cols: usize) -> Op {
         self.op(4, [cols.div_ceil(256), n], [0, y, b, 0, o, 0], Tile::all(n), cols, 0, 0.0)
     }

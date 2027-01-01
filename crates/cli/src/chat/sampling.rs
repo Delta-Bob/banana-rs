@@ -15,7 +15,11 @@ pub struct Sampling {
 impl Sampling {
     /// How many of `n` tokens stay candidates.
     fn kept(&self, n: usize) -> usize {
-        if self.top_k == 0 { MAX_CANDIDATES } else { self.top_k.min(MAX_CANDIDATES) }.min(n)
+        match self.top_k {
+            _ if self.temp <= 0.0 => 1, // the best
+            0 => MAX_CANDIDATES,
+            k => k.min(MAX_CANDIDATES),
+        }.min(n)
     }
 }
 
@@ -168,7 +172,7 @@ impl Distribution {
     }
 
     fn with_draft_ids(scores: &[f32], tokens: &[u32], vocab: usize, s: &Sampling) -> Self {
-        let k = s.top_k;
+        let k = if s.temp <= 0.0 { 1 } else { s.top_k };
         // If there are ties or any omitted (-inf) entry could win, let the original selector see the
         // full vocabulary in its original order. This also handles other top-k settings unchanged.
         if (1..=64).contains(&k) && k <= scores.len()
@@ -185,6 +189,9 @@ impl Distribution {
     }
 
     fn from_ranked(l: &[f32], s: &Sampling, ix: &[u32], token: impl Fn(u32) -> u32) -> Self {
+        if s.temp <= 0.0 {
+            return Self { tokens: vec![token(ix[0])], weights: vec![1.0], total: 1.0 };
+        }
         let m = l[ix[0] as usize];
         let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();
         let z: f32 = p.iter().sum();
@@ -245,7 +252,22 @@ pub(super) fn uniform(rng: &mut u64) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Distribution, heap_candidates, select_candidates};
+    use super::{Distribution, Sampling, heap_candidates, select_candidates};
+
+    #[test]
+    fn temperature_zero_is_the_best_token() {
+        let s = Sampling { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.005, seed: None };
+        let target = Distribution::new(&[0.5, 3.0, 2.9, -1.0], &s);
+        let right = Distribution::from_draft((vec![1.0, 4.0], Some(&[3, 1])), 4, &s);
+        let wrong = Distribution::from_draft((vec![1.0, 4.0], Some(&[3, 2])), 4, &s);
+        let mut rng = 1;
+        for _ in 0..100 {
+            assert_eq!((target.draw(&mut rng), right.draw(&mut rng), wrong.draw(&mut rng)), (1, 1, 2));
+            assert_eq!(target.residual(&wrong).draw(&mut rng), 1);
+        }
+        assert_eq!((target.probability(1), target.probability(2)), (1.0, 0.0));
+    }
+
     #[test]
     fn speculative_acceptance_and_residual_recover_target_mass() {
         let target = Distribution { tokens: vec![5, 9, 12], weights: vec![3.0, 3.0, 2.0], total: 8.0 };

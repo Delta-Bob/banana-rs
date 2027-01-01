@@ -50,11 +50,12 @@ pub fn reusable(tokens: &[u32], old: &[Image], ends: impl Iterator<Item = usize>
     ends.filter(|&at| at <= common && at < ids.len()).max().unwrap_or(0)
 }
 
-/// Bytes of RAM programs can still take (the page cache included).
+/// Bytes of RAM programs can still take: the page cache included, and the pages the GPU's driver keeps from programs that
+/// have ended (many GiB after a model with experts in RAM), which the kernel gives out too but leaves out of MemAvailable.
 pub fn mem_available() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-    Some(kb.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
+    let kb = |name: &str| s.lines().find_map(|l| l.strip_prefix(name))?.trim().trim_end_matches(" kB").parse::<u64>().ok();
+    Some((kb("MemAvailable:")? + kb("GPUReclaim:").unwrap_or(0)) << 10)
 }
 
 #[cfg(test)]

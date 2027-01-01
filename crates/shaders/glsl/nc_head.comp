@@ -1,0 +1,141 @@
+#version 460
+// NemoChonk: the scores of all tokens for NT final states x (f16 [NT][K]), without reading the whole output matrix W. MODE:
+//  0 screen: cheap [u][n] = the scores with only the signs of W's weights, and a scale per row
+//  1 cut:    cut [u] = the cheap score that about 1 in `SHARE` rows reach, by a sample of 16384
+//  2 finish: y [u][n] = the exact score of those rows (the sums of nc_mv.comp), and the cheap one + `shift` of the others
+// Each token's numbers are the same whatever NT.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_integer_dot_product : require
+layout(constant_id = 1) const uint NT = 1u;
+layout(constant_id = 2) const uint K = 3072u;
+layout(constant_id = 3) const uint MODE = 0u;
+#define NTD 1u
+shared float xs_[4];
+#define XS(i) xs_[XP(i)]
+float xr[64];
+#define XL(u, l) xr[l]
+#define GRID_LDS
+#define WG_REDUCE
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+// signs: bit c of word j of row r: weight 32 j + c is not negative; 4 words of a row, then those of the next, 32 rows at a time; scales f32 [n]
+layout(push_constant) uniform P { uint64_t x; uint64_t w; uint64_t signs; uint64_t scales; uint64_t cheap; uint64_t cut; uint64_t y; uint64_t grid; uint n; float shift; } p;
+const uint SHARE = 16u;
+const uint B = K / 256u;
+// x in int8, a scale per 256 columns: word i < 8 of 32 columns has those at i, i + 8, i + 16 and i + 24
+shared uint xq[MODE == 0u ? NT * B * 64u : 1u];
+shared float scale[MODE == 0u ? NT * B : 1u];
+shared int total[MODE == 0u ? NT * B : 1u];
+shared uint list[MODE == 2u ? 512 : 1];
+shared uint chosen;
+
+void screen() {
+    uint lane = gl_SubgroupInvocationID;
+    for (uint b = gl_SubgroupID; b < NT * B; b += gl_NumSubgroups) {
+        uint at = lane >> 2, i = lane & 3u;
+        RoU32 h = RoU32(p.x + uint64_t(512u * b + 64u * at + 4u * i));
+        vec2 v0 = unpackHalf2x16(h.v[0]), v1 = unpackHalf2x16(h.v[4]), v2 = unpackHalf2x16(h.v[8]), v3 = unpackHalf2x16(h.v[12]);
+        vec4 e = vec4(v0.x, v1.x, v2.x, v3.x), o = vec4(v0.y, v1.y, v2.y, v3.y), m = max(abs(e), abs(o));
+        float mx = max(subgroupMax(max(max(m.x, m.y), max(m.z, m.w))), 1e-18);
+        uint qe = packSnorm4x8(e / mx), qo = packSnorm4x8(o / mx);
+        xq[64u * b + 8u * at + 2u * i] = qe;
+        xq[64u * b + 8u * at + 2u * i + 1u] = qo;
+        int t = subgroupAdd(dotPacked4x8EXT(int(qe), 0x01010101) + dotPacked4x8EXT(int(qo), 0x01010101));
+        if (lane == 0u) { scale[b] = mx / 127.0; total[b] = t; }
+    }
+    barrier();
+    uint row = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 32u + lane;
+    RoVec4 w = RoVec4(p.signs + uint64_t(row >> 5) * uint64_t(4u * K));
+    float acc[4] = float[](0.0, 0.0, 0.0, 0.0);
+    const uint AHEAD = 4u;      // blocks asked for at once
+    [[unroll]] for (uint b0 = 0u; b0 < B; b0 += AHEAD) {
+        uvec4 q[AHEAD][2];
+        [[unroll]] for (uint a = 0u; a < AHEAD; a++) if (b0 + a < B) { q[a][0] = w.v[64u * (b0 + a) + lane]; q[a][1] = w.v[64u * (b0 + a) + 32u + lane]; }
+        [[unroll]] for (uint a = 0u; a < AHEAD; a++) {
+            uint b = b0 + a;
+            if (b >= B) break;
+            int sum[4] = int[](0, 0, 0, 0);
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint bits = q[a][j >> 2][j & 3u];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    int on = int((bits >> i) & 0x01010101u);
+                    [[unroll]] for (uint u = 0u; u < 4u; u++) if (u < NT) sum[u] += dotPacked4x8EXT(on, int(xq[64u * (u * B + b) + 8u * j + i]));
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; u++) if (u < NT) acc[u] += scale[u * B + b] * float(2 * sum[u] - total[u * B + b]);
+        }
+    }
+    if (row < p.n) [[unroll]] for (uint u = 0u; u < 4u; u++) if (u < NT) F32(p.cheap).v[u * p.n + row] = F32(p.scales).v[row] * acc[u];
+}
+
+void find_cut() {   // by halves, from 4 rows at each of 4096 places
+    uint u = gl_WorkGroupID.x, t = gl_SubgroupID * 32u + gl_SubgroupInvocationID, each = p.n / 4096u;
+    vec4 v[16];
+    float hi = -1e30, lo = 1e30;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        uint o = u * p.n + each * (t + 256u * i);
+        F32 c = F32(p.cheap);
+        v[i] = vec4(c.v[o], c.v[o + 1u], c.v[o + 2u], c.v[o + 3u]);
+        hi = max(hi, max(max(v[i].x, v[i].y), max(v[i].z, v[i].w)));
+        lo = min(lo, min(min(v[i].x, v[i].y), min(v[i].z, v[i].w)));
+    }
+    hi = wg_max(hi); lo = -wg_max(-lo);
+    [[unroll]] for (uint k = 0u; k < 12u; k++) {
+        float mid = 0.5 * (lo + hi), n = 0.0;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) n += dot(vec4(greaterThanEqual(v[i], vec4(mid))), vec4(1.0));
+        if (wg_sum(n) * float(SHARE) > 16384.0) lo = mid; else hi = mid;
+    }
+    if (t == 0u) F32(p.cut).v[u] = lo;
+}
+
+void finish() {     // 512 rows
+    uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, lid = gl_LocalInvocationID.x, u = gl_WorkGroupID.y, r0 = 512u * gl_WorkGroupID.x;
+    q4_grid = p.grid;
+    q4_init(lid);
+    grid_init(lid);
+    if (lid == 0u) chosen = 0u;
+    float cut = F32(p.cut).v[u];
+    F32 y = F32(p.y + uint64_t(u * p.n) * 4ul);
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint row = r0 + 256u * i + 32u * sg + lane;
+        float v = row < p.n ? F32(p.cheap).v[u * p.n + row] : 0.0;
+        bool take = row < p.n && v >= cut;
+        uvec4 b = subgroupBallot(take);
+        uint c = subgroupBallotBitCount(b), at = 0u;
+        if (c > 0u) {
+            if (subgroupElect()) at = atomicAdd(chosen, c);
+            at = subgroupMax(at);
+            if (take) list[at + subgroupBallotExclusiveBitCount(b)] = row;
+        }
+        if (row < p.n && !take) y.v[row] = v + p.shift;
+    }
+    barrier();
+    uint tpr = 8u, tasks = K / 64u, end = chosen;
+    while (tasks % tpr != 0u) tpr >>= 1u;
+    uint tl = lane % tpr;
+    for (uint i = sg * (32u / tpr) + lane / tpr; subgroupAny(i < end); i += 256u / tpr) {
+        float acc[NTD] = float[](0.0);
+        uint row = i < end ? list[i] : 0u;
+        for (uint t = tl; t < tasks; t += tpr) {
+            RoVec4 x = RoVec4(p.x + uint64_t(u * K + 64u * t) * 2ul);
+            [[unroll]] for (uint a = 0u; a < 8u; a++) {
+                uvec4 h = x.v[a];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) { vec2 v = unpackHalf2x16(h[j]); xr[8u * a + 2u * j] = v.x; xr[8u * a + 2u * j + 1u] = v.y; }
+            }
+            if (i < end) dotn(p.w + uint64_t(row) * uint64_t(row_bytes(K)), t, 0u, 0u, 1u, acc);
+        }
+        float v = acc[0];
+        for (uint o = tpr / 2u; o >= 1u; o >>= 1u) v += subgroupShuffleXor(v, o);
+        if (tl == 0u && i < end) y.v[row] = v;
+    }
+}
+
+void main() {
+    if (MODE == 0u) screen();
+    else if (MODE == 1u) find_cut();
+    else finish();
+}

@@ -1,0 +1,97 @@
+#version 460
+// NemoChonk's gated delta net for a step of TN tokens, head h (the workgroup) from its projection to its output: q4_delta_prep,
+// q4_delta_scan and nc_ops' delta output in one go, as no head needs anything of another. All loads come first. What a token gives must
+// not depend on TN (or drafted text would differ from plain text), so the order and fusing of the operations is spelled out.
+//  proj [t][18528] = [q 3072 | k 3 x 3072 | v 3 x 1536 | gate 1536 | beta 3 x 24 | alpha 24]; conv_w: 4 taps per channel of q, k and v;
+//  ring [8][16896]: those channels of the last tokens (slot pos % 8), also written here; the state [h][128][64] starts from the one
+//  at `from`, and those before the last tokens go to `mid` (see q4_delta_scan); o [t][1536] f16
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint TN = 1u;
+layout(push_constant) uniform P { uint64_t proj; uint64_t conv_w; uint64_t ring; uint64_t dt_bias; uint64_t a; uint64_t o; uint64_t norm; uint64_t state; uint64_t from; uint64_t mid; uint64_t params; } p;
+const uint H = 24u, V = 64u, R = 3u, C = 16896u, ROW = C + 1536u + 96u;
+shared float qk[TN][512];       // q [128], k [3][128], not normalised
+shared float v_[TN][192];
+shared float red[TN][16];
+shared float res[TN][64];
+
+float sum4(float x, uint base) {
+    float a = subgroupShuffle(x, base), b = subgroupShuffle(x, base + 1u);
+    float c = subgroupShuffle(x, base + 2u), d = subgroupShuffle(x, base + 3u);
+    precise float v = a + b + c + d;
+    return v;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, tid = sg * 32u + lane, c = lane & 3u, j = sg * 8u + (lane >> 2);
+    uint pos = RwU32(p.params).v[0];
+    F32 pr = F32(p.proj), rg = F32(p.ring), from = F32(p.from + uint64_t(h) * uint64_t(512u * V)), st = F32(p.state + uint64_t(h) * uint64_t(512u * V));
+    // 3 channels a thread: two of q and k, one of v (the last 64 threads: none)
+    uint ch[3] = uint[]((tid >> 7) * 3072u + h * 128u + (tid & 127u), ((tid >> 7) + 2u) * 3072u + h * 128u + (tid & 127u), 12288u + (min(tid >> 6, 2u) * H + h) * V + (tid & 63u));
+    float s[32], x[TN][3], old[3][3], beta[TN][R], alpha[TN];
+    vec4 w[3];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = from.v[(4u * i + c) * V + j];
+    [[unroll]] for (uint i = 0u; i < 3u; i++) {
+        w[i] = V4(p.conv_w).v[ch[i]];
+        [[unroll]] for (uint t = 0u; t < TN; t++) x[t][i] = pr.v[t * ROW + ch[i]];
+        [[unroll]] for (uint k = 0u; k < 3u; k++) old[k][i] = rg.v[((pos + 7u - k) & 7u) * C + ch[i]];      // (of k + 1 tokens before the step)
+    }
+    [[unroll]] for (uint t = 0u; t < TN; t++) {
+        [[unroll]] for (uint r = 0u; r < R; r++) beta[t][r] = pr.v[t * ROW + C + 1536u + r * H + h];
+        alpha[t] = pr.v[t * ROW + C + 1536u + R * H + h];
+    }
+    float bias = F32(p.dt_bias).v[h], rate = F32(p.a).v[h];
+    // wave t makes the output of token t
+    uint tg = min(sg, TN - 1u), at = h * V + 2u * lane;
+    vec2 z = vec2(pr.v[tg * ROW + C + at], pr.v[tg * ROW + C + at + 1u]), nw = vec2(F32(p.norm).v[at], F32(p.norm).v[at + 1u]);
+
+    [[unroll]] for (uint t = 0u; t < TN; t++) [[unroll]] for (uint i = 0u; i < 3u; i++) {
+        vec3 b;     // 1, 2 and 3 tokens before
+        [[unroll]] for (uint k = 1u; k <= 3u; k++) b[k - 1u] = t >= k ? x[t >= k ? t - k : 0u][i] : old[t >= k ? 0u : k - t - 1u][i];
+        precise float acc = fma(w[i].x, b.z, fma(w[i].y, b.y, fma(w[i].z, b.x, w[i].w * x[t][i])));
+        precise float y = acc / (1.0 + exp(-acc));
+        if (i < 2u) {
+            qk[t][256u * i + tid] = y;
+            y = subgroupAdd(y * y);
+            if (lane == 0u) red[t][8u * i + sg] = y;
+        } else if (tid < 192u) v_[t][tid] = y;
+        if (i < 2u || tid < 192u) rg.v[((pos + t) & 7u) * C + ch[i]] = x[t][i];
+    }
+    barrier();
+    [[unroll]] for (uint t = 0u; t < TN; t++) {
+        precise float n[4], q[32];
+        [[unroll]] for (uint b = 0u; b < 4u; b++) n[b] = inversesqrt(red[t][4u * b] + red[t][4u * b + 1u] + red[t][4u * b + 2u] + red[t][4u * b + 3u] + 1e-6);
+        precise float a = alpha[t] + bias;
+        float o = 0.0;
+        precise float soft = (a > 20.0 ? a : log(1.0 + exp(a))) * 1.44269504, decay = exp2(soft * rate);    // (exp, in the order of q4_delta_prep)
+        [[unroll]] for (uint i = 0u; i < 32u; i++) q[i] = qk[t][4u * i + c] * n[0];
+        uint drop = TN - t;
+        if (drop <= 2u && t > 0u)
+            [[unroll]] for (uint i = 0u; i < 32u; i++) F32(p.mid + uint64_t((drop - 1u) * H + h) * uint64_t(512u * V)).v[(4u * i + c) * V + j] = s[i];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
+            float sk = 0.0;
+            precise float k[32];
+            [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                k[i] = qk[t][128u * (r + 1u) + 4u * i + c] * n[r + 1u];
+                if (r == 0u) { precise float d = s[i] * decay; s[i] = d; }
+                sk = fma(s[i], k[i], sk);
+            }
+            precise float delta = (v_[t][r * 64u + j] - sum4(sk, lane & ~3u)) * sigmoid(beta[t][r]);
+            [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                s[i] = fma(k[i], delta, s[i]);
+                if (r + 1u == R) o = fma(s[i], q[i], o);
+            }
+        }
+        precise float result = sum4(o, lane & ~3u) * inversesqrt(128.0);
+        if (c == 0u) res[t][j] = result;
+    }
+    [[unroll]] for (uint i = 0u; i < 32u; i++) st.v[(4u * i + c) * V + j] = s[i];
+    barrier();
+    if (sg < TN) {
+        precise vec2 y = vec2(res[sg][2u * lane], res[sg][2u * lane + 1u]) * z / (1.0 + exp(-z));
+        y *= inversesqrt(subgroupAdd(dot(y, y)) / 64.0 + 1e-5) * nw;
+        RwU32(p.o).v[(sg * 1536u + at) / 2u] = pack16(y.x, y.y);
+    }
+}

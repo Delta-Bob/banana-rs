@@ -1,0 +1,95 @@
+#version 460
+// NemoChonk: the small steps between the matrix products, for token t. MODE:
+//  0 layer norm:   b = f16 (a - mean) / sd * w + bias   (a f16 [t][3072], c = [w 3072 | bias 3072])
+//  1 delta output: head x: b = f16 rms_norm(o silu(gate)) * w  (a = o [t][24][64], c = w, d = gate, a row every `stride` floats)
+//  2 route:        a = [router logits 512 | latent 768] [t][1280]: the 10 experts with the largest sigmoid(logit) + c (ties:
+//                  the lower index) to b [t][10] (host memory), their weights sigmoid / sum * 3.16 to d [t][10], the
+//                  latent as f16 to e [t][768]; the experts also to d from `stride` words on. With `off` [512]: the running
+//                  mean of how far token 0's logits are from what mode 5 made of them, `hint`
+//  3 merge:        b = f16 rms_norm(sum_s d[t][s] a[t][s]) * c  (a = the experts' f16 outputs [t][10][768])
+//  4 mtp input:    b [t] = f16 [rms_norm(a[t]) w | rms_norm(h_t) w'] [t][6144] (a = f32 embeddings, w, w' at c; f16 h_0 at d, h_t at e[t - 1])
+//  5 guess:        a = router logits from streams that are not final yet: the 10 experts that are then likely,
+//                  the surest first, to b [t][10] (host memory)
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint WG = 256u;
+layout(local_size_x_id = 1) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t b; uint64_t c; uint64_t d; uint64_t e; float eps; uint stride; uint64_t hint; uint64_t off; } p;
+shared float top_k[10][16];  // per round and wave
+shared uint top_i[10][16];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        uint o = gl_WorkGroupID.x * 1536u;
+        vec2 x[6];
+        float m = 0.0, v = 0.0;
+        [[unroll]] for (uint j = 0u; j < 6u; j++) { x[j] = unpackHalf2x16(RwU32(p.a).v[o + t + 256u * j]); m += x[j].x + x[j].y; }
+        m = wg_sum(m) / 3072.0;
+        [[unroll]] for (uint j = 0u; j < 6u; j++) { x[j] -= m; v += dot(x[j], x[j]); }
+        v = inversesqrt(wg_sum(v) / 3072.0 + p.eps);
+        F32 w = F32(p.c);
+        [[unroll]] for (uint j = 0u; j < 6u; j++) {
+            uint i = 2u * (t + 256u * j);
+            RwU32(p.b).v[o + i / 2u] = pack16(x[j].x * v * w.v[i] + w.v[3072u + i], x[j].y * v * w.v[i + 1u] + w.v[3073u + i]);
+        }
+    } else if (MODE == 1u) {   // 32 threads, 2 values each
+        uint tok = gl_WorkGroupID.y, i = gl_WorkGroupID.x * 64u + 2u * t;
+        F32 o = F32(p.a + uint64_t(tok * 1536u + i) * 4ul), g = F32(p.d + uint64_t(tok * p.stride + i) * 4ul), w = F32(p.c + uint64_t(i) * 4ul);
+        vec2 z = vec2(g.v[0], g.v[1]), y = vec2(o.v[0], o.v[1]) * z / (1.0 + exp(-z));
+        y *= inversesqrt(subgroupAdd(dot(y, y)) / 64.0 + p.eps) * vec2(w.v[0], w.v[1]);
+        RwU32(p.b).v[(tok * 1536u + i) / 2u] = pack16(y.x, y.y);
+    } else if (MODE == 2u || MODE == 5u) {   // 512 threads
+        uint tok = gl_WorkGroupID.x;
+        F32 a = F32(p.a + uint64_t(tok * 1280u) * 4ul);
+        float l = a.v[t];
+        if (MODE == 5u) l += F32(p.off).v[t];
+        float pr = isnan(l) ? 0.0 : sigmoid(clamp(l, -80.0, 80.0)), key = pr + F32(p.c).v[t], sum = 0.0;
+        uint slot = 10u;
+        uint lat = MODE == 2u && t < 384u ? pack16(a.v[512u + 2u * t], a.v[513u + 2u * t]) : 0u, lane = gl_SubgroupInvocationID;
+        for (uint r = 0u; r < 10u; r++) {   // each wave's best, then the best of the 16
+            float m = subgroupMax(key);
+            uint i = subgroupMin(key == m ? t : ~0u);
+            if (subgroupElect()) { top_k[r][gl_SubgroupID] = m; top_i[r][gl_SubgroupID] = i; }
+            barrier();
+            float k = lane < 16u ? top_k[r][lane & 15u] : -1e38;
+            m = subgroupMax(k);
+            i = subgroupMin(lane < 16u && k == m ? top_i[r][lane & 15u] : ~0u);
+            if (t == i) { slot = r; key = -1e30; }
+        }
+        if (MODE == 5u) {
+            if (slot < 10u) RwU32(p.b).v[tok * 10u + slot] = t;
+            return;
+        }
+        if (p.off != 0ul && tok == 0u) {
+            float o = F32(p.off).v[t], d = clamp(l, -80.0, 80.0) - F32(p.hint).v[t] - o;
+            if (!isnan(d) && !isinf(d)) RwU32(p.off).v[t] = floatBitsToUint(o + 0.1 * d);
+        }
+        sum = max(wg_sum(slot < 10u ? pr : 0.0), 6.103515625e-5);
+        if (slot < 10u) { RwU32(p.b).v[tok * 10u + slot] = t; F32(p.d).v[tok * 10u + slot] = pr / sum * 3.16; RwU32(p.d).v[p.stride + tok * 10u + slot] = t; }
+        if (t < 384u) RwU32(p.e).v[tok * 384u + t] = lat;
+    } else if (MODE == 4u) {
+        uint tok = gl_WorkGroupID.x;
+        F32 a = F32(p.a + uint64_t(tok * 3072u) * 4ul), w = F32(p.c);
+        RwU32 h = RwU32(tok == 0u ? p.d : p.e + uint64_t((tok - 1u) * 1536u) * 4ul), o = RwU32(p.b + uint64_t(tok * 3072u) * 4ul);
+        vec2 s = vec2(0.0);
+        for (uint i = t; i < 1536u; i += 256u) { vec2 x = vec2(a.v[2u * i], a.v[2u * i + 1u]), y = unpackHalf2x16(h.v[i]); s += vec2(dot(x, x), dot(y, y)); }
+        float ra = inversesqrt(wg_sum(s.x) / 3072.0 + p.eps), rh = inversesqrt(wg_sum(s.y) / 3072.0 + p.eps);
+        for (uint i = t; i < 1536u; i += 256u) {
+            vec2 y = unpackHalf2x16(h.v[i]) * rh;
+            o.v[i] = pack16(a.v[2u * i] * ra * w.v[2u * i], a.v[2u * i + 1u] * ra * w.v[2u * i + 1u]);
+            o.v[1536u + i] = pack16(y.x * w.v[3072u + 2u * i], y.y * w.v[3073u + 2u * i]);
+        }
+    } else {   // 384 threads
+        uint tok = gl_WorkGroupID.x;
+        vec2 y = vec2(0.0), w = vec2(F32(p.c).v[2u * t], F32(p.c).v[2u * t + 1u]);
+        float c[10];
+        uint a[10];
+        [[unroll]] for (uint s = 0u; s < 10u; s++) { c[s] = F32(p.d).v[tok * 10u + s]; a[s] = RwU32(p.a).v[(tok * 10u + s) * 384u + t]; }
+        [[unroll]] for (uint s = 0u; s < 10u; s++) y += c[s] * unpackHalf2x16(a[s]);
+        y *= inversesqrt(wg_sum(dot(y, y)) / 768.0 + p.eps) * w;
+        RwU32(p.b).v[tok * 384u + t] = pack16(y.x, y.y);
+    }
+}

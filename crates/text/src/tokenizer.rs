@@ -11,6 +11,9 @@ const QWEN35_PRETOK: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]
 /// Generic o200k-style (GPT-4o / Muse Glimmer) pre-tokenizer.
 const O200K_PRETOK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Mistral's from Tekken v5 on: digits in groups of 3 from the right.
+const TEKKEN_NUM3_PRETOK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 pub struct Tokenizer {
     /// Merge priority of a multi-byte token (lower merges first).
     ranks: HashMap<Vec<u8>, u32>,
@@ -29,6 +32,7 @@ impl Tokenizer {
         let pattern = match g.str("tokenizer.ggml.pre")? {
             "qwen35" | "qwen4" => QWEN35_PRETOK,
             "inkling2" | "o200k" => O200K_PRETOK,
+            "tekken-num3" => TEKKEN_NUM3_PRETOK,
             other => anyhow::bail!("unknown pre-tokenizer {other}"),
         };
         // GPT-2's printable stand-ins for bytes
@@ -114,7 +118,7 @@ impl Tokenizer {
     fn find_special<'a>(&'a self, text: &str) -> Option<(usize, &'a str, u32)> {
         let mut best: Option<(usize, &str, u32)> = None;
         let mut from = 0;
-        while let Some(i) = text[from..].find('<') {
+        while let Some(i) = text[from..].find(['<', '[']) {
             let at = from + i;
             for (s, id) in &self.special_list {
                 if text[at..].starts_with(s.as_str()) {

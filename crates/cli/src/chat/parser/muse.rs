@@ -200,13 +200,14 @@ fn parse_atem(s: &str, fallback: &str, tools: &[Value]) -> Option<(String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::Markup;
     use super::super::{Format, Parser};
     use serde_json::{Value, json};
 
     const IDS: MuseTokens = MuseTokens { eom: 10, eot: 11, start: 12, message: 13 };
 
     fn new_parser(tools: &[Value]) -> Parser {
-        Parser::new(true, &[], tools, Some(IDS))
+        Parser::new(true, &[], tools, Markup::Muse(IDS))
     }
     fn ev_detail(ev: Ev) -> (String, String) {
         match ev {

@@ -1,15 +1,17 @@
 //! Each model interprets its own control tokens. Both stream UTF-8, stops and tool events the same way.
 
 mod muse;
+mod nemochonk;
 mod qwen4;
 
 use serde_json::Value;
 
-use super::{Ev, Finish, MuseTokens};
+use super::{Ev, Finish, Markup, MuseTokens};
 
 enum Format {
     Qwen4(qwen4::Qwen),
     Muse(muse::MuseParser),
+    NemoChonk(nemochonk::Nemo),
 }
 
 pub(super) struct Parser {
@@ -18,10 +20,11 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub(super) fn new(thinking: bool, stop: &[String], tools: &[Value], muse: Option<MuseTokens>) -> Self {
-        let format = match muse {
-            Some(ids) => Format::Muse(muse::MuseParser::new(ids)),
-            None => Format::Qwen4(qwen4::Qwen::new(thinking)),
+    pub(super) fn new(thinking: bool, stop: &[String], tools: &[Value], markup: Markup) -> Self {
+        let format = match markup {
+            Markup::Muse(ids) => Format::Muse(muse::MuseParser::new(ids)),
+            Markup::NemoChonk => Format::NemoChonk(Default::default()),
+            Markup::Qwen4 => Format::Qwen4(qwen4::Qwen::new(thinking)),
         };
         Self { format, stream: Stream::new(stop, tools) }
     }
@@ -34,6 +37,7 @@ impl Parser {
         match &mut self.format {
             Format::Qwen4(p) => p.push(tok, t, &mut self.stream, out),
             Format::Muse(p) => p.push(tok, t, &mut self.stream, out),
+            Format::NemoChonk(p) => p.push(tok, t, &mut self.stream, out),
         }
     }
 
@@ -41,6 +45,7 @@ impl Parser {
         match &mut self.format {
             Format::Qwen4(p) => p.end(&mut self.stream, out),
             Format::Muse(p) => p.end(&mut self.stream, out),
+            Format::NemoChonk(p) => p.end(&mut self.stream, out),
         }
         self.stream.tools_called.then_some(Finish::Tools)
     }

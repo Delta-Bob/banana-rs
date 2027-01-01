@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use engine::muse::draft::BLOCK;
 use engine::muse::{self, NT, Part, ROWS};
 use rayon::prelude::*;
@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use super::parser::Parser;
 use super::prompt::Prompt;
 use super::sampling::{dice, initial_seed, sample_capped};
-use super::{Counts, Done, Engine, Ev, Finish, Gen, Model, Sampling};
+use super::{Counts, Done, Engine, Ev, Finish, Gen, Markup, Model, MuseTokens, Sampling};
 use crate::log::Doing;
 use crate::repeats::Repeats;
 
@@ -257,7 +257,7 @@ impl Model {
 
     /// Tokens in the context pool, how many VRAM has room for, and of how many.
     pub fn context(&mut self) -> (usize, usize, usize) {
-        match &self.e { Engine::Muse(e, _) => (e.held(), e.in_vram(), e.pool()), Engine::Qwen4(e, _) => (self.ctx - e.room(), self.ctx, self.ctx) }
+        match &self.e { Engine::Muse(e, _) => (e.held(), e.in_vram(), e.pool()), e => (self.ctx - e.room(), self.ctx, self.ctx) }
     }
 
     /// Begins a generation: `seat` comes next.
@@ -276,7 +276,7 @@ impl Model {
             cached: None,
             prompt: n,
             shared: Vec::new(),
-            parser: Parser::new(p.thinking, &g.stop, &g.tools, self.muse),
+            parser: Parser::new(p.thinking, &g.stop, &g.tools, self.markup),
             sampling: g.sampling,
             seed: initial_seed(g.sampling),
             seen,
@@ -318,7 +318,7 @@ impl Model {
             runs[i].shared.push(to);
             (runs[i].id, to)
         });
-        let eot = self.muse.context("Muse's tokens")?.eot;
+        let Markup::Muse(MuseTokens { eot, .. }) = self.markup else { unreachable!("runs are Muse's") };
         // the system prompt's end
         r.shared = r.p.ids.iter().position(|&t| t == eot).map(|i| i + 1).filter(|&i| i >= at + WORTH && i < n - 1).into_iter().collect();
         Ok(true)
