@@ -22,7 +22,7 @@ use model::nemochonk::{D, EXPERTS, Ffn, TOP, USED, Weights};
 use rayon::prelude::*;
 use vk::{Buffer, Cmd, Context, HostEvent, Mem, Pipeline, PipelineOptions, Push, Timestamps};
 
-use super::lin::{Input, Kernels, Lin, RELU2, TALL};
+use super::lin::{Fmt, Input, Kernels, Lin, Part, RELU2, TALL};
 use super::convo::{self, Image};
 use super::qwen4::DraftVocab;
 use super::vit::Vit;
@@ -228,6 +228,8 @@ struct Scratch {
     scores: u64,
     /// The rest is reused by every step of a layer.
     big: u64,
+    /// int8 [FF] and its scales: the input of a product with unpacked weights
+    a8: u64,
     /// f16 [D]: the trunk's outputs of the last step
     hidden: u64,
 }
@@ -238,7 +240,7 @@ impl Scratch {
         let mut f = |n: usize| a.f32s(n * CHUNK);
         let s = Self {
             streams: f(3 * D), y: f(D), y2: f(D), x: f(D / 2), short: f(D / 2), latent: f(LATENT / 2), wts: f(2 * USED), sel: f(TOP),
-            scores: 0, hidden: f(D / 2), big: f((DELTA + QKV + 96 + V + 1024).max(ATTENDS + GROUP * max_ctx.min(FULL).next_multiple_of(256) / CHUNK)),
+            scores: 0, a8: f(FF / 4 + FF / 256), hidden: f(D / 2), big: f((DELTA + QKV + 96 + V + 1024).max(ATTENDS + GROUP * max_ctx.min(FULL).next_multiple_of(256) / CHUNK)),
         };
         (Self { scores: s.big + (4 * ATTENDS * CHUNK) as u64, ..s }, a.off)
     }
@@ -259,12 +261,77 @@ struct Step<'r, 'a> {
     params: u64,
     pg: u32,
     kvf: u32,
+    shelf: &'r Shelf,
+}
+
+/// Where the weights that a layer multiplies with are unpacked to int8, so that many tokens decode them once.
+struct Shelf {
+    at: u64,
+    /// For the whole layer, not one product.
+    keeps: bool,
+    /// (weights, where they are), and the bytes used
+    has: std::cell::RefCell<(Vec<(u64, u64)>, usize)>,
+}
+
+/// Bytes of a `Shelf` that keeps a layer's weights, and of one for a product: the delta net's first is the largest.
+const SHELF: usize = 128 << 20;
+const SHELF_ONE: usize = 60 << 20;
+
+impl Shelf {
+    fn new(at: u64, keeps: bool) -> Self {
+        Self { at, keeps, has: Default::default() }
+    }
+    fn clear(&self) {
+        *self.has.borrow_mut() = Default::default();
+    }
+    /// Where the weights `w` are, and whether they have yet to be put there.
+    fn get(&self, w: u64, bytes: usize) -> (u64, bool) {
+        let (has, end) = &mut *self.has.borrow_mut();
+        if let Some(h) = has.iter().find(|h| h.0 == w) {
+            return (h.1, false);
+        }
+        let at = self.at + *end as u64;
+        *end += bytes.next_multiple_of(4096);
+        assert!(*end <= if self.keeps { SHELF } else { SHELF_ONE }, "a layer's weights are too large");
+        has.push((w, at));
+        (at, true)
+    }
 }
 
 impl Step<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, label: &str, m: &Lin, a: u64, y: u64, ldy: usize, flags: u32, barrier: bool) {
         let (lin, tn) = (&self.p.lin, self.tn);
+        // In int8, as the decode kernels round their input: the codebook formats and large Q8_0 parts, where enough rows share the unpacking.
+        let codes = |p: &Part| p.n % 128 == 0 && match p.fmt {
+            Fmt::Gguf(3) => p.n * m.k > 4 << 20,
+            Fmt::Gguf(ty) => (7..=13).contains(&ty),
+            _ => false,
+        };
+        if !self.few && (self.shelf.keeps || tn >= 512) && m.k % 256 == 0 && m.k <= FF && m.parts.iter().any(codes) {
+            let (int8, rest): (Vec<_>, Vec<_>) = m.parts.iter().cloned().partition(codes);
+            if !self.shelf.keeps {
+                self.shelf.clear();
+            }
+            let x = Input { f16: a, a8: self.s.a8, scales: self.s.a8 + (FF * CHUNK) as u64 };
+            self.r.op(label, lin.to_i8_rows(x, m.k, tn), false);
+            let ws: Vec<u64> = int8.iter().map(|p| {
+                let (at, new) = self.shelf.get(p.w, p.n * m.k + p.n * m.k / 64);
+                if new {
+                    self.r.op(label, lin.unpack(p, m.k, at), false);
+                }
+                at
+            }).collect();
+            self.r.cmd().barrier();
+            let rest = Lin { k: m.k, parts: rest };
+            lin.gemm(&rest, Input::f16(a), tn, y, ldy, flags).for_each(|op| self.r.op(label, op, false));
+            for (p, w) in int8.iter().zip(ws) {
+                let y = y + ((if flags & RELU2 != 0 { 2 } else { 4 }) * p.r0) as u64;
+                self.r.op(label, lin.gemm_i8(w, (p.n, m.k), x, tn, y, ldy, flags), false);
+            }
+            self.r.cmd().barrier();
+            return;
+        }
         let ops: Vec<_> = if self.few { lin.few(m, a, tn, y, ldy, flags).collect() } else { lin.gemm(m, Input::f16(a), tn, y, ldy, flags).collect() };
         let n = ops.len();
         ops.into_iter().enumerate().for_each(|(i, op)| self.r.op(label, op, barrier && i + 1 == n));
@@ -611,7 +678,7 @@ impl Engine {
         let logits = Buffer::new(&ctx, (4 * vocab * NT) as u64, Mem::Readback)?;
         let lists = Buffer::new(&ctx, (2 * (LIST + TILES)) as u64, Mem::Rebar)?;
         let p = pipelines(&ctx, kvf)?;
-        let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 16384)).transpose()?;
+        let prof = std::env::var_os("BANANA_PROFILE").map(|_| Timestamps::new(&ctx, 65536)).transpose()?;
         let (budget, used, _) = ctx.memory_budget().into_iter().find(|h| h.2).unwrap_or((0, 0, true));
         let room = budget.saturating_sub(used + SPARE) / 4096 * 4096;
         ensure!(room > kv_bytes + (2 << 30), "too little free VRAM: {} MiB for the KV cache and experts", room >> 20);
@@ -907,7 +974,9 @@ impl Engine {
         if let Some(ts) = &self.prof {
             r.cmd().reset_timestamps(ts).timestamp(ts, 0);
         }
-        let st = Step { r: &r, p, s: *s, tn, pos0, few, back: self.back, params: self.input.addr, pg: self.pg, kvf: self.kvf };
+        // (at the end of `big`, which is free whenever a product starts)
+        let shelf = Shelf::new(self.bufs[2].addr + self.bufs[2].size - SHELF_ONE as u64, false);
+        let st = Step { r: &r, p, s: *s, tn, pos0, few, back: self.back, params: self.input.addr, pg: self.pg, kvf: self.kvf, shelf: &shelf };
         let gemm = |label: &str, m: &Lin, a: u64, y: u64, ldy: usize, flags: u32, barrier: bool| st.gemm(label, m, a, y, ldy, flags, barrier);
         let mix = |kind: usize, m: &Mix, u: u64, x: u64| st.mix(kind, m, u, x);
         let ops = |label: &str, mode: usize, groups: [u32; 3], a: [u64; 5], eps: f32| st.ops(label, mode, groups, a, eps);

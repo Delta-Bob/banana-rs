@@ -7,7 +7,7 @@
 // output from after the last; V columns per head. It starts from the state at `from`, and leaves those before the
 // last tokens at `mid`: [0] without the last, [1] without the last two.
 #extension GL_GOOGLE_include_directive : require
-#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_quad : require
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform P { uint64_t dq; uint64_t state; uint64_t o; uint tn; uint64_t from; uint64_t mid; } p;
@@ -19,11 +19,7 @@ const uint NB = 8u, QK = 32u * (1u + R);       // vec4 of q and k per token
 const uint K0 = KH * 128u, V0 = K0 * (1u + R), B0 = V0 + R * H * V, ROW = B0 + (R + 1u) * H;
 shared float qk[NB][4u * QK];   // q[128], k[R][128] per token
 
-float sum4(float x, uint base) {
-    float a = subgroupShuffle(x, base), b = subgroupShuffle(x, base + 1u);
-    float c = subgroupShuffle(x, base + 2u), d = subgroupShuffle(x, base + 3u);
-    return a + b + c + d;
-}
+float sum4(float x) { return subgroupQuadBroadcast(x, 0u) + subgroupQuadBroadcast(x, 1u) + subgroupQuadBroadcast(x, 2u) + subgroupQuadBroadcast(x, 3u); }
 
 void main() {
     uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
@@ -62,14 +58,14 @@ void main() {
                     if (r == 0u) s[i] *= decay;
                     sk += s[i] * k;
                 }
-                float delta = (v - sum4(sk, lane & ~3u)) * beta;
+                float delta = (v - sum4(sk)) * beta;
                 [[unroll]] for (uint i = 0u; i < 32u; i++) {
                     float k = qk[tt][128u * (r + 1u) + 4u * i + c], q = qk[tt][4u * i + c];
                     s[i] += k * delta;
                     if (r + 1u == R) o += s[i] * q;
                 }
             }
-            float result = sum4(o, lane & ~3u) * inversesqrt(128.0);
+            float result = sum4(o) * inversesqrt(128.0);
             if (c == 0u) F32(p.o).v[(t * H + h) * V + j] = result;
         }
     }

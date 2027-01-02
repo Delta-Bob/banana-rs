@@ -174,18 +174,18 @@ struct Fetch {
     down: usize,
 }
 
-/// Experts of a long prompt that run together: the assignments of each, in all, and the part of lent VRAM they pass through.
+/// Experts of a long prompt that run together: where in VRAM each is and its assignments, how many in all, and the part of lent VRAM they pass through.
 #[derive(Default)]
 pub struct Group {
-    pub experts: Vec<(usize, Vec<u32>)>,
+    pub experts: Vec<(u64, Vec<u32>)>,
     pub rows: usize,
     pub part: Option<usize>,
 }
 
 impl Group {
-    fn add(&mut self, e: usize, rows: Vec<u32>) {
+    fn add(&mut self, at: u64, rows: Vec<u32>) {
         self.rows += rows.len();
-        self.experts.push((e, rows));
+        self.experts.push((at, rows));
     }
 }
 
@@ -584,11 +584,11 @@ impl Experts {
         let (mut groups, mut passing): (Vec<Group>, Vec<Passing>) = (Vec::new(), Vec::new());
         let size = self.layers[li].size;
         for (e, r) in there {
-            self.table.write((li * EXPERTS + e) * 8, &[self.buf.addr + self.slots[self.layers[li].slot[e] as usize].off]);
+            let at = self.buf.addr + self.slots[self.layers[li].slot[e] as usize].off;
             if groups.last().is_none_or(|g| g.rows + r.len() > most) {
                 groups.push(Group::default());
             }
-            groups.last_mut().unwrap().add(e, r);
+            groups.last_mut().unwrap().add(at, r);
         }
         let first = groups.len();
         for (e, r) in missing {
@@ -597,9 +597,8 @@ impl Experts {
             }
             let (group, g) = (groups.len() - 1, groups.last_mut().unwrap());
             let to = at + (g.part.unwrap() * room + g.experts.len() * size) as u64;
-            self.table.write((li * EXPERTS + e) * 8, &[self.buf.addr + to]);
             passing.push(Passing { group, e, to });
-            g.add(e, r);
+            g.add(self.buf.addr + to, r);
         }
         self.misses += passing.len() as u64;
         (groups, passing)
