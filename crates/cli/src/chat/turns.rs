@@ -1,5 +1,5 @@
 //! Qwen4's and NemoChonk's `Run`s: the engine has one conversation at a time, so they take turns in it while the others wait
-//! in host memory. Each step drafts some tokens (the MTP block, or a copy from the conversation) and verifies them.
+//! in host memory. Each step drafts some tokens (the MTP block, and copies from the conversation) and verifies them.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -9,7 +9,6 @@ use anyhow::Result;
 use super::choose::Drawn;
 use super::sampling::{Distribution, uniform};
 use super::{Clients, Done, Engine, Ev, Id, Model, Run};
-use crate::speculate::Lookahead;
 
 /// A turn lasts this long if others wait, or so many times what it cost to get at it.
 const TURN: Duration = Duration::from_secs(1);
@@ -153,13 +152,6 @@ impl Model {
             let t = Distribution::new(&own!(r.chooser.scores(l)), &s).draw(&mut r.rng);
             return Ok(r.chooser.take(t, l).map(|d| vec![d]));
         }
-        if let Engine::Qwen4(e, _) = e && r.chooser.greedy() {
-            let lookup = r.lookahead.get_or_insert_with(|| Lookahead::new(&r.p.ids[..r.p.ids.len() - r.fresh.len()]));
-            let (next, drafted) = turn.timed(1, || lookup.step(e, &r.fresh, r.max - r.generated))?;
-            r.drafted += drafted;
-            r.accepted += next.len() - 1;
-            return Ok(Ok(next.into_iter().map(|token| Drawn { token, prob: None }).collect()));
-        }
         let most = e.copies().min(e.room() - 1);
         let copy = r.seen.as_ref().map_or(Vec::new(), |s| s.copy(e.copies()));
         let mut drafts: Vec<(u32, Distribution)> = Vec::new();
@@ -180,10 +172,17 @@ impl Model {
             let (scores, ids) = turn.timed(0, || e.draft(&r.fresh))?;
             let (d, proposal, sure) = guess(own!(r.chooser.offer(scores, ids)), ids, &mut r.rng);
             drafts.push((d, proposal));
-            if let Some((scores, ids)) = turn.timed(0, || e.draft_next(d, r.fresh.len(), sure))? {
+            let follow = |drafts: &mut Vec<(u32, Distribution)>| if let Some(seen) = &r.seen {
+                let mut path: Vec<u32> = drafts.iter().map(|d| d.0).collect();
+                seen.follow(&mut path, most);
+                drafts.extend(path[drafts.len()..].iter().map(|&d| (d, Distribution::only(d))));
+            };
+            follow(&mut drafts);
+            if drafts.len() == 1 && most > 1 && let Some((scores, ids)) = turn.timed(0, || e.draft_next(d, r.fresh.len(), sure))? {
                 let (d, proposal, then) = guess(scores, ids, &mut r.rng);
                 if sure * then >= engine::nemochonk::SECOND[1] {
                     drafts.push((d, proposal));
+                    follow(&mut drafts);
                 }
             }
         }

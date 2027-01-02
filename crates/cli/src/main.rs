@@ -7,7 +7,6 @@ mod http;
 mod log;
 mod repeats;
 mod video;
-mod speculate;
 mod hub;
 
 use std::collections::{HashMap, VecDeque};

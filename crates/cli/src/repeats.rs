@@ -1,9 +1,10 @@
-//! Prompt lookup for the drafts of Muse and NemoChonk.
+//! Prompt lookup, for the drafts of every model.
 
 use std::collections::HashMap;
 
-/// Where the last few tokens stood before in a conversation, to copy on from there: Muse's drafter sees only the last
-/// 2048 tokens. Weighs in on its draft tree (`chat::draft_tree`). NemoChonk only copies (`copy`).
+/// Where the last few tokens stood before in a conversation, to copy on from there. In the middle of a long copy that is all
+/// the drafts (`copy`). Otherwise it goes on from the guesses of the model's drafter (`follow`), or weighs in on Muse's tree of
+/// them (`after`).
 pub struct Repeats {
     tokens: Vec<u32>,
     /// for each length of `MATCH`, the token after the last such run, by the run's hash
@@ -16,6 +17,8 @@ pub struct Repeats {
 const COPYING: usize = 12;
 /// Tokens that match, longest first, and how likely the token that came next then comes again.
 const MATCH: [(usize, f32); 3] = [(16, 0.9), (8, 0.7), (5, 0.4)];
+/// A copy this likely pays for a wider step.
+const FOLLOW: f32 = 0.7;
 
 impl Repeats {
     pub fn new(tokens: &[u32]) -> Self {
@@ -47,6 +50,13 @@ impl Repeats {
         path
     }
 
+    /// Goes on from the drafts `path`, up to `n` tokens in all, as long as enough tokens match.
+    pub fn follow(&self, path: &mut Vec<u32>, n: usize) {
+        while path.len() < n && let Some((t, p)) = self.after(path) && p >= FOLLOW {
+            path.push(t);
+        }
+    }
+
     /// The token that followed the longest known end of the conversation + `path`, and its probability.
     pub fn after(&self, path: &[u32]) -> Option<(u32, f32)> {
         let all = self.tokens.len() + path.len();
@@ -71,6 +81,9 @@ fn repeats_copy_from_the_last_match() {
     assert_eq!(r.after(&[50]), None);
     assert_eq!(r.after(&[50, 30, 31, 32, 33, 34]), Some((35, 0.4)));
     assert!(r.copy(9).is_empty());
+    let follow = |mut path: Vec<u32>, n| { r.follow(&mut path, n); path };
+    assert_eq!(follow(vec![12], 3), [12, 13, 14]);
+    assert_eq!(follow(vec![50], 3), [50]);
     let copying = Repeats::new(&(0..40).chain(0..30).collect::<Vec<_>>());
     assert_eq!(copying.copy(4), [30, 31, 32, 33]);
 }

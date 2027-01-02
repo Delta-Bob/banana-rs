@@ -16,7 +16,6 @@ use super::sampling::{dice, initial_seed, sample_capped};
 use super::{Clients, Counts, Done, Engine, Ev, Finish, Gen, Id, Markup, Model, MuseTokens};
 use crate::log::Doing;
 use crate::repeats::Repeats;
-use crate::speculate::Lookahead;
 
 /// Prompt tokens read in a second, roughly.
 const SPEED: f64 = 1500.0;
@@ -41,7 +40,6 @@ pub struct Run {
     pub(super) rng: u64,
     /// To copy from; none: without speculative decoding.
     pub(super) seen: Option<Repeats>,
-    pub(super) lookahead: Option<Lookahead>,
     /// The last token, which the next round runs first; where runs take turns, all of the last step.
     last: u32,
     pub(super) fresh: Vec<u32>,
@@ -185,7 +183,9 @@ impl Tree {
             return;
         }
         let path = &self.paths[node];
+        let copy = run.seen.as_ref().and_then(|s| s.after(path));
         if !e.has_drafter() || path.len() >= e.drafted(run.session) {
+            self.open.extend(copy.map(|(t, q)| (p * q, node, t)));
             return;
         }
         let (ids, scores) = e.draft_scores(run.session, path.len(), self.toks[node]);
@@ -199,7 +199,6 @@ impl Tree {
         }
         let m = next.iter().cloned().fold(f32::MIN, f32::max);
         next.iter_mut().for_each(|s| *s = (*s - m).exp());
-        let copy = run.seen.as_ref().and_then(|s| s.after(path));
         let z = p * (1.0 - copy.map_or(0.0, |c| c.1)) / next.iter().sum::<f32>();
         next.iter_mut().for_each(|q| *q *= z);
         if let Some((t, q)) = copy {
@@ -304,8 +303,6 @@ impl Model {
         let n = p.ids.len();
         let grammar = self.grammars.matcher(g, self.markup, p.thinking, &self.tok, &self.eos)?;
         let (chooser, seed) = (Chooser::new(g, grammar), initial_seed(g.sampling).wrapping_add((id.1 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C14)));
-        // (`Lookahead` does better where it can)
-        let copies = self.spec && !(chooser.greedy() && matches!(self.e, Engine::Qwen4(..)));
         Ok(Run {
             id,
             after: None,
@@ -319,8 +316,7 @@ impl Model {
             chooser,
             seed,
             rng: seed,
-            seen: copies.then(|| Repeats::new(&p.ids)),
-            lookahead: None,
+            seen: self.spec.then(|| Repeats::new(&p.ids)),
             fresh: Vec::new(),
             served: 0,
             max: g.max_tokens.unwrap_or(usize::MAX),

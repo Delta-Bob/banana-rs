@@ -1,12 +1,12 @@
 //! Greedy engine benchmark at three prompt lengths with one shared context allocation.
 //! Arguments: corpus file, KV format (q4r by default), and warmup tokens (64 by default).
 
-#[path = "../speculate.rs"]
-mod speculate;
+#[path = "../repeats.rs"]
+mod repeats;
 
 use anyhow::{Result, ensure};
-use engine::qwen4::Engine;
-use speculate::Lookahead;
+use engine::qwen4::{Engine, NT};
+use repeats::Repeats;
 use std::{env, time::Instant};
 
 const CONTEXT: usize = 262_144;
@@ -78,7 +78,7 @@ fn decode(engine: &mut Engine, prompt: &[u32], prefix: usize, output: usize) -> 
     engine.prefill(&prompt[prefix..tail])?;
     engine.draft_history(&prompt[tail..])?;
     let logits = engine.prefill(&prompt[tail..])?;
-    let mut lookup = Lookahead::new(prompt);
+    let mut seen = Repeats::new(prompt);
     let first = logits
         .iter()
         .enumerate()
@@ -89,7 +89,20 @@ fn decode(engine: &mut Engine, prompt: &[u32], prefix: usize, output: usize) -> 
     let mut generated = 1;
     let start = Instant::now();
     while generated < output {
-        next = lookup.step(engine, &next, output - generated)?.0;
+        // as the server's steps do
+        seen.extend(&next);
+        let most = (NT - 1).min(engine.room() - 1);
+        let mut drafts = seen.copy(most);
+        if drafts.len() == most {
+            engine.draft_history(&next)?;
+        } else {
+            drafts = vec![engine.draft(&next)?];
+            seen.follow(&mut drafts, most);
+        }
+        let best = engine.verify_top(&[&next[next.len() - 1..], &drafts].concat())?;
+        let good = best.iter().zip(&drafts).take_while(|(a, b)| a == b).count();
+        engine.rewind(drafts.len() - good);
+        next = best[..good + 1].to_vec();
         generated += next.len();
     }
     Ok(output as f64 / start.elapsed().as_secs_f64())

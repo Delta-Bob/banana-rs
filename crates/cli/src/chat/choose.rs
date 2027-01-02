@@ -48,11 +48,6 @@ impl Chooser {
         Self { sampling: g.sampling, penalty: g.penalty, seen: HashMap::new(), grammar, mask: None, logprobs: g.logprobs }
     }
 
-    /// Whether the best token of the model's own scores is all it takes, without sampling.
-    pub fn greedy(&self) -> bool {
-        self.sampling.temp <= 0.0 && self.plain()
-    }
-
     /// Whether the model's scores stay as they are, and nobody asks for them.
     pub fn plain(&self) -> bool {
         self.keeps() && self.logprobs.is_none()
