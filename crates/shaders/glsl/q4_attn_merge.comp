@@ -1,12 +1,13 @@
 #version 460
 // Qwen4: merges q4_attn's split partials for head h and applies the output gate: out[h] = softmax-weighted V *
 // sigmoid(gate_h), gate_h = proj[h * 512 + 256 ..]. Workgroup (h, token t): part [t][16][splits][258], proj [t][12352],
-// out [t][4096], f32 (decode) or f16 (half != 0, a prefill GEMM input). A thread per dim. With q8_0 or 4-bit KV (kvf) V is
-// stored Hadamard-rotated: the merged output is rotated back (see q4_attn_prep's fwht).
+// out [t][4096], f32 (decode) or f16 (half != 0, a prefill GEMM input). A thread per dim. With 4-bit KV (kvf) V is
+// stored Hadamard-rotated: the merged output is rotated back (see q4_attn_prep's fwht). NemoChonk's has no gate.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
 layout(local_size_x = 256) in;
+layout(constant_id = 8) const uint GATED = 1u;
 layout(push_constant) uniform P { uint64_t part; uint64_t proj; uint64_t dst; uint splits; uint half_; uint kvf; } p;
 shared float xs[256];
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
@@ -36,7 +37,7 @@ void main() {
         }
         o = xs[t] * 0.0625;
     }
-    float v = o * sigmoid(F32(p.proj).v[tok * 12352u + h * 512u + 256u + t]);
+    float v = GATED == 0u ? o : o * sigmoid(F32(p.proj).v[tok * 12352u + h * 512u + 256u + t]);
     if (p.half_ != 0u) H16(p.dst).v[tok * 4096u + h * 256u + t] = float16_t(rne16(v));
     else F32(p.dst).v[tok * 4096u + h * 256u + t] = v;
 }

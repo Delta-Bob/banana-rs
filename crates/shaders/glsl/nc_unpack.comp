@@ -1,0 +1,21 @@
+#version 460
+// Weights of any format (TY, q4.glsl) as int8 w [n][k] with a scale per 256 of them, ws [n][k / 256], for nc_gemm_i8.comp, which reads
+// them for many rows: a wave does 256 of them, a
+// workgroup those of 4 rows (x: along the row).
+#extension GL_GOOGLE_include_directive : require
+#include "q4.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t w; uint64_t ws; uint64_t grid; uint k; } p;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID, b = gl_WorkGroupID.x, r = 4u * gl_WorkGroupID.y + gl_SubgroupID;
+    q4_grid = p.grid;
+    float v[8], top = 0.0;
+    decode8(p.src + uint64_t(r) * uint64_t(row_bytes(p.k)), 256u * b + 8u * lane, v);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) top = max(top, abs(v[i]));
+    top = max(subgroupMax(top), 1e-18);
+    if (lane == 0u) F32(p.ws).v[r * (p.k / 256u) + b] = top / 127.0;
+    RwU32 o = RwU32(p.w + uint64_t(r * p.k + 256u * b + 8u * lane));
+    o.v[0] = packSnorm4x8(vec4(v[0], v[1], v[2], v[3]) / top);
+    o.v[1] = packSnorm4x8(vec4(v[4], v[5], v[6], v[7]) / top);
+}

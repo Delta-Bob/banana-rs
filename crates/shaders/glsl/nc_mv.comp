@@ -1,0 +1,55 @@
+#version 460
+// q4_gemm for a few rows: y[r] = W a[r], a workgroup column per row r, on f16 input (TY: the format of W, see q4.glsl). mode: 0 y f32;
+// 2 y f16; 3 y f16 relu(16 tanh(y / 16))^2. With a table, row r is the r-th choice of an expert: W = table[ids[r]] + off, and its
+// input is row r / div.
+// NT > 1 (no table): a workgroup column does NT rows a[NT r ..], and reads W once.
+// A row of W is split over tpr lanes, as many as divide its k / 64 blocks, up to LANES; a subgroup does 32 / tpr rows.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(constant_id = 1) const uint NT = 1u;
+layout(constant_id = 2) const uint LANES = 32u;
+#define NTD 4u
+shared float xs[4];
+#define XS(i) xs[XP(i)]
+float xr[NTD * 64u];
+#define XL(u, l) xr[(u) * 64u + (l)]
+#define GRID_LDS
+#include "q4.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t w; uint64_t y; uint64_t table; uint64_t ids; uint64_t grid; uint n; uint k; uint mode; uint ldy; uint off; uint div; } p;
+
+void main() {
+    uint r = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, ntask = p.k / 64u, tpr = LANES;
+    q4_grid = p.grid;
+    q4_init(gl_LocalInvocationID.x);
+    grid_init(gl_LocalInvocationID.x);
+    if (TY == T_IQ4XS || TY == T_MXFP4 || TY >= T_IQ2XXS) barrier();
+    while (ntask % tpr != 0u) tpr >>= 1u;
+    uint tl = lane % tpr, row = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * (32u / tpr) + lane / tpr;
+    uint64_t w = p.table != 0ul ? U64(p.table).v[RwU32(p.ids).v[r]] + p.off : p.w, a = p.a + uint64_t(NT * r / p.div) * uint64_t(p.k) * 2ul;
+    w += uint64_t(row) * uint64_t(row_bytes(p.k));
+    float acc[NTD] = float[](0.0, 0.0, 0.0, 0.0);
+    for (uint t = tl; t < ntask; t += tpr) {
+        [[unroll]] for (uint u = 0u; u < NTD; u++) {
+            if (u >= NT) break;
+            RoVec4 x = RoVec4(a + uint64_t(u * p.k + 64u * t) * 2ul);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uvec4 h = x.v[i];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) { vec2 v = unpackHalf2x16(h[j]); xr[64u * u + 8u * i + 2u * j] = v.x; xr[64u * u + 8u * i + 2u * j + 1u] = v.y; }
+            }
+        }
+        if (row < p.n) dotn(w, t, 0u, 0u, NT, acc);
+    }
+    [[unroll]] for (uint u = 0u; u < NTD; u++) {
+        if (u >= NT) break;
+        float v = acc[u];
+        for (uint o = tpr / 2u; o >= 1u; o >>= 1u) v += subgroupShuffleXor(v, o);
+        if (p.mode == 3u) { v = max(16.0 * tanh_s(v / 16.0), 0.0); v *= v; }
+        uint at = (NT * r + u) * p.ldy + row;
+        if (tl != 0u || row >= p.n) continue;
+        if (p.mode == 0u) F32(p.y).v[at] = v;
+        else H16(p.y).v[at] = float16_t(rne16(v));
+    }
+}

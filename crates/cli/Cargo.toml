@@ -19,3 +19,4 @@ engine.workspace = true
 rayon.workspace = true
 image.workspace = true
 base64.workspace = true
+llguidance = { version = "1.11", default-features = false, features = ["lark", "referencing"] }

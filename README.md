@@ -1,17 +1,18 @@
 # banana-rs
-super fast Qwen4 35B A3B and Muse Glimmer 1.5 30B on RDNA4 (RX 9070 / 9070 XT). rust + vulkan.
+super fast Qwen4 35B A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B A7B on RDNA4 (RX 9070 / 9070 XT). rust + vulkan.
 
 - built for rdna4 only, so the kernels don't compromise
-- speculative decoding (mtp for qwen4, dflash-2 for muse)
+- speculative decoding (mtp for qwen4 and nemochonk, dflash-2 for muse)
 - `--ablate` removes refusals without touching the weights
 
 ## Speeds
 | model | banana decode | banana prefill | llama.cpp decode | llama.cpp prefill | strata decode | strata prefill |
 |---|---:|---:|---:|---:|---:|---:|
-| `Qwen4 35B A3B UD-Q4_K_M` | 185 tok/s | 5,047 tok/s | 50 tok/s | 974 tok/s | 115 tok/s | 2,832 tok/s |
-| `Muse Glimmer 1.5 30B INT4-Q4_K` | 101 tok/s | 1,515 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
+| `Qwen4 35B A3B UD-Q4_K_M` | 178 tok/s | 4,886 tok/s | 50 tok/s | 974 tok/s | 115 tok/s | 2,832 tok/s |
+| `Muse Glimmer 1.5 30B INT4-Q4_K` | 145 tok/s | 1,998 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
+| `NemoChonk Nano 95B A7B IQ2_S` | 157 tok/s | 3,882 tok/s | not measured | not measured | not measured | not measured |
 
-speeds are the median across the whole context range (8k to 262k)
+speeds are the median across the whole context range (8k to 262k), for questions about code. banana's are from january 2027, with answers of up to 1,500 tokens at the default sampling, qwen4's with `--ngram-ram`; llama.cpp's and strata's are from december 2026, with answers of 400 tokens, so they compare only roughly.
 
 \* out of gpu memory at 262k context unless part of the model runs on the cpu.
 
@@ -21,6 +22,7 @@ speeds are the median across the whole context range (8k to 262k)
 - `glslangValidator` for the shaders (only to build)
 - `ffmpeg` with `ffprobe`, only for videos
 - free disk space for model
+- 32 GB of system ram for nemochonk, about 22 GB of it free: most of its experts are kept there, the most used in vram. with less it still runs, but reads from disk all the time
 
 ### Which gpus
 | gpu | vram | status |
@@ -92,10 +94,10 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | the context pool in tokens: what all conversations share, and the only thing that sizes the kv cache |
-| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4. never more than `-c`; longer prompts are rejected |
+| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576, for all models. never more than `-c`; longer prompts are rejected |
 | `--max-len-override` | off | lets `--max-len` go past the trained length, where answers are untested |
-| `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
-| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
+| `--parallel <n>` | `16` | the most requests at the same time, if they fit in memory. 16 is the maximum. see [several agents](#several-agents-at-once) |
+| `--kv <format>` | `q4r` | KV cache format: `f16`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |
@@ -106,15 +108,31 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 
 ## Models
 - `unsloth:UD-Q4_K_M` - qwen4-35b-a3b, unsloth's 4-bit
-- `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
+- `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit
 
-all of them do chat, reasoning, tools and images over openai/anthropic apis. muse does videos, too.
+all of them do chat, reasoning, tools and images over openai/anthropic apis. qwen4 and muse do videos, too.
+
+### What a request can ask for
+the same for every model:
+
+| openai | anthropic | what it does |
+|---|---|---|
+| `response_format` (`json_schema`, `json_object`) | `output_config.format` | the answer is json that follows the schema, always: other tokens can't be picked |
+| `tool_choice`: `required`, or a tool | `any`, or a `tool` | it has to call a tool, or that one. the arguments follow the tool's schema |
+| `parallel_tool_calls: false` | `disable_parallel_tool_use` | at most one call |
+| `frequency_penalty`, `presence_penalty` | | -2 to 2 |
+| `logprobs`, `top_logprobs` | | the probability of each token of the answer, and of up to 20 others |
+| `n` | | several answers to one prompt, up to 128 |
+
+the model can still think first, whatever the answer has to look like. a tool call that is malformed or cut off comes as text.
 
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.
 
 any one conversation can grow to `--max-len` of the pool: by default the 1,048,576 tokens muse was trained for, or all of `-c` if that is less.
+
+qwen4 and nemochonk work on several requests, too, but not together: they take turns of a second or more. so a short one doesn't wait for a long one to end, but all of them together aren't faster than one after the other. each can have all of `-c`. the conversations that wait are kept in system ram (up to 2 GiB for nemochonk, 5 for qwen4), and so are older ones if there is room, so they aren't read again. a new question about the same long prompt, or a chat with the same system prompt, goes back to a saved place and reads on from there. a request whose conversation doesn't fit there waits for the others to end.
 
 each conversation needs ~150 MB of its own at a cap of 262k, ~230 MB at 1M, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 
@@ -138,5 +156,7 @@ prompts are read one after another, a bit under 3 minutes for each 254k.
 the subspace was recovered from the weight edits in [Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF](https://huggingface.co/Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF) (Apache-2.0, from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)): its abliterated tensors differ from unsloth's by an exact rank 3 projection, shared by every layer, which an SVD of the difference gives back.
 
 for muse it's 1 direction instead of 3, taken from [OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) (Apache-2.0).
+
+for nemochonk it's 3 directions in each of the layers 8 to 35, from [OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) ([Mistral 5 ecosystem open-weight licence](crates/cli/src/refusal-nemochonk-nano-95b-a7b.LICENSE.md), 2026 Mistral).
 
 the end

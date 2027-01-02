@@ -26,6 +26,8 @@ pub enum GgmlType {
     IQ3XXS,
     IQ3S,
     IQ1M,
+    /// 8 blocks of ggml's (an exponent byte and 32 4-bit floats) count as one
+    MXFP4,
 }
 
 impl GgmlType {
@@ -47,6 +49,7 @@ impl GgmlType {
             21 => Self::IQ3S,
             29 => Self::IQ1M,
             30 => Self::BF16,
+            39 => Self::MXFP4,
             _ => bail!("unsupported ggml type id {id}"),
         })
     }
@@ -77,6 +80,7 @@ impl GgmlType {
             Self::IQ3XXS => 98,
             Self::IQ3S => 110,
             Self::IQ1M => 56,
+            Self::MXFP4 => 136,
         }
     }
 
@@ -138,6 +142,12 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], out: &mut [f32]) {
                     *x = q as i8 as f32 * d;
                 }
             }
+            GgmlType::MXFP4 => for (o, b) in o.chunks_exact_mut(32).zip(b.chunks_exact(17)) {
+                let v = |q: u8| [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][q as usize & 7] * if q & 8 != 0 { -1.0 } else { 1.0 } * 2f32.powi(b[0] as i32 - 127);
+                for j in 0..16 {
+                    (o[j], o[j + 16]) = (v(b[1 + j]), v(b[1 + j] >> 4));
+                }
+            },
             GgmlType::IQ4NL => {
                 let d = h(b, 0);
                 let qs = &b[2..18];

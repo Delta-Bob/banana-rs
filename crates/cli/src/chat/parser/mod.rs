@@ -1,15 +1,17 @@
 //! Each model interprets its own control tokens. Both stream UTF-8, stops and tool events the same way.
 
 mod muse;
-mod qwen4;
+pub(super) mod nemochonk;
+pub(super) mod qwen4;
 
 use serde_json::Value;
 
-use super::{Ev, Finish, MuseTokens};
+use super::{Ev, Finish, Markup, MuseTokens, Prob};
 
 enum Format {
     Qwen4(qwen4::Qwen),
     Muse(muse::MuseParser),
+    NemoChonk(nemochonk::Nemo),
 }
 
 pub(super) struct Parser {
@@ -18,10 +20,11 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub(super) fn new(thinking: bool, stop: &[String], tools: &[Value], muse: Option<MuseTokens>) -> Self {
-        let format = match muse {
-            Some(ids) => Format::Muse(muse::MuseParser::new(ids)),
-            None => Format::Qwen4(qwen4::Qwen::new(thinking)),
+    pub(super) fn new(thinking: bool, stop: &[String], tools: &[Value], markup: Markup) -> Self {
+        let format = match markup {
+            Markup::Muse(ids) => Format::Muse(muse::MuseParser::new(ids)),
+            Markup::NemoChonk => Format::NemoChonk(Default::default()),
+            Markup::Qwen4 => Format::Qwen4(qwen4::Qwen::new(thinking)),
         };
         Self { format, stream: Stream::new(stop, tools) }
     }
@@ -30,17 +33,26 @@ impl Parser {
         self.stream.alive
     }
 
-    pub(super) fn push(&mut self, tok: &text::Tokenizer, t: u32, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
-        match &mut self.format {
-            Format::Qwen4(p) => p.push(tok, t, &mut self.stream, out),
-            Format::Muse(p) => p.push(tok, t, &mut self.stream, out),
+    /// `prob`: the token's, if the answer's text is to have them.
+    pub(super) fn push(&mut self, tok: &text::Tokenizer, t: u32, prob: Option<Prob>, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+        self.stream.fresh.extend(prob);
+        let (bytes, special) = (tok.token_bytes(t), tok.is_special(t));
+        let end = match &mut self.format {
+            Format::Qwen4(p) => p.push(t, &bytes, special, &mut self.stream, out),
+            Format::Muse(p) => p.push(t, &bytes, special, &mut self.stream, out),
+            Format::NemoChonk(p) => p.push(t, &bytes, special, &mut self.stream, out),
+        };
+        if self.stream.bytes.is_empty() {
+            self.stream.fresh.clear(); // it was no text, or is among `probs`
         }
+        end
     }
 
     pub(super) fn end(&mut self, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
         match &mut self.format {
             Format::Qwen4(p) => p.end(&mut self.stream, out),
             Format::Muse(p) => p.end(&mut self.stream, out),
+            Format::NemoChonk(p) => p.end(&mut self.stream, out),
         }
         self.stream.tools_called.then_some(Finish::Tools)
     }
@@ -56,6 +68,9 @@ enum Channel {
 struct Stream {
     bytes: Vec<u8>,
     held: String,
+    /// Of the tokens whose text has yet to go out; and of those whose bytes are still `bytes`.
+    probs: Vec<Prob>,
+    fresh: Vec<Prob>,
     stop: Vec<String>,
     keep: usize,
     tools: Vec<Value>,
@@ -66,7 +81,7 @@ struct Stream {
 impl Stream {
     fn new(stop: &[String], tools: &[Value]) -> Self {
         let keep = stop.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
-        Self { bytes: Vec::new(), held: String::new(), stop: stop.to_vec(), keep, tools: tools.to_vec(), tools_called: false, alive: true }
+        Self { bytes: Vec::new(), held: String::new(), probs: Vec::new(), fresh: Vec::new(), stop: stop.to_vec(), keep, tools: tools.to_vec(), tools_called: false, alive: true }
     }
 
     /// Keep incomplete UTF-8 for the next token. Replace malformed bytes immediately.
@@ -88,6 +103,9 @@ impl Stream {
             return None;
         }
         self.held += s;
+        if let Channel::Text = channel {
+            self.probs.append(&mut self.fresh);
+        }
         if let Some((i, st)) = self.stop.iter().filter_map(|st| self.held.find(st.as_str()).map(|i| (i, st))).min_by_key(|x| x.0) {
             let st = st.clone();
             self.held.truncate(i);
@@ -118,7 +136,7 @@ impl Stream {
     fn emit(&mut self, s: String, channel: Channel, out: &mut dyn FnMut(Ev) -> bool) {
         if !s.is_empty() {
             self.alive &= out(match channel {
-                Channel::Text => Ev::Text(s),
+                Channel::Text => Ev::Text(s, std::mem::take(&mut self.probs)),
                 Channel::QwenThink | Channel::MuseThink => Ev::Think(s),
             });
         }
@@ -127,6 +145,15 @@ impl Stream {
     fn tool(&mut self, name: String, args: Value, out: &mut dyn FnMut(Ev) -> bool) {
         self.tools_called = true;
         self.alive &= out(Ev::Tool { name, args });
+    }
+
+    /// A tool call, read by `parse`. If it is malformed or was cut off it is text, rather than lost.
+    fn call(&mut self, raw: String, call: Option<(String, Value)>, out: &mut dyn FnMut(Ev) -> bool) {
+        match call {
+            Some((name, args)) => self.tool(name, args, out),
+            None if raw.trim().is_empty() => {}
+            None => self.emit(raw, Channel::Text, out),
+        }
     }
 }
 
@@ -140,7 +167,7 @@ mod tests {
         let mut stream = Stream::new(&stops, &[]);
         let mut text = String::new();
         let mut out = |ev| {
-            let Ev::Text(s) = ev else { panic!() };
+            let Ev::Text(s, _) = ev else { panic!() };
             text += &s;
             true
         };
@@ -152,6 +179,28 @@ mod tests {
         }
         assert_eq!(stream.text("NDmore", Channel::Text, &mut out), Some(Finish::StopSeq("END".into())));
         assert_eq!(text, "ok€");
+    }
+
+    #[test]
+    fn probabilities_go_out_with_their_text() {
+        let prob = |t: &[u8]| Prob { token: t.to_vec(), logprob: -1.0, top: Vec::new() };
+        let mut p = Parser::new(true, &[], &[], Markup::Qwen4);
+        let mut got = Vec::new();
+        let mut out = |ev| {
+            if let Ev::Text(s, probs) = ev {
+                got.push((s, probs.into_iter().map(|p| p.token).collect::<Vec<_>>()));
+            }
+            true
+        };
+        for (t, bytes) in [(1, &b"hm"[..]), (qwen4::THINK_END, b""), (1, b"a"), (1, b"\xe2\x82"), (1, b"\xac")] {
+            p.stream.fresh.push(prob(bytes));
+            let Format::Qwen4(q) = &mut p.format else { unreachable!() };
+            q.push(t, bytes, t != 1, &mut p.stream, &mut out);
+            if p.stream.bytes.is_empty() {
+                p.stream.fresh.clear();
+            }
+        }
+        assert_eq!(got, [("a".to_string(), vec![b"a".to_vec()]), ("€".to_string(), vec![b"\xe2\x82".to_vec(), b"\xac".to_vec()])]);
     }
 
     #[test]

@@ -3,9 +3,8 @@
 //! Dense 52-layer GQA transformer. The weights are repacked from Q4_K to the INT4 scheme they were trained in (see
 //! `pack`; token embeddings stay on the host). Linears are int8 GEMMs (`lin`), decode and
 //! verifying the drafts of `draft` up to 16 tokens at once. The 39 local layers keep a ring KV cache of the 2048
-//! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16, q8 (per-32 f32
-//! scale) or q4 (per-32 f16 scale/offset); the global ones' may
-//! also be half of that (`half`). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
+//! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16 or
+//! q4 (per-32 f16 scale/offset); the global ones' may also be half of that (`half`). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
 
 mod cache;
 pub mod draft;
@@ -22,7 +21,7 @@ use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
 pub use super::blocks::{CHAIN, Tree};
-use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
+use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, Keys, SCANNED, Shape, Step};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin, scale_bytes};
 use super::pack::Packer;
@@ -45,8 +44,6 @@ pub const NT: usize = 32;
 pub const ROWS: usize = FEW;
 /// Slots of a local layer's KV ring: the window, and the tokens a dropped draft may have overwritten.
 const RING: usize = 2048 + 64;
-/// Prefill snapshots about every this many tokens.
-const SNAP_EVERY: usize = 16384;
 /// Granularity in which a global layer's KV cache takes VRAM. What does not fit goes to system RAM, page by page.
 const KV_PAGE: u64 = 2 << 20;
 /// Key-range splits of prefill attention in global layers: 2 KV heads x 64 token blocks x 3 is a multiple of ~7 x 56 CUs.
@@ -316,9 +313,8 @@ impl Engine {
         ensure!(max_ctx <= MOST_KEYS, "Muse takes at most {MOST_KEYS} tokens in a conversation, not {max_ctx}");
         let kv_fmt = match kv {
             "f16" => KV_F16,
-            "q8" => KV_Q8,
             "q4r" | "q4" | "q2r" => KV_Q4,
-            v => bail!("KV format {v}: use f16, q8, q4r or q2r"),
+            v => bail!("KV format {v}: use f16, q4r or q2r"),
         };
         let w = Weights::load(path)?;
         let c = w.cfg.clone();
@@ -911,10 +907,9 @@ impl Engine {
         self.prefill_with(tokens, &mut |_| true)
     }
 
-    /// Whether a prompt whose last `n` tokens just ran should leave a snapshot, a place to go back to if a later one changes
-    /// something after it.
+    /// See `convo::snap_due`.
     pub fn snap_due(&self, n: usize) -> bool {
-        self.on().pos % SNAP_EVERY < n
+        convo::snap_due(self.on().pos, n)
     }
 
     /// `progress` gets the tokens done after each chunk; false stops there (and returns no logits).

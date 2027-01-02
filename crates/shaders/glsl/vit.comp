@@ -1,12 +1,13 @@
 #version 460
 // The steps of every model's vision encoder around its matrix multiplies (engine vit.rs). Row r = workgroup y, 256 columns a
 // workgroup (c). A step may work on a tile of rows from row r0 on: of `rows` ones, the first n are valid.
-//  mode 0: layer norm (weight w, bias b) of x f32 [rows][E] -> o f16 [rows][E], or with kp f32; a workgroup per row, invalid
+//  mode 0: layer norm (weight w, bias b; without b the RMS norm) of x f32 [rows][E] -> o f16 [rows][E], or with kp f32; a workgroup per row, invalid
 //          ones 0
 //  mode 1: x[r0 + r][c] += y[r][c] + b[c] + aux[r0 + r][c] (b, aux: if any), c < cols; with kp, = instead, invalid rows 0
 //  mode 2: o f16 [r0 + r][kp] = gelu(y[r][c] + b[c]) for c < cols (b: if any), 0 for cols <= c < kp (padding to K steps of
 //          32) and in invalid rows
-//  mode 3: y [n][3 E] + b -> q, k, v f16 [3][16][rows][HP], row r0 + r (head dims past HD zero); q, k turned by 2D RoPE (aux:
+//          with aux: silu(y) aux[r][c] instead
+//  mode 3: y [n][3 E] + b (if any) -> q, k, v f16 [3][16][rows][HP], row r0 + r (head dims past HD zero); q, k turned by 2D RoPE (aux:
 //          cos, sin [][HD / 2]; pair i is dims (2 i, 2 i + 1) with ADJ, else (i, i + HD / 2)), q scaled by f
 //  mode 4: o f32 [r][c] = y[r][c] + b[c]
 //  mode 5: o f32 [r0 + r] = y[r] / rms(y[r]), a workgroup per row, cols <= 8192 a multiple of 256
@@ -54,14 +55,14 @@ void main() {
             v[j] = i < E && valid ? vec2(x.v[i], x.v[i + 1u]) : vec2(0.0);
             s += v[j].x + v[j].y;
         }
-        float mean = wg_sum(s) / float(E), q = 0.0;
+        float mean = p.b != 0ul ? wg_sum(s) / float(E) : 0.0, q = 0.0;
         [[unroll]] for (uint j = 0u; j < EN; j++) { vec2 d = 2u * t + 512u * j < E ? v[j] - mean : vec2(0.0); q += dot(d, d); }
         float rs = inversesqrt(wg_sum(q) / float(E) + p.f);
-        F32 w = F32(p.w), b = F32(p.b);
+        F32 w = F32(p.w);
         [[unroll]] for (uint j = 0u; j < EN; j++) {
             uint i = 2u * t + 512u * j;
             if (i >= E) continue;
-            vec2 z = valid ? (v[j] - mean) * rs * vec2(w.v[i], w.v[i + 1u]) + vec2(b.v[i], b.v[i + 1u]) : vec2(0.0);
+            vec2 z = valid ? (v[j] - mean) * rs * vec2(w.v[i], w.v[i + 1u]) + vec2(bias(i), bias(i + 1u)) : vec2(0.0);
             if (p.kp != 0u) { F32(p.o).v[r * E + i] = z.x; F32(p.o).v[r * E + i + 1u] = z.y; }
             else put2(r * E + i, z);
         }
@@ -79,8 +80,12 @@ void main() {
         uint i = 2u * c;
         if (i >= p.kp) return;
         vec2 z = vec2(0.0);
-        if (valid && i < p.cols) z.x = gelu(F32(p.y).v[r * p.cols + i] + bias(i));
-        if (valid && i + 1u < p.cols) z.y = gelu(F32(p.y).v[r * p.cols + i + 1u] + bias(i + 1u));
+        if (p.aux != 0ul) {
+            uint at = r * p.cols + i;
+            vec2 g = vec2(F32(p.y).v[at], F32(p.y).v[at + 1u]);
+            if (valid) z = g / (1.0 + exp(-g)) * vec2(F32(p.aux).v[at], F32(p.aux).v[at + 1u]);
+        } else if (valid && i < p.cols) z.x = gelu(F32(p.y).v[r * p.cols + i] + bias(i));
+        if (p.aux == 0ul && valid && i + 1u < p.cols) z.y = gelu(F32(p.y).v[r * p.cols + i + 1u] + bias(i + 1u));
         put2((p.r0 + r) * p.kp + i, z);
     } else if (p.mode == 3u) {
         // c: (part, head, pair i of dims d0, d1) of 3 x 16 x HP / 2
@@ -92,8 +97,8 @@ void main() {
         vec2 v = vec2(0.0);
         if (i < H2) {
             uint base = part * E + hd * HD;
-            F32 y = F32(p.y + uint64_t(r * 3u * E + base) * 4ul), b = F32(p.b + uint64_t(base) * 4ul);
-            v = vec2(y.v[d0] + b.v[d0], y.v[d1] + b.v[d1]);
+            F32 y = F32(p.y + uint64_t(r * 3u * E + base) * 4ul);
+            v = vec2(y.v[d0] + bias(base + d0), y.v[d1] + bias(base + d1));
             if (part != 2u) {
                 vec2 cs = vec2(F32(p.aux).v[(row * H2 + i) * 2u], F32(p.aux).v[(row * H2 + i) * 2u + 1u]);
                 v = vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
@@ -105,7 +110,7 @@ void main() {
         o.v[d1] = half_(v.y);
     } else if (p.mode == 4u) {
         if (c >= p.cols) return;
-        F32(p.o).v[r * p.cols + c] = F32(p.y).v[r * p.cols + c] + F32(p.b).v[c];
+        F32(p.o).v[r * p.cols + c] = F32(p.y).v[r * p.cols + c] + bias(c);
     } else if (p.mode == 5u) {
         float v[32], s = 0.0;
         uint k = p.cols / 256u;

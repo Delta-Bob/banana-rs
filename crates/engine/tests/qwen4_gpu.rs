@@ -3,11 +3,11 @@
 //! QWEN4_LAYERS=4 and QWEN4_IDX_TOP_K=8 exercise the first four layers and sparse attention
 //! on short inputs. Tests that require all layers or logits should use the full model.
 
-/// The KV format under test: QWEN4_KV, default q8.
+/// The KV format under test: QWEN4_KV, default q4r.
 fn kv() -> String {
     // QWEN4_NGRAM_RAM=1: the n-gram table in RAM, as --ngram-ram
     engine::NGRAM_RAM.store(std::env::var_os("QWEN4_NGRAM_RAM").is_some(), std::sync::atomic::Ordering::Relaxed);
-    std::env::var("QWEN4_KV").unwrap_or_else(|_| "q8".into())
+    std::env::var("QWEN4_KV").unwrap_or_else(|_| "q4r".into())
 }
 
 /// The context a test loads: what it needs, or QWEN4_TEST_CTX if larger (the placement of a real 262k
@@ -414,7 +414,7 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     let with = |ids: &[u32], more: &[u32]| [ids, more].concat();
 
     // (once ahead of each reference: with q2r, running on moves the 4-bit ring for good)
-    assert_eq!(gpu.resume(&a, &[])?, 0);
+    assert_eq!(gpu.resume(&a, &[], false)?, 0);
     gpu.prefill(&a)?;
     gpu.save()?;
     go_on(&mut gpu)?;
@@ -426,7 +426,7 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     gpu.restore()?;
     go_on(&mut gpu)?;
 
-    assert_eq!(gpu.resume(&b, &[])?, 0);
+    assert_eq!(gpu.resume(&b, &[], false)?, 0);
     gpu.prefill(&b)?;
     gpu.save()?;
     go_on(&mut gpu)?;
@@ -434,12 +434,12 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     let b_want = go_on(&mut gpu)?;
 
     let t = std::time::Instant::now();
-    assert_eq!(gpu.resume(&with(&a, &[1]), &[])?, n);
+    assert_eq!(gpu.resume(&with(&a, &[1]), &[], false)?, n);
     eprintln!("switched conversations of {n} tokens in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     assert!(go_on(&mut gpu)? == from_snap, "a differs from its snapshot");
-    assert_eq!(gpu.resume(&with(&b, &[1]), &[])?, b.len());
+    assert_eq!(gpu.resume(&with(&b, &[1]), &[], false)?, b.len());
     assert!(go_on(&mut gpu)? == b_want, "b differs from its snapshot");
-    assert_eq!(gpu.resume(&with(&end, &[1]), &[])?, end.len());
+    assert_eq!(gpu.resume(&with(&end, &[1]), &[], false)?, end.len());
     assert_eq!(gpu.tokens(), end);
     assert!(go_on(&mut gpu)? == from_end, "a differs from its end");
     Ok(())
@@ -494,7 +494,6 @@ fn qwen4_mtp_matches_cpu() -> anyhow::Result<()> {
     eprintln!("MTP vs CPU: rel {e1:.2e} (draft after steps), {e2:.2e} (2 rows after verify); prefill-built KL {k:.2e}");
     let (e, kmax) = match kv().as_str() {
         "f16" => (1e-3, 3e-2),
-        "q8" => (5e-2, 0.1),
         _ => (0.15, 0.1),
     };
     assert!(e1 < e && e2 < e && k < kmax, "MTP logits differ");

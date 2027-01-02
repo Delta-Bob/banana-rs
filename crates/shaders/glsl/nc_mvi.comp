@@ -1,0 +1,84 @@
+#version 460
+// nc_mv for the codebook formats (TY, see q4.glsl): y[r] = W a[r] on f16 input, a workgroup column per NT rows. Each workgroup rounds
+// its input to int8 with a scale per 256 columns, as llama.cpp does for these formats. Then four weights at a time: their grid word, its
+// bytes negated by the sign bits, an integer dot product; a float product only per scale of the weights.
+// mode, table, ids, off, div and the lanes are nc_mv's.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+layout(constant_id = 1) const uint NT = 1u;
+layout(constant_id = 2) const uint LANES = 8u;
+layout(constant_id = 3) const uint K = 3072u;
+#define NTD 4u
+#define GRID_LDS
+#include "q4.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t a; uint64_t w; uint64_t y; uint64_t table; uint64_t ids; uint64_t grid; uint n; uint k; uint mode; uint ldy; uint off; uint div; } p;
+// the weights that share a scale: 32, or 16
+const uint SHARE = TY == T_IQ3S || TY == T_IQ3XXS || TY == T_IQ2XXS ? 3u : 1u;
+shared uint sgn[16];    // 4 bits as byte masks
+// the input: 64 columns in 4 words of 4, and one between them (so that lanes 64 columns apart read distinct banks); the scales
+const uint TASKS = K / 64u;
+shared uvec4 xq[NT * TASKS * 5u];
+shared float xs[NT * K / 256u];
+
+uint flip(uint g, uint s) { uint m = sgn[s & 15u]; return (g ^ m) + (m & 0x01010101u); }   // (no value is 0)
+
+void main() {
+    uint r = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, lid = gl_LocalInvocationID.x, ntask = TASKS, tpr = LANES, r0 = NT * r / p.div;
+    q4_grid = p.grid;
+    grid_init(lid);
+    if (lid < 16u) sgn[lid] = ((lid & 1u) | (lid & 2u) << 7 | (lid & 4u) << 14 | (lid & 8u) << 21) * 255u;
+    for (uint b = gl_SubgroupID; b < NT * K / 256u; b += gl_NumSubgroups) {     // 256 columns a wave, 8 a lane
+        uvec4 h = RoVec4(p.a + uint64_t(r0 * K + 256u * b + 8u * lane) * 2ul).v[0];
+        vec4 f = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)), g = vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w)), m = max(abs(f), abs(g));
+        float mx = max(subgroupMax(max(max(m.x, m.y), max(m.z, m.w))), 1e-18);
+        if (lane == 0u) xs[b] = mx / 127.0;
+        uint at = (4u * b + (lane >> 3)) * 5u + ((lane >> 1) & 3u), c = 2u * (lane & 1u);
+        xq[at][c] = packSnorm4x8(f / mx);
+        xq[at][c + 1u] = packSnorm4x8(g / mx);
+    }
+    barrier();
+    while (ntask % tpr != 0u) tpr >>= 1u;
+    uint tl = lane % tpr, row = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * (32u / tpr) + lane / tpr;
+    uint64_t w = p.table != 0ul ? U64(p.table).v[RwU32(p.ids).v[r]] + p.off : p.w;
+    w += uint64_t(row) * uint64_t(row_bytes(K));
+    float acc[NTD] = float[](0.0, 0.0, 0.0, 0.0);
+    if (row < p.n) for (uint t = tl; t < ntask; t += tpr) {
+        uvec4 x[NTD][4];
+        float sx[NTD];
+        [[unroll]] for (uint u = 0u; u < NTD; u++) {
+            if (u >= NT) break;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) x[u][i] = xq[(u * TASKS + t) * 5u + i];
+            sx[u] = xs[u * (K / 256u) + (t >> 2)];
+        }
+        uint q[4], e[4], j = t & 3u; float d;
+        iq_load(w + uint64_t((t >> 2u) * BLK_BYTES[TY]), j, q, e, d);
+        int sum[NTD] = int[](0, 0, 0, 0);
+        [[unroll]] for (uint gi = 0u; gi < 8u; gi++) {
+            uint gl, gh, s; float ds, dt;
+            iq_g(q, e, d, j, gi, gl, gh, s, ds, dt);
+            if (TY != T_IQ1M) { gl = flip(gl, s); gh = flip(gh, s >> 4); }
+            [[unroll]] for (uint u = 0u; u < NTD; u++) {
+                if (u >= NT) break;
+                uint xl = x[u][gi >> 1][2u * (gi & 1u)], xh = x[u][gi >> 1][2u * (gi & 1u) + 1u];
+                int v = dotPacked4x8EXT(int(gl), int(xl)) + dotPacked4x8EXT(int(gh), int(xh));
+                if (TY == T_IQ1M) { int o = dotPacked4x8EXT(0x01010101, int(xl)) + dotPacked4x8EXT(0x01010101, int(xh)); v = 8 * v + (dt < 0.0 ? -o : o); }
+                sum[u] += v;
+                if ((gi & SHARE) == SHARE) { acc[u] += (TY == T_IQ1M ? 0.125 * ds : ds) * sx[u] * float(sum[u]); sum[u] = 0; }
+            }
+        }
+    }
+    [[unroll]] for (uint u = 0u; u < NTD; u++) {
+        if (u >= NT) break;
+        float v = acc[u];
+        for (uint o = tpr / 2u; o >= 1u; o >>= 1u) v += subgroupShuffleXor(v, o);
+        if (p.mode == 3u) { v = max(16.0 * tanh_s(v / 16.0), 0.0); v *= v; }
+        uint at = (NT * r + u) * p.ldy + row;
+        if (tl != 0u || row >= p.n) continue;
+        if (p.mode == 0u) F32(p.y).v[at] = v;
+        else H16(p.y).v[at] = float16_t(rne16(v));
+    }
+}

@@ -4,9 +4,12 @@
 // Each wave codes one band by a Viterbi search over the 32 trellis states, one to a lane.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+layout(constant_id = 2) const uint ONE = 0u;   // 1: NemoChonk's one head
+#define KV_SHAPE
+const uint KV_STREAMS = ONE == 0u ? 4u : 2u, KV_BLOCK = ONE == 0u ? 282u : 132u, KV_PAGE = ONE == 0u ? 8u : 6u;
 #include "q4_kv.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant) uniform P { uint64_t kc; uint64_t vc; uint64_t params; uint pg; uint n; } p;
+layout(push_constant) uniform P { uint64_t kc; uint64_t vc; uint64_t params; uint pg; uint n; uint mask; } p;   // mask: the ring's positions - 1
 shared float band[4][256], cost[4][2][32], sc[4], lut[16];
 shared uint back[2048];   // per band [state][bits][8]: which predecessor won at each value
 shared uint words[4][24];
@@ -46,7 +49,7 @@ void main() {
     [[unroll]] for (uint i = t; i < 256u; i += 128u) {
         float x[4];
         [[unroll]] for (uint j = 0u; j < 4u; j++) {
-            RwU32 r = RwU32(p.vc + uint64_t((((block * 4u + j) & (KV_RING - 1u)) * 4u + sm) * KV_HOT) * 4ul);
+            RwU32 r = RwU32(p.vc + uint64_t((((block * 4u + j) & p.mask) * KV_STREAMS + sm) * KV_HOT) * 4ul);
             x[j] = lut[r.v[4u + i / 8u] >> (4u * (i & 7u)) & 15u] * unpackHalf2x16(r.v[i / 64u] >> (16u * (i / 32u & 1u))).x;
         }
         float a = x[0] + x[1], c = x[2] + x[3], d = x[0] - x[1], e = x[2] - x[3];

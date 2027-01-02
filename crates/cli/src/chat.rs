@@ -9,19 +9,22 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::log::Doing;
-use crate::speculate::Lookahead;
-use crate::video::Video;
+use crate::video::{self, Video};
 
+mod choose;
+mod grammar;
+mod mistral;
 mod parser;
 mod prompt;
 mod runs;
 mod sampling;
+mod turns;
 
-use parser::Parser;
+pub use choose::{Penalty, Prob};
+pub use grammar::Calls;
 pub use prompt::content_key;
 pub use runs::Run;
 pub use sampling::Sampling;
-use sampling::{Distribution, initial_seed, sample, uniform};
 
 /// Muse Glimmer special tokens used by its output parser.
 #[derive(Clone, Copy)]
@@ -32,10 +35,19 @@ struct MuseTokens {
     message: u32,
 }
 
+/// How a model marks reasoning and tool calls.
+#[derive(Clone, Copy)]
+enum Markup {
+    Qwen4,
+    Muse(MuseTokens),
+    NemoChonk,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Arch {
     Qwen4,
     Muse,
+    NemoChonk,
 }
 
 pub enum Media {
@@ -55,7 +67,26 @@ pub struct Gen {
     pub effort: Option<String>,
     pub max_tokens: Option<usize>,
     pub sampling: Sampling,
+    pub penalty: Penalty,
     pub stop: Vec<String>,
+    /// The JSON schema that the answer has to follow.
+    pub format: Option<Value>,
+    /// The tools that it has to call, and whether it may call several.
+    pub calls: Calls,
+    pub parallel: bool,
+    /// Its text goes with the probabilities of its tokens, and of so many others for each.
+    pub logprobs: Option<usize>,
+    /// How many answers.
+    pub n: usize,
+}
+
+impl Default for Gen {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(), tools: Vec::new(), media: Vec::new(), effort: None, max_tokens: None, sampling: Sampling::default(), penalty: Penalty::default(),
+            stop: Vec::new(), format: None, calls: Calls::Free, parallel: true, logprobs: None, n: 1,
+        }
+    }
 }
 
 /// How the error for a prompt over the context starts: harnesses know these words (and llama.cpp's after them), and compact.
@@ -64,16 +95,27 @@ pub const TOO_LONG: &str = "prompt is too long";
 pub enum Ev {
     /// still working, with nothing to show yet (now and then)
     Wait,
-    /// the same, and what it is at (Qwen4 only: Muse's `Run`s are asked)
+    /// the same, and what it is at, in the middle of a long step
     Progress(Doing, Counts),
     /// the prompt is in: its token count, of which `cached` came from the prompt cache
     Start { prompt: usize, cached: usize },
     Think(String),
-    Text(String),
+    Text(String, Vec<Prob>),
     Tool { name: String, args: Value },
 }
 
-#[derive(Debug, PartialEq)]
+/// A run: the request it is of, and which of its answers.
+pub type Id = (usize, usize);
+
+/// Who the runs of a round work for.
+pub trait Clients {
+    /// An event of the run with this id; false: its client is gone.
+    fn event(&mut self, run: Id, ev: Ev) -> bool;
+    /// Whether a request waits that the round does not know of.
+    fn waiting(&mut self) -> bool;
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Finish {
     Stop,
     Length,
@@ -108,36 +150,111 @@ pub struct Counts {
 enum Engine {
     Qwen4(engine::qwen4::Engine, Option<engine::qwen4::vision::Vision>),
     Muse(engine::muse::Engine, Option<engine::muse::vision::Vision>),
+    NemoChonk(engine::nemochonk::Engine, Option<engine::nemochonk::vision::Vision>),
 }
 
 impl Engine {
     fn arch(&self) -> Arch {
-        match self { Self::Qwen4(..) => Arch::Qwen4, Self::Muse(..) => Arch::Muse }
+        match self { Self::Qwen4(..) => Arch::Qwen4, Self::Muse(..) => Arch::Muse, Self::NemoChonk(..) => Arch::NemoChonk }
     }
     fn has_vision(&self) -> bool {
-        matches!(self, Self::Qwen4(_, Some(_)) | Self::Muse(_, Some(_)))
+        matches!(self, Self::Qwen4(_, Some(_)) | Self::Muse(_, Some(_)) | Self::NemoChonk(_, Some(_)))
     }
-    /// `busy`: the sessions it must leave alone (Muse only).
-    fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32) -> Result<usize> {
-        match self { Engine::Qwen4(e, _) => e.resume(ids, images), Engine::Muse(e, _) => e.resume(ids, images, busy) }
+    /// `busy`: the sessions it must leave alone (Muse), `keep`: that it must leave any conversation whole (the others).
+    fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], busy: u32, keep: bool) -> Result<usize> {
+        match self { Engine::Qwen4(e, _) => e.resume(ids, images, keep), Engine::Muse(e, _) => e.resume(ids, images, busy), Engine::NemoChonk(e, _) => e.resume(ids, images, keep) }
+    }
+    /// Whether conversations of these lengths can be kept in host memory (Muse has its pool instead).
+    fn parks(&self, lens: impl Iterator<Item = usize>) -> bool {
+        match self {
+            Engine::Qwen4(e, _) => e.parks(lens),
+            Engine::NemoChonk(e, _) => e.parks(lens),
+            Engine::Muse(..) => true,
+        }
+    }
+    fn vocab(&self) -> usize {
+        match self { Engine::Qwen4(e, _) => e.vocab, Engine::NemoChonk(e, _) => e.vocab, Engine::Muse(..) => unreachable!("Muse's steps are its own") }
+    }
+    /// The most tokens of a copy that a step verifies.
+    fn copies(&self) -> usize {
+        match self { Engine::Qwen4(..) => engine::qwen4::NT - 1, Engine::NemoChonk(..) => engine::nemochonk::NT - 1, Engine::Muse(..) => 0 }
+    }
+    /// Instead of `draft`, when the drafts come from elsewhere.
+    fn skip_draft(&mut self, next: &[u32]) -> Result<()> {
+        match self { Engine::Qwen4(e, _) => e.draft_history(next), Engine::NemoChonk(e, _) => e.skip_draft(next), Engine::Muse(..) => Ok(()) }
+    }
+    /// Whether the conversation has the embeddings of the image at `start`.
+    fn has_image(&self, start: usize) -> bool {
+        match self { Engine::Qwen4(e, _) => e.has_image(start), Engine::Muse(e, _) => e.has_image(start), Engine::NemoChonk(e, _) => e.has_image(start) }
+    }
+    /// An image's embeddings, in the order of its slots.
+    fn encode_image(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>> {
+        match self {
+            Engine::Qwen4(e, Some(v)) => Ok(e.encode_image(v, rgb, w, h)?.2),
+            Engine::Muse(e, Some(v)) => Ok(e.encode_image(v, rgb, w, h)?.2),
+            Engine::NemoChonk(e, Some(v)) => e.encode_image(v, rgb, w, h),
+            _ => bail!("no vision encoder (mmproj) loaded"),
+        }
+    }
+    /// Those of some pairs of a video's frames, one after the other: up to `pairs_at_once`.
+    fn encode_pairs(&mut self, pairs: &[[&[u8]; 2]], w: usize, h: usize) -> Result<Vec<f32>> {
+        match self {
+            Engine::Qwen4(e, Some(v)) => e.encode_pairs(v, pairs, w, h),
+            Engine::Muse(e, Some(v)) => e.encode_pairs(v, pairs, w, h),
+            _ => bail!("no vision encoder for videos loaded"),
+        }
+    }
+    fn pairs_at_once(&self, w: usize, h: usize) -> usize {
+        match self { Engine::Qwen4(..) => engine::qwen4::vision::Vision::pairs_at_once(w, h), Engine::Muse(..) => engine::muse::vision::Vision::pairs_at_once(w, h), Engine::NemoChonk(..) => 1 }
+    }
+    /// Puts an image, or a pair of frames, at its first slot of the conversation.
+    fn add_image(&mut self, (start, key): (usize, u64), (nx, ny): (usize, usize), emb: Vec<f32>) -> Result<()> {
+        match self {
+            Engine::Qwen4(e, _) => e.add_image(key, start, nx, ny, emb),
+            Engine::Muse(e, _) => e.add_image(key, start, nx, ny, emb),
+            Engine::NemoChonk(e, _) => e.add_image(key, start, nx * ny, emb),
+        }
     }
     fn save(&mut self) -> Result<()> {
-        match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save() }
+        match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save(), Engine::NemoChonk(e, _) => e.save() }
+    }
+    /// `save`, in the middle of a prompt.
+    fn mark(&mut self) -> Result<()> {
+        match self { Engine::Qwen4(e, _) => e.mark(), e => e.save() }
     }
     fn room(&self) -> usize {
-        match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room() }
+        match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room(), Engine::NemoChonk(e, _) => e.max_ctx - e.tokens.len() }
+    }
+    /// The MTP block's scores for the token after `next`.
+    fn draft(&mut self, next: &[u32]) -> Result<(Vec<f32>, Option<&[u32]>)> {
+        match self {
+            Engine::Qwen4(e, _) => { e.draft(next)?; Ok(e.draft_scores()) }
+            Engine::NemoChonk(e, _) => { let (scores, ids) = e.draft(next)?; Ok((scores.to_vec(), Some(ids))) }
+            Engine::Muse(..) => unreachable!("Muse's steps are its own"),
+        }
+    }
+    /// The scores for the token after `token`, drafted after `rows` tokens, if that is likely enough to pay: it is `sure` of `token`.
+    fn draft_next(&mut self, token: u32, rows: usize, sure: f32) -> Result<Option<(Vec<f32>, Option<&[u32]>)>> {
+        match self {
+            Engine::NemoChonk(e, _) if sure >= engine::nemochonk::SECOND[0] && e.max_ctx - e.tokens.len() > 2 => {
+                let (scores, ids) = e.draft_next(token, rows)?;
+                Ok(Some((scores.to_vec(), Some(ids))))
+            }
+            _ => Ok(None),
+        }
+    }
+    /// Takes back the last `n` tokens, drafts.
+    fn rewind(&mut self, n: usize) {
+        match self { Engine::Qwen4(e, _) => e.rewind(n), Engine::NemoChonk(e, _) => e.rewind(n), Engine::Muse(..) => unreachable!("Muse's steps are its own") }
     }
     fn can_draft(&self) -> bool {
-        match self { Engine::Qwen4(e, _) => e.has_mtp(), Engine::Muse(e, _) => e.has_drafter() }
+        match self { Engine::Qwen4(e, _) => e.has_mtp(), Engine::Muse(e, _) => e.has_drafter(), Engine::NemoChonk(e, _) => e.has_mtp() }
     }
-    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e, _) => e.prefill(tokens), Engine::Muse(e, _) => e.prefill(tokens) }
-    }
-    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, &mut |n| { progress(n); true }) }
+    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
+        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, progress), Engine::NemoChonk(e, _) => e.prefill_with(tokens, progress) }
     }
     fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens) }
+        match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens), Engine::NemoChonk(e, _) => e.verify_view(tokens) }
     }
 }
 
@@ -147,10 +264,12 @@ pub struct Model {
     e: Engine,
     tok: text::Tokenizer,
     tpl: text::ChatTemplate,
-    muse: Option<MuseTokens>,
+    markup: Markup,
     eos: Vec<u32>,
+    /// What ends the system prompt, which conversations often share, and what then follows if there is more of it.
+    system_end: (Option<u32>, Vec<u32>),
     pad: u32,
-    image_bounds: Option<(u32, u32)>,
+    image_bounds: [Option<u32>; 2],
     video: Option<prompt::VideoTokens>,
     bos: String,
     pub sampling: Sampling,
@@ -158,11 +277,14 @@ pub struct Model {
     /// The days conversations started on, the latest last: Muse's prompt begins with the date, and a conversation that
     /// runs past midnight must keep its own to stay cached.
     dates: Vec<String>,
+    grammars: grammar::Grammars,
+    /// How many runs there can be at once, and whose turn it is, where they take turns.
+    seats: usize,
+    turn: turns::Turn,
 }
 
 impl Model {
-    /// `draft`: Qwen4: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`);
-    /// Muse: its DFlash-2 drafter
+    /// `draft`: the drafter of Muse (DFlash-2) or NemoChonk (MTP); Qwen4 has its own inside.
     pub fn load(
         g: &model::gguf::Gguf, path: &Path, mmproj: Option<&Path>, draft: Option<&Path>,
         ctx: usize, kv: &str, spec: bool, (sessions, pool): (usize, usize),
@@ -170,18 +292,24 @@ impl Model {
         let arch = match g.str("general.architecture")? {
             "muse-glimmer" => Arch::Muse,
             "qwen4exp" => Arch::Qwen4,
+            "nemochonk" => Arch::NemoChonk,
             other => bail!("unsupported model architecture {other}"),
         };
         let tok = text::Tokenizer::from_gguf(g)?;
         let tpl = text::ChatTemplate::from_source(g.str("tokenizer.chat_template")?)?;
         let eos = match arch {
-            Arch::Muse => ["<|end_of_text|>", "<|eot|>"],
-            Arch::Qwen4 => ["<|im_end|>", "<|endoftext|>"],
+            Arch::Muse => &["<|end_of_text|>", "<|eot|>"][..],
+            Arch::Qwen4 => &["<|im_end|>", "<|endoftext|>"],
+            Arch::NemoChonk => &["</s>"],
         }.iter().filter_map(|s| tok.special(s)).collect();
+        // (Qwen4's template has the tools and the reasoning effort in one of their own)
+        let (end, more) = match arch { Arch::Muse => ("<|eot|>", ""), Arch::Qwen4 => ("<|im_end|>", "\n<|im_start|>system"), Arch::NemoChonk => ("[/SYSTEM_PROMPT]", "") };
+        let system_end = (tok.special(end), tok.encode(more, true));
         let f = |k: &str, d: f32| g.f32(&format!("general.sampling.{k}")).unwrap_or(d);
         let (dt, dk, dp) = match arch {
             Arch::Muse => (1.0, 64, 0.95),
             Arch::Qwen4 => (0.8, 40, 0.95),
+            Arch::NemoChonk => (1.0, 0, 1.0),
         };
         let sampling = Sampling {
             temp: f("temp", dt),
@@ -193,18 +321,24 @@ impl Model {
         let bos = g.u64("tokenizer.ggml.bos_token_id").ok()
             .map(|id| String::from_utf8_lossy(&tok.token_bytes(id as u32)).into_owned())
             .unwrap_or_default();
-        let (pad, image_bounds, video, muse_ids) = match arch {
+        let (pad, image_bounds, video, markup) = match arch {
             Arch::Muse => {
                 let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("Muse tokenizer has no {s} token"));
                 let patch = sp("<|patch|>")?;
-                let bounds = (sp("<|image_start|>")?, sp("<|image_end|>")?);
+                let bounds = [Some(sp("<|image_start|>")?), Some(sp("<|image_end|>")?)];
                 let ids = MuseTokens { eom: sp("<|eom|>")?, eot: sp("<|eot|>")?, start: sp("<|start|>")?, message: sp("<|message|>")? };
-                let video = prompt::VideoTokens { pad: sp("<|video|>")?, start: sp("<|vid_start|>")?, separator: sp("<|vid_frame_separator|>")?, end: sp("<|vid_end|>")? };
-                (patch, Some(bounds), Some(video), Some(ids))
+                let video = prompt::VideoTokens { pad: sp("<|video|>")?, around: prompt::Around::Video { start: sp("<|vid_start|>")?, separator: sp("<|vid_frame_separator|>")?, end: sp("<|vid_end|>")? } };
+                (patch, bounds, Some(video), Markup::Muse(ids))
             }
             Arch::Qwen4 => {
                 let pad = g.u64("qwen4exp.ple.image_token_id").unwrap_or(248056) as u32;
-                (pad, None, None, None)
+                let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("Qwen4 tokenizer has no {s} token"));
+                let around = prompt::Around::Pair { start: sp("<|vision_start|>")?, end: sp("<|vision_end|>")? };
+                (pad, [None; 2], Some(prompt::VideoTokens { pad: sp("<|video_pad|>")?, around }), Markup::Qwen4)
+            }
+            Arch::NemoChonk => {
+                let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("NemoChonk tokenizer has no {s} token"));
+                (sp(prompt::IMG)?, [None, Some(sp("[IMG_END]")?)], None, Markup::NemoChonk)
             }
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf");
@@ -216,11 +350,7 @@ impl Model {
             }
             Arch::Qwen4 => {
                 let vision = mmproj.map(engine::qwen4::vision::Vision::load).transpose()?;
-                let load = || match draft {
-                    Some(d) if spec => engine::qwen4::Engine::load_drafting(path, d, ctx, kv),
-                    _ => engine::qwen4::Engine::load_with(path, ctx, spec, kv),
-                };
-                let e = match load() {
+                let e = match engine::qwen4::Engine::load_with(path, ctx, spec, kv) {
                     Err(e) if spec && e.is::<engine::qwen4::NoFit>() => {
                         let fit = e.downcast_ref::<engine::qwen4::NoFit>().map_or(0, |n| n.fit);
                         eprintln!("  note      MTP speculative decoding off: VRAM is short at {ctx} tokens (with it, -c {fit} fits)");
@@ -230,123 +360,13 @@ impl Model {
                 };
                 Engine::Qwen4(e, vision)
             }
+            Arch::NemoChonk => {
+                let vision = mmproj.map(engine::nemochonk::vision::Vision::load).transpose()?;
+                Engine::NemoChonk(engine::nemochonk::Engine::load_with(path, ctx, kv, draft.filter(|_| spec))?, vision)
+            }
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, tok, tpl, muse: muse_ids, eos, pad, image_bounds, video, bos, sampling, spec, dates: Vec::new() })
-    }
-
-    /// Runs a request on Qwen4 (Muse: `start`); `out` gets the events and returns false to stop (the client is gone).
-    pub fn generate(&mut self, g: &Gen, out: &mut dyn FnMut(Ev) -> bool) -> Result<Done> {
-        let t0 = Instant::now();
-        let p = self.read_prompt(g)?;
-        let from = self.place_prompt(&p)?;
-        let prompt::Prompt { ids, thinking, .. } = p;
-        let n = ids.len();
-        let mut c = Counts { prompt: n, cached: from, ..Counts::default() };
-        if from < n - 1 {
-            let mut reading = |read| {
-                let time = t0.elapsed();
-                out(Ev::Progress(Doing::Reading { from, at: from + read, of: n, time }, Counts { read, prompt_ms: time.as_secs_f64() * 1e3, ..c }));
-            };
-            reading(0);
-            self.e.prefill_with(&ids[from..n - 1], &mut reading)?;
-        }
-        self.e.save()?;
-        if self.spec && let Engine::Qwen4(e, _) = &mut self.e {
-            // step does not write the MTP row of the token it runs: the draft block's row for the last prompt
-            // token (it would read stale memory there, which can hang the GPU)
-            e.draft_history(&ids[n - 1..])?;
-        }
-        let logits = self.e.prefill(&ids[n - 1..])?;
-        let mut lookahead = (self.spec && g.sampling.temp <= 0.0).then(|| Lookahead::new(&ids));
-        (c.read, c.prompt_ms) = (n - from, t0.elapsed().as_secs_f64() * 1e3);
-        if !out(Ev::Start { prompt: n, cached: from }) {
-            return Ok(Done { finish: Finish::Gone, n: c });
-        }
-
-        let t1 = Instant::now();
-        c.first = Some(t1);
-        let s = g.sampling;
-        let mut rng = initial_seed(s);
-        let vocab = logits.len();
-        let mut p = Parser::new(thinking, &g.stop, &g.tools, self.muse);
-        let max = g.max_tokens.unwrap_or(usize::MAX);
-        let mut next = vec![sample(&logits, &s, &mut rng)];
-        let profile_decode = std::env::var_os("BANANA_PROFILE").is_some();
-        let mut draft_time = std::time::Duration::ZERO;
-        let mut verify_time = std::time::Duration::ZERO;
-        let mut beat = Instant::now();
-        let finish = 'run: loop {
-            // a tool call is only sent once complete
-            if beat.elapsed().as_millis() >= 250 {
-                let time = t1.elapsed();
-                c.gen_ms = time.as_secs_f64() * 1e3;
-                if !out(Ev::Progress(Doing::Writing { context: n + c.generated, tokens: c.generated, time }, c)) {
-                    break Finish::Gone;
-                }
-                beat = Instant::now();
-            }
-            for &t in &next {
-                c.generated += 1;
-                if self.eos.contains(&t) {
-                    break 'run p.end(out).unwrap_or(Finish::Stop);
-                }
-                match p.push(&self.tok, t, out) {
-                    Some(f) => break 'run f,
-                    None if !p.alive() => break 'run Finish::Gone,
-                    None => {}
-                }
-                if c.generated >= max || self.e.room() == 0 {
-                    p.end(out);
-                    break 'run Finish::Length;
-                }
-            }
-            let x = *next.last().unwrap();
-            next = match (&mut self.e, &mut lookahead) {
-                (engine, _) if !self.spec || engine.room() < 2 => {
-                    vec![sample(engine.verify_view(&[x])?, &s, &mut rng)]
-                }
-                (Engine::Muse(..), _) => unreachable!("Muse generates in `Run`s"),
-                (Engine::Qwen4(e, _), Some(lookup)) => {
-                    let (next, drafted) = lookup.step(e, &next, max - c.generated + 1)?;
-                    c.drafted += drafted;
-                    c.accepted += next.len() - 1;
-                    next
-                }
-                (Engine::Qwen4(e, _), _) => {
-                    let start_draft = profile_decode.then(Instant::now);
-                    e.draft(&next)?;
-                    let proposal = Distribution::from_draft(e.draft_scores(), e.vocab, &s);
-                    let d = proposal.draw(&mut rng);
-                    if let Some(start) = start_draft { draft_time += start.elapsed(); }
-                    let start_verify = profile_decode.then(Instant::now);
-                    let logits = e.verify_view(&[x, d])?;
-                    if let Some(start) = start_verify { verify_time += start.elapsed(); }
-                    let target = Distribution::new(&logits[..vocab], &s);
-                    c.drafted += 1;
-                    let offered = proposal.probability(d);
-                    let wanted = target.probability(d);
-                    let draw = uniform(&mut rng);
-                    if wanted >= offered || draw * offered < wanted {
-                        c.accepted += 1;
-                        vec![d, Distribution::new(&logits[vocab..], &s).draw(&mut rng)]
-                    } else {
-                        e.rewind(1);
-                        vec![target.residual(&proposal).draw(&mut rng)]
-                    }
-                }
-            };
-        };
-        if profile_decode {
-            let (kernels, hits) = match &self.e {
-                Engine::Qwen4(e, _) => (e.profile(false)?, e.cache_hit_rate()),
-                Engine::Muse(..) => (Vec::new(), 0.0), // preserve the profile log format
-            };
-            eprintln!("  decode profile: {}/{} drafts accepted, expert cache {:.1}% hits, draft {:.2} ms and verify {:.2} ms per round, final verify GPU ms {:?}",
-                c.accepted, c.drafted, 100.0 * hits, draft_time.as_secs_f64() * 1000.0 / c.drafted.max(1) as f64,
-                verify_time.as_secs_f64() * 1000.0 / c.drafted.max(1) as f64, &kernels);
-        }
-        c.gen_ms = t1.elapsed().as_secs_f64() * 1e3;
-        Ok(Done { finish, n: c })
+        video::expect(match arch { Arch::Muse => Some(video::Kind::Muse), Arch::Qwen4 => Some(video::Kind::Qwen4), Arch::NemoChonk => None });
+        Ok(Self { name, ctx, e, tok, tpl, markup, eos, system_end, pad, image_bounds, video, bos, sampling, spec, dates: Vec::new(), grammars: Default::default(), seats: sessions, turn: Default::default() })
     }
 }

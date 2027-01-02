@@ -8,7 +8,9 @@
 //                         row 512 + n0 / 2 + c - 32; y = act f16 [.][N / 2] = silu(g) u. With a tile list (`tiles`
 //                         != 0): the expert's blob is table[e], rows are assignments a = token * 8 + slot from
 //                         `list`, A row = a / 8, act row = a; without: W = w, rows are tokens.
-//  mode 2 (expert down):  tile list; W = table[e] + off; A row = act row = a; y f16 [a][ldy].
+//  mode 2 (expert down):  tile list; W = table[e] + off; A row = act row = a; y f16 [a][ldy]. Without a list: mode 0 with y f16.
+//  mode 3 (NemoChonk up): as mode 2, y = relu(16 tanh(y / 16))^2; with a list A row = a / 10.
+//  m = ~0 in both with a list: between them act has a row per assignment in the list's order, not row a.
 // kl != 0: only the first kl of the k columns (split-K: the caller offsets a and w to the split's start).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
@@ -39,7 +41,8 @@ void main() {
     uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, n0 = gl_WorkGroupID.x * 64u;
     uint64_t wb = p.w;
     q4_grid = p.grid;
-    bool listed = p.tiles != 0ul;
+    bool listed = p.tiles != 0ul, packed = listed && p.m == ~0u;
+    uint first = 0u;   // the tile's in the list
     if (!listed) {
         uint m0 = gl_WorkGroupID.y * 256u;
         rows = min(256u, p.m - m0);
@@ -49,6 +52,7 @@ void main() {
         if (gl_WorkGroupID.y >= tl.v[0]) return;
         uint ti = 4u + 4u * gl_WorkGroupID.y, start = tl.v[ti + 1u];
         rows = tl.v[ti + 2u];
+        first = start;
         rowa[tid] = RwU32(p.list).v[start + min(tid, rows - 1u)];
         wb = U64(p.table).v[tl.v[ti]] + p.off;
     }
@@ -58,8 +62,8 @@ void main() {
     uint64_t wrow = wb + uint64_t(wn) * uint64_t(row_bytes(p.k));
     uint64_t arow[4];
     for (uint i = 0u; i < 4u; i++) {
-        uint ra = rowa[br + 64u * i];
-        arow[i] = p.a + uint64_t(listed && p.mode == 1u ? ra >> 3 : ra) * uint64_t(p.k) * 2ul;
+        uint ra = packed && p.mode == 2u ? first + min(br + 64u * i, rows - 1u) : rowa[br + 64u * i];
+        arow[i] = p.a + uint64_t(!listed ? ra : p.mode == 1u ? ra >> 3 : p.mode == 3u ? ra / 10u : ra) * uint64_t(p.k) * 2ul;
     }
     bool act0 = 32u * sg < rows, act1 = 32u * sg + 16u < rows;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[8];
@@ -124,9 +128,11 @@ void main() {
             for (uint x = lane; x < 256u; x += 32u) {
                 uint rr = x >> 4, cc = x & 15u;
                 if (r0 + rr >= rows || n0 + c0 + cc >= p.n) continue;
-                uint at = rowa[r0 + rr] * p.ldy + n0 + c0 + cc;
-                if (p.mode == 2u) H16(p.y).v[at] = float16_t(rne16(result_at(sg, x)));
-                else F32(p.y).v[at] = result_at(sg, x);
+                uint at = (packed && p.mode == 3u ? first + r0 + rr : rowa[r0 + rr]) * p.ldy + n0 + c0 + cc;
+                float v = result_at(sg, x);
+                if (p.mode == 3u) { v = max(16.0 * tanh_s(v / 16.0), 0.0); v *= v; }
+                if (p.mode != 0u) H16(p.y).v[at] = float16_t(rne16(v));
+                else F32(p.y).v[at] = v;
             }
             subgroupBarrier();
         }

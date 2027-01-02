@@ -1,9 +1,11 @@
 #version 460
-// GEMM input for gemm8: int8 [m][k] of f16 a [m][k], and a scale per row and 256 columns, s [k / 256][padrows].
+// GEMM input for gemm8: int8 [m][k] of f16 a [m][k], and a scale per row and 256 columns, s [k / 256][padrows], or [m][k / 256] with
+// ROWS (nc_gemm_i8).
 // Workgroup (256 columns, row) = one wave.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 32) in;
+layout(constant_id = 0) const bool ROWS = false;
 layout(push_constant) uniform P { uint64_t a; uint64_t o; uint64_t s; uint k; uint padrows; } p;
 
 void main() {
@@ -13,7 +15,7 @@ void main() {
     vec4 x = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)), y = vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w));
     vec4 m = max(abs(x), abs(y));
     float mx = max(subgroupMax(max(max(m.x, m.y), max(m.z, m.w))), 1e-18);
-    if (lane == 0u) F32(p.s).v[c * p.padrows + r] = mx / 127.0;
+    if (lane == 0u) F32(p.s).v[ROWS ? r * (p.k / 256u) + c : c * p.padrows + r] = mx / 127.0;
     RwU32(p.o + at).v[0] = packSnorm4x8(x / mx);
     RwU32(p.o + at).v[1] = packSnorm4x8(y / mx);
 }

@@ -1,4 +1,4 @@
-//! The GPU engine: Qwen4 (`qwen4`) and Muse Glimmer (`muse`), with the VRAM expert cache (`cache`) and the
+//! The GPU engine: Qwen4 (`qwen4`), Muse Glimmer (`muse`) and NemoChonk (`nemochonk`), with the VRAM expert cache (`cache`) and the
 //! recording helpers Qwen4 uses.
 
 mod blocks;
@@ -6,6 +6,7 @@ mod cache;
 mod convo;
 mod lin;
 pub mod muse;
+pub mod nemochonk;
 mod pack;
 pub mod qwen4;
 mod vit;
@@ -17,7 +18,8 @@ static ABLATION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None)
 /// Directions of the residual stream for engines loaded from now on to remove (None: none), the same as editing the
 /// weights (abliteration) but without touching the quantized weights. Qwen4: 1 to 4 orthonormal rows of 2048 f32,
 /// projected out of the streams after every write to them. Muse: one row of 6656 f32, projected out of what every
-/// attention and FFN adds to the stream.
+/// attention and FFN adds to the stream. NemoChonk: the same with 3 orthogonal rows of 3072 f32 for each of its 40 layers,
+/// zeros where nothing goes (the length of a row squared is how much of its direction does).
 pub fn set_ablation(rows: Option<Vec<u8>>) {
     *ABLATION.lock().unwrap() = rows;
 }
@@ -45,6 +47,7 @@ fn ty_id(t: model::ggml::GgmlType) -> anyhow::Result<u32> {
         GgmlType::IQ3S => 12,
         GgmlType::IQ1M => 13,
         GgmlType::Q4_1 => 14,
+        GgmlType::MXFP4 => 15,
         GgmlType::IQ4NL => anyhow::bail!("IQ4_NL matrices are not supported on the GPU"),
     })
 }

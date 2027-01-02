@@ -48,14 +48,12 @@ const SINGLE_CHUNK: usize = 15872; // whole GEMM tiles, under IK_RING
 /// The expert usage profile (cache.rs), in ~/.cache/banana
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
-/// [KV_PAGE][2 heads] records of 512 bytes (f16), 272 (q8_0) or 144 (q4r), then the pooled keys (512
+/// [KV_PAGE][2 heads] records of 512 bytes (f16) or 144 (q4r), then the pooled keys (512
 /// bytes per block of 4); with q2r blocks of 4 positions, KV_BLOCK bytes each (q4_kv.glsl).
 const KV_PAGE: usize = 1024;
-/// KV formats (QWEN4_KV): f16, q8_0 (the default: 8 f16 scales, one per 32 values, then 256 int8 per head), or
-/// 4-bit Gaussian levels with an f16 scale per 32 values (q4r), or about 2 bits a value, the newest IK_RING
-/// positions also as q4r (q2r: q4_kv.glsl); all but f16 Hadamard-rotated
+/// KV formats: f16, or 4-bit Gaussian levels with an f16 scale per 32 values (q4r), or about 2 bits a value, the
+/// newest IK_RING positions also as q4r (q2r: q4_kv.glsl); all but f16 Hadamard-rotated. The shaders know them by number.
 const KV_F16: u32 = 0;
-const KV_Q8: u32 = 1;
 const KV_Q4R: u32 = 2;
 const KV_Q2R: u32 = 3;
 const KV_BLOCK: usize = 1128;
@@ -271,6 +269,8 @@ pub struct Engine {
     /// first position the 4-bit KV ring still holds (a multiple of 4; the shaders' params[2])
     kv_hot: usize,
     snap_at: Option<usize>,
+    /// earlier ones, in ordinary memory (`mark`)
+    marks: convo::Snaps,
     /// other conversations, the most recent last
     parked: Vec<park::Parked>,
     /// bytes of one KV page (KV_PAGE positions of every attention layer; the buffer is the cache's)
@@ -311,6 +311,10 @@ pub struct Engine {
     tokens: Vec<u32>,
     /// the last decode's experts, not yet shown to the cache (`observe`)
     routes_seen: Vec<u32>,
+    /// Where the trunk's last step began (after a prompt: its last token): `Scratch::h` has the streams from there on.
+    begun: usize,
+    /// Positions that have their row of the MTP block's KV.
+    mtp_at: usize,
     /// (pos, token): slot 0 of the decode inputs already holds this token's (`draft` prepares the next verify)
     pre: Option<(usize, u32)>,
     pub n_layers: usize,
@@ -344,28 +348,13 @@ impl std::fmt::Display for NoFit {
 impl std::error::Error for NoFit {}
 
 impl Engine {
-    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q8 or q4r), with or
+    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q4r or q2r), with or
     /// without the MTP block (`draft`; without it, plain decoding leaves its experts' and KV's VRAM to the expert
     /// cache, and prefill skips it). QWEN4_LAYERS=n keeps only the first n layers (and no output head: for checking
     /// layer outputs against the CPU reference on small machines); QWEN4_DEBUG=1 (or QWEN4_LAYERS) keeps every
     /// layer's residual of the last token (`layer_res`).
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        Self::load_inner(path, None, max_ctx, mtp, kv)
-    }
-
-    /// `load_with` with MTP, its block taken from the GGUF at `draft`: another quant of the same model, whose
-    /// better-kept block drafts more tokens that verify (drafts change the speed of speculative decoding, never
-    /// what it samples).
-    pub fn load_drafting(path: impl AsRef<Path>, draft: &Path, max_ctx: usize, kv: &str) -> Result<Self> {
-        Self::load_inner(path, Some(draft), max_ctx, true, kv)
-    }
-
-    fn load_inner(path: impl AsRef<Path>, draft: Option<&Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        let mut w = Weights::load(path)?;
-        if let Some(d) = draft {
-            w.mtp = Weights::load(d)?.mtp;
-            ensure!(w.mtp.is_some(), "{}: no MTP block", d.display());
-        }
+        let w = Weights::load(path)?;
         let cfg = &w.cfg;
         ensure!(cfg.n_embd == D && cfg.hc == HC && cfg.kpool == 4 && cfg.idx_heads == 4 && cfg.idx_dim == 128, "unexpected model shape");
         ensure!(cfg.n_head == 16 && cfg.n_head_kv == 2 && cfg.head_dim == 256 && cfg.n_rot == 64, "unexpected attention shape");
@@ -378,10 +367,9 @@ impl Engine {
         let ctx = Arc::new(Context::new(false)?);
         let kvf = match kv {
             "f16" => KV_F16,
-            "q8" => KV_Q8,
             "q4r" => KV_Q4R,
             "q2r" => KV_Q2R,
-            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q2r"),
+            v => anyhow::bail!("KV format {v}: f16, q4r or q2r"),
         };
         let pipes = pipelines(&ctx, kvf)?;
 
@@ -632,11 +620,14 @@ impl Engine {
         }
         let ple_ring = sb + ple_ring;
 
-        // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (QWEN4_KV format) and
-        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 with f16 and q8), or q2r blocks; the pages past the context in use
+        // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (in the KV format) and
+        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 with f16), or q2r blocks; the pages past the context in use
         // lend their VRAM to the expert cache. Never cleared: every position is written before it is read.
-        let rec = [512, 272, 144, 0][kvf as usize];
-        let key_bytes = [512, 512, 256, KV_BLOCK][kvf as usize];
+        let (rec, key_bytes) = match kvf {
+            KV_F16 => (512, 512),
+            KV_Q4R => (144, 256),
+            _ => (0, KV_BLOCK),
+        };
         let kv_layer = KV_PAGE * 4 * rec + KV_PAGE / 4 * key_bytes;
         let n_attn = layers.iter().filter(|l| matches!(l.mix, MixA::Attn { .. })).count();
         let kv_page = (n_attn * kv_layer).next_multiple_of(4096) as u64;
@@ -922,6 +913,7 @@ impl Engine {
             snap_keys,
             kv_hot: 0,
             snap_at: None,
+            marks: Vec::new(),
             parked: Vec::new(),
             kv_page,
             io,
@@ -952,6 +944,8 @@ impl Engine {
             pos: 0,
             tokens: Vec::new(),
             routes_seen: Vec::new(),
+            begun: 0,
+            mtp_at: 0,
             pre: None,
             ple_cache: w.ple_table.as_ref().and_then(|t| PleCache::new(&w.gguf, t)),
             dvocab,
@@ -976,13 +970,14 @@ impl Engine {
         c.fill(&self.state, 0, self.state.size, 0);
         c.end()?;
         c.submit_wait()?;
-        self.pos = 0;
+        (self.pos, self.begun, self.mtp_at) = (0, 0, 0);
         self.kv_hot = 0;
         self.last_nt = 1;
         self.from = 0;
         self.tokens.clear();
         self.imgs.clear();
         self.snap_at = None;
+        self.marks.clear();
         self.routes_seen.clear();
         self.pre = None;
         if let Some(d) = &mut self.dvocab {
@@ -1000,6 +995,7 @@ impl Engine {
     /// it; KV and pooled keys need no copy: positions are written before they are read).
     pub fn save(&mut self) -> Result<()> {
         self.settle()?;
+        self.catch_up()?;
         self.state_copy(self.pos, true)?;
         self.snap_at = Some(self.pos);
         Ok(())
@@ -1014,13 +1010,15 @@ impl Engine {
     pub fn restore(&mut self) -> Result<()> {
         let at = self.snap_at.ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
         self.state_copy(at, false)?;
-        self.pos = at;
+        (self.pos, self.begun, self.mtp_at) = (at, at.saturating_sub(1), at);
         // the ring may have moved on: older positions are read from their 2-bit blocks
         self.kv_hot = self.kv_hot.min(at.saturating_sub(NT - 1) & !3);
         self.from = 0;
         self.pre = None;
+        self.dvocab.iter_mut().for_each(|d| d.back(at));
         self.tokens.truncate(at);
         self.imgs.retain(|i| i.start < at);
+        self.marks.retain(|m| m.0 <= at);
         Ok(())
     }
 
@@ -1089,6 +1087,10 @@ impl Engine {
     pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(start >= self.pos, "bad image placement");
         convo::add_image(&mut self.imgs, D, (key, start, nx, ny), emb)
+    }
+
+    pub fn has_image(&self, start: usize) -> bool {
+        self.imgs.iter().any(|im| im.start == start)
     }
 
     /// The RoPE position (time, height, width) of slot s.
@@ -1190,6 +1192,11 @@ impl Engine {
         let nt = toks.len();
         ensure!((1..=NT).contains(&nt), "1 to {NT} tokens per step");
         ensure!(self.pos + nt <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        if self.has_mtp() && self.mtp_at <= self.pos {
+            // without a draft: its rows must have no gap (stale memory there can hang the GPU)
+            self.catch_up()?;
+            self.draft_history(&toks[..1])?;
+        }
         self.observe()?;
         self.cache.set_kv(self.kv_bytes(self.pos + nt + 1))?; // + 1: the MTP row a draft may add
         let pre = self.upload(toks);
@@ -1211,6 +1218,7 @@ impl Engine {
         served?;
         self.from = 0;
         self.last_nt = nt;
+        self.begun = self.pos;
         self.pos += nt;
         self.routes_seen = self.routes.read(0, 8 * self.n_layers * nt);
         Ok(nt)
@@ -1225,6 +1233,7 @@ impl Engine {
         }
         assert!(n < self.last_nt && self.from == 0, "rewind only within the last verify");
         self.pos -= n;
+        self.mtp_at = self.mtp_at.min(self.pos);
         self.tokens.truncate(self.pos);
         self.from = (self.last_nt - n) as u32;
     }
@@ -1269,17 +1278,43 @@ impl Engine {
         self.update_draft(toks, false)
     }
 
-    fn update_draft(&mut self, toks: &[u32], output: bool) -> Result<()> {
+    /// The MTP block's inputs for `toks` from position `at` on.
+    fn upload_draft(&mut self, toks: &[u32], at: usize) -> Result<()> {
         let nt = toks.len();
         ensure!(self.has_mtp() && (1..=NT).contains(&nt), "no MTP block, or not 1 to {NT} rows");
         let hot = self.hot(self.pos + 1);
-        self.io.write(128, &[(self.pos + 1 - nt) as u32, 0, hot]);
-        self.put_rpos(self.pos + 1 - nt, nt);
+        self.io.write(128, &[at as u32, 0, hot]);
+        self.put_rpos(at, nt);
         let mut x = vec![0f32; D * nt];
         for (x, &t) in x.chunks_exact_mut(D).zip(toks) {
             row(&self.w.tok_embd, t as usize, x);
         }
         self.io.write(256 + 8 * D * NT, &x);
+        Ok(())
+    }
+
+    /// Gives the MTP block the rows it lacks, those of accepted drafts, so that the next draft is of one token again.
+    fn catch_up(&mut self) -> Result<()> {
+        let at = self.begun + 1;
+        if !self.has_mtp() || at >= self.pos {
+            return Ok(());
+        }
+        let rows = self.tokens[at..self.pos].to_vec();
+        self.upload_draft(&rows, at)?;
+        self.mrows[rows.len() - 1].submit()?;
+        self.mrows[rows.len() - 1].wait()?;
+        let (c, h, row) = (Cmd::new(&self.ctx)?, self.g.s.h - self.state.addr, (HC * D * 4) as u64);
+        c.begin(false)?;
+        c.copy(&self.state, h + rows.len() as u64 * row, &self.state, h, row).host_barrier().end()?;
+        c.submit_wait()?;
+        (self.begun, self.mtp_at) = (self.pos - 1, self.pos);
+        Ok(())
+    }
+
+    fn update_draft(&mut self, toks: &[u32], output: bool) -> Result<()> {
+        let nt = toks.len();
+        self.upload_draft(toks, self.pos + 1 - nt)?;
+        self.mtp_at = self.pos + 1;
         let cmd = if output { &self.mcmds[nt - 1] } else { &self.mrows[nt - 1] };
         cmd.submit()?;
         // while the GPU drafts (the MTP block reads its own experts and inputs): the next verify's first token
@@ -1339,19 +1374,21 @@ impl Engine {
     /// QWEN4_LAYERS). The chunk scratch is borrowed from the expert cache (or allocated if the cache is too small)
     /// and the cache refilled after.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_with(tokens, &mut |_| {})
+        self.prefill_with(tokens, &mut |_| true)
     }
 
-    /// `prefill`, calling `progress` with the tokens done after each chunk.
-    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
+    /// `prefill`, calling `progress` with the tokens done after each chunk; false stops there, without logits.
+    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
         ensure!(tokens.len() <= self.max_ctx - self.tokens.len(), "context full ({} tokens)", self.max_ctx);
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
         if tokens.len() == 1 {
-            return self.step(tokens[0]);
+            let logits = self.step(tokens[0])?;
+            return Ok(if progress(1) { logits } else { Vec::new() });
         }
         self.settle()?;
+        self.catch_up()?;
         self.observe()?;
         self.pre = None;
         let top = self.g.cfg.idx_top_k / self.g.cfg.kpool;
@@ -1386,7 +1423,10 @@ impl Engine {
             done += chunk.len();
             if chunk.len() == 1 {
                 logits = self.step(chunk[0])?;
-                progress(done);
+                if !progress(done) {
+                    logits.clear();
+                    break;
+                }
                 continue;
             }
             let pos0 = self.tokens.len();
@@ -1451,8 +1491,15 @@ impl Engine {
                 );
             }
             self.pos += chunk.len();
+            (self.begun, self.mtp_at) = (self.pos - 1, self.pos);
             logits = self.read_logits(0);
-            progress(done);
+            if done < tokens.len() && convo::snap_due(self.pos, chunk.len()) {
+                self.mark()?;
+            }
+            if !progress(done) {
+                logits.clear();
+                break;
+            }
         }
         if borrowed {
             self.cache.give_back(self.kv_bytes(self.pos + NT + 1))?;
@@ -1651,7 +1698,7 @@ struct Graph {
     max_ctx: usize,
     /// KV page stride (KV_PAGE positions of every attention layer) in 4 KiB units
     pg: u32,
-    /// KV format (KV_F16, KV_Q8, KV_Q4R, KV_Q2R)
+    /// KV format (KV_F16, KV_Q4R, KV_Q2R)
     kvf: u32,
     /// with cold experts: the predicate every decode dispatch is conditional on (`cold.rs`)
     skip: Option<Arc<Buffer>>,
@@ -1821,7 +1868,7 @@ impl Graph {
     /// q2r: writes the 2-bit blocks that the n tokens at `params`' position complete in layer `l`. No barrier after.
     fn cold_kv(&self, r: &Rec<'_, Pipes>, l: &LayerA, params: u64, n: usize) {
         if let (KV_Q2R, MixA::Attn { kc, vc, .. }) = (self.kvf, &l.mix) {
-            let push = Push::new().u64(*kc).u64(*vc).u64(params).u32(self.pg).u32(n as u32);
+            let push = Push::new().u64(*kc).u64(*vc).u64(params).u32(self.pg).u32(n as u32).u32(IK_RING as u32 - 1);
             r.go("cold_kv", &r.p.cold_kv, [4, (n as u32 + 2) / 4 + 1, 1], push, false);
         }
     }
@@ -2232,24 +2279,24 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32], i8: bool) -> Result
 
 /// The draft's output head over the tokens the context has seen (CLOCK eviction), starting from the lowest ids
 /// (the most common BPE pieces): 1/8 of the full head's bytes. Drafts only steer speculation: speed, not output.
-struct DraftVocab {
-    buf: Buffer,
-    row: usize,
+pub(crate) struct DraftVocab {
+    pub buf: Buffer,
+    pub row: usize,
     ty: GgmlType,
     k: usize,
     /// slot -> token, token -> slot (u32::MAX: absent), the CLOCK reference bits and hand
-    token: Vec<u32>,
+    pub token: Vec<u32>,
     slot: Vec<u32>,
     used: Vec<bool>,
     hand: usize,
-    /// history tokens already added
-    seen: usize,
+    /// history tokens already added (0 for another history)
+    pub seen: usize,
 }
 
 const DRAFT_VOCAB: usize = 32768;
 
 impl DraftVocab {
-    fn new(ctx: &Arc<Context>, out: &Tensor) -> Result<Self> {
+    pub fn new(ctx: &Arc<Context>, out: &Tensor) -> Result<Self> {
         let n = DRAFT_VOCAB.min(out.rows());
         let row = gpu_row_bytes(out.ty, out.cols());
         let buf = Buffer::new(ctx, (n * row) as u64, Mem::Rebar)?;
@@ -2263,16 +2310,31 @@ impl DraftVocab {
         Ok(Self { buf, row, ty: out.ty, k: out.cols(), token: (0..n as u32).collect(), slot, used: vec![false; n], hand: 0, seen: 0 })
     }
 
-    fn lin(&self) -> Lin {
+    pub fn lin(&self) -> Lin {
         Lin::gguf(self.ty, self.buf.addr, self.token.len(), self.k)
+    }
+
+    /// The history was cut to `n` tokens: what follows them is new.
+    pub fn back(&mut self, n: usize) {
+        self.seen = self.seen.min(n);
     }
 
     /// Adds the history's new tokens and `toks`.
     fn sync(&mut self, history: &[u32], toks: &[u32], out: &Tensor) {
+        let mut b = Vec::with_capacity(self.row);
+        for (h, t) in self.take(history, toks) {
+            b.clear();
+            gpu_rows(out, t as usize, 1, &mut b);
+            self.buf.write(h * self.row, &b);
+        }
+    }
+
+    /// `sync`, but for the rows: which slots now need those of which tokens, in order (a slot can come twice).
+    pub fn take(&mut self, history: &[u32], toks: &[u32]) -> Vec<(usize, u32)> {
         self.seen = self.seen.min(history.len());
         let new: Vec<u32> = history[self.seen..].iter().chain(toks).copied().collect();
         self.seen = history.len();
-        let mut b = Vec::with_capacity(self.row);
+        let mut rows = Vec::new();
         for t in new {
             let s = self.slot[t as usize];
             if s != u32::MAX {
@@ -2287,9 +2349,8 @@ impl DraftVocab {
             self.slot[self.token[h] as usize] = u32::MAX;
             (self.token[h], self.slot[t as usize], self.used[h]) = (t, h as u32, true);
             self.hand = (h + 1) % self.token.len();
-            b.clear();
-            gpu_rows(out, t as usize, 1, &mut b);
-            self.buf.write(h * self.row, &b);
+            rows.push((h, t));
         }
+        rows
     }
 }

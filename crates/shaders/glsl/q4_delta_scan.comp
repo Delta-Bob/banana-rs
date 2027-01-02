@@ -3,62 +3,71 @@
 // lanes own a column's x/y/z/w components across the same 32 rows as the scalar
 // kernel. Preserve the original per-component accumulation and final x+y+z+w
 // order. Each lane keeps 32 state values instead of 128.
+// NemoChonk: R updates per token (dq [t] = [q | k (R) | v (R) | beta (R) | decay]), the decay before the first, the
+// output from after the last; V columns per head. It starts from the state at `from`, and leaves those before the
+// last tokens at `mid`: [0] without the last, [1] without the last two.
 #extension GL_GOOGLE_include_directive : require
-#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_quad : require
 #include "common.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant) uniform P { uint64_t dq; uint64_t state; uint64_t o; uint tn; } p;
-const uint NB = 8u;
-shared float qk[NB][256];   // q[128], k[128] per token
+layout(push_constant) uniform P { uint64_t dq; uint64_t state; uint64_t o; uint tn; uint64_t from; uint64_t mid; } p;
+layout(constant_id = 8) const uint H = 32u;    // heads
+layout(constant_id = 9) const uint KH = 16u;   // q and k heads
+layout(constant_id = 10) const uint V = 128u;
+layout(constant_id = 11) const uint R = 1u;
+const uint NB = 8u, QK = 32u * (1u + R);       // vec4 of q and k per token
+const uint K0 = KH * 128u, V0 = K0 * (1u + R), B0 = V0 + R * H * V, ROW = B0 + (R + 1u) * H;
+shared float qk[NB][4u * QK];   // q[128], k[R][128] per token
 
-float sum4(float x, uint base) {
-    float a = subgroupShuffle(x, base), b = subgroupShuffle(x, base + 1u);
-    float c = subgroupShuffle(x, base + 2u), d = subgroupShuffle(x, base + 3u);
-    return a + b + c + d;
-}
+float sum4(float x) { return subgroupQuadBroadcast(x, 0u) + subgroupQuadBroadcast(x, 1u) + subgroupQuadBroadcast(x, 2u) + subgroupQuadBroadcast(x, 3u); }
 
 void main() {
     uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
-    uint h = gl_WorkGroupID.x / 4u, kh = h & 15u, c = lane & 3u;
-    uint j = (gl_WorkGroupID.x & 3u) * 32u + gl_SubgroupID * 8u + (lane >> 2);
-    F32 st = F32(p.state + uint64_t(h) * 65536ul), dq = F32(p.dq);
+    uint h = gl_WorkGroupID.x / (V / 32u), kh = h % KH, c = lane & 3u;
+    uint j = (gl_WorkGroupID.x % (V / 32u)) * 32u + gl_SubgroupID * 8u + (lane >> 2);
+    F32 st = F32(p.state + uint64_t(h) * uint64_t(512u * V)), dq = F32(p.dq);
     float s[32];
-    [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = st.v[(4u * i + c) * 128u + j];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) s[i] = (R == 1u ? st : F32(p.from + uint64_t(h) * uint64_t(512u * V))).v[(4u * i + c) * V + j];
     for (uint t0 = 0u; t0 < p.tn; t0 += NB) {
         uint nb = min(NB, p.tn - t0);
         barrier();
-        for (uint x = tid; x < nb * 64u; x += gl_WorkGroupSize.x) {
-            uint tt = x >> 6, idx = x & 63u;
-            vec4 v = V4(p.dq + uint64_t((t0 + tt) * 8256u + (idx < 32u ? kh * 128u : 2048u + kh * 128u - 128u)) * 4ul).v[idx];
+        for (uint x = tid; x < nb * QK; x += gl_WorkGroupSize.x) {
+            uint tt = x / QK, idx = x % QK, r = idx / 32u;
+            vec4 v = V4(p.dq + uint64_t((t0 + tt) * ROW + r * K0 + kh * 128u - r * 128u) * 4ul).v[idx];
             [[unroll]] for (uint i = 0u; i < 4u; i++) qk[tt][4u * idx + i] = v[i];
         }
         // (all loads of the block at once: one wait for memory, not one per token)
-        float vs[NB], betas[NB], decays[NB];
+        float vs[NB * R], betas[NB * R], decays[NB];
         [[unroll]] for (uint tt = 0u; tt < NB; tt++) {
-            uint row = min(t0 + tt, p.tn - 1u) * 8256u;
-            vs[tt] = dq.v[row + 4096u + h * 128u + j]; betas[tt] = dq.v[row + 8192u + h]; decays[tt] = dq.v[row + 8224u + h];
+            uint row = min(t0 + tt, p.tn - 1u) * ROW;
+            [[unroll]] for (uint r = 0u; r < R; r++) { vs[tt * R + r] = dq.v[row + V0 + (r * H + h) * V + j]; betas[tt * R + r] = dq.v[row + B0 + r * H + h]; }
+            decays[tt] = dq.v[row + B0 + R * H + h];
         }
         barrier();
         [[unroll]] for (uint tt = 0u; tt < NB; tt++) {
             if (tt >= nb) break;
             uint t = t0 + tt;
-            float v = vs[tt], beta = betas[tt], decay = decays[tt];
-            float sk = 0.0;
-            [[unroll]] for (uint i = 0u; i < 32u; i++) {
-                float k = qk[tt][128u + 4u * i + c];
-                s[i] *= decay;
-                sk += s[i] * k;
+            float decay = decays[tt], o = 0.0;
+            uint drop = p.tn - t;
+            if (R > 1u && drop <= 2u && t > 0u)
+                [[unroll]] for (uint i = 0u; i < 32u; i++) F32(p.mid + uint64_t((drop - 1u) * H + h) * uint64_t(512u * V)).v[(4u * i + c) * V + j] = s[i];
+            [[unroll]] for (uint r = 0u; r < R; r++) {
+                float v = vs[tt * R + r], beta = betas[tt * R + r], sk = 0.0;
+                [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                    float k = qk[tt][128u * (r + 1u) + 4u * i + c];
+                    if (r == 0u) s[i] *= decay;
+                    sk += s[i] * k;
+                }
+                float delta = (v - sum4(sk)) * beta;
+                [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                    float k = qk[tt][128u * (r + 1u) + 4u * i + c], q = qk[tt][4u * i + c];
+                    s[i] += k * delta;
+                    if (r + 1u == R) o += s[i] * q;
+                }
             }
-            float delta = (v - sum4(sk, lane & ~3u)) * beta;
-            float o = 0.0;
-            [[unroll]] for (uint i = 0u; i < 32u; i++) {
-                float k = qk[tt][128u + 4u * i + c], q = qk[tt][4u * i + c];
-                s[i] += k * delta;
-                o += s[i] * q;
-            }
-            float result = sum4(o, lane & ~3u) * inversesqrt(128.0);
-            if (c == 0u) F32(p.o).v[t * 4096u + h * 128u + j] = result;
+            float result = sum4(o) * inversesqrt(128.0);
+            if (c == 0u) F32(p.o).v[(t * H + h) * V + j] = result;
         }
     }
-    [[unroll]] for (uint i = 0u; i < 32u; i++) st.v[(4u * i + c) * 128u + j] = s[i];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) st.v[(4u * i + c) * V + j] = s[i];
 }

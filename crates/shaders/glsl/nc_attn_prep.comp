@@ -1,0 +1,41 @@
+#version 460
+// NemoChonk attention inputs for token t (workgroup y) at pos = params[0] + t, from proj [t][4740] = [q 16 x 256 | k 256 | v 256 |
+// index key 128 | index head weights 4]. No RoPE, no q or k norm.
+//  workgroups 0..15: q head / 16 -> qr [t][16][256]
+//  16, 17:           the K and V rows (one head for all of q) -> the cache
+//  18:               the index key: layer norm * w + bias (kn = [w 128 | bias 128]) -> the cache
+// The cache has pages of 256 positions, pg x 4 KiB apart: [index keys f16 [256][128] | K [256][rec] | V [256][rec]], rec =
+// 512 bytes (kvf 0: f16) or 144 (kvf 2: 4 bits, rotated as in q4_attn_prep). kvf 3 (q2r): [index keys, 4 bits [256][18 words] |
+// blocks of 4 positions [64][K, V][KV_COLD words]], which q4_cold makes of the 4-bit records [pos & mask][K, V] in `hot`.
+#extension GL_GOOGLE_include_directive : require
+#define WG_REDUCE
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t proj; uint64_t kn; uint64_t qr; uint64_t kv; uint64_t params; float eps; uint pg; uint kvf; uint mask; uint64_t hot; } p;
+#include "kv_put.glsl"
+
+void main() {
+    uint t = gl_LocalInvocationID.x, g = gl_WorkGroupID.x, tok = gl_WorkGroupID.y, pos = RwU32(p.params).v[0] + tok;
+    F32 pr = F32(p.proj + uint64_t(tok * 4740u) * 4ul);
+    uint64_t page = p.kv + uint64_t(pos >> 8) * (uint64_t(p.pg) << 12);
+    if (g < 18u) {
+        xs[t] = pr.v[g * 256u + t];
+        barrier();
+        if (p.kvf != 0u) fwht(t);
+        if (g < 16u) { F32(p.qr).v[(tok * 16u + g) * 256u + t] = xs[t] * 0.0625; return; }
+        uint rec = p.kvf == 0u ? 128u : 36u, bs = p.kvf >= 2u ? 32u : 16u;   // words; the block size not constant (see q4_attn_prep)
+        bool ring = p.kvf == 3u;
+        RwU32 r = RwU32(ring ? p.hot : page + 65536ul + uint64_t((g - 16u) * 256u * rec) * 4ul);
+        if (p.kvf != 0u) q4_put(r, ring ? ((pos & p.mask) * 2u + g - 16u) * rec : (pos & 255u) * rec, t, bs, 256u);
+        else if (t < 128u) r.v[(pos & 255u) * rec + t] = pack16(xs[2u * t], xs[2u * t + 1u]);
+    } else {
+        float x = t < 128u ? pr.v[4608u + t] : 0.0;
+        float m = wg_sum(x) / 128.0;
+        x = t < 128u ? x - m : 0.0;
+        x *= inversesqrt(wg_sum(x * x) / 128.0 + p.eps);
+        if (t < 128u) xs[t] = x * F32(p.kn).v[t] + F32(p.kn).v[128u + t];
+        barrier();
+        if (p.kvf == 3u) q4_put(RwU32(page), (pos & 255u) * 18u, t, 32u, 128u);
+        else if (t < 64u) RwU32(page).v[(pos & 255u) * 64u + t] = pack16(xs[2u * t], xs[2u * t + 1u]);
+    }
+}

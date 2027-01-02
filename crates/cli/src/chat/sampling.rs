@@ -3,7 +3,7 @@
 /// candidates kept for sampling when top_k is 0 (llama.cpp keeps all; the rest have no mass that matters)
 const MAX_CANDIDATES: usize = 1000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Sampling {
     pub temp: f32,
     pub top_k: usize,
@@ -15,21 +15,17 @@ pub struct Sampling {
 impl Sampling {
     /// How many of `n` tokens stay candidates.
     fn kept(&self, n: usize) -> usize {
-        if self.top_k == 0 { MAX_CANDIDATES } else { self.top_k.min(MAX_CANDIDATES) }.min(n)
+        match self.top_k {
+            _ if self.temp <= 0.0 => 1, // the best
+            0 => MAX_CANDIDATES,
+            k => k.min(MAX_CANDIDATES),
+        }.min(n)
     }
 }
 
 pub(super) fn initial_seed(sampling: Sampling) -> u64 {
     sampling.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)) | 1
-}
-
-/// llama.cpp's default chain for the samplers we take: top-k, top-p, min-p, then temperature.
-pub(super) fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
-    if s.temp <= 0.0 {
-        return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-    }
-    Distribution::new(l, s).draw(rng)
 }
 
 /// Dice thrown before the logits are known: Gumbel noise of its own for each token of the `i`th place in a text. The token of
@@ -144,7 +140,7 @@ fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
 }
 
 /// The `k` largest logits, best first.
-fn candidates(l: &[f32], k: usize) -> Vec<u32> {
+pub(super) fn candidates(l: &[f32], k: usize) -> Vec<u32> {
     if k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) }
 }
 
@@ -159,6 +155,11 @@ impl Distribution {
         Self::from_ranked(l, s, &candidates(l, s.kept(l.len())), |i| i)
     }
 
+    /// Sure of `token`.
+    pub(super) fn only(token: u32) -> Self {
+        Self { tokens: vec![token], weights: vec![1.0], total: 1.0 }
+    }
+
     /// A drafter can return scores for the full vocabulary or a subset with explicit token IDs.
     pub(super) fn from_draft((scores, ids): (Vec<f32>, Option<&[u32]>), vocab: usize, s: &Sampling) -> Self {
         match ids {
@@ -168,7 +169,7 @@ impl Distribution {
     }
 
     fn with_draft_ids(scores: &[f32], tokens: &[u32], vocab: usize, s: &Sampling) -> Self {
-        let k = s.top_k;
+        let k = if s.temp <= 0.0 { 1 } else { s.top_k };
         // If there are ties or any omitted (-inf) entry could win, let the original selector see the
         // full vocabulary in its original order. This also handles other top-k settings unchanged.
         if (1..=64).contains(&k) && k <= scores.len()
@@ -185,6 +186,11 @@ impl Distribution {
     }
 
     fn from_ranked(l: &[f32], s: &Sampling, ix: &[u32], token: impl Fn(u32) -> u32) -> Self {
+        if s.temp <= 0.0 {
+            return Self::only(token(ix[0]));
+        }
+        // (what cannot be is no candidate)
+        let ix = &ix[..ix.iter().take_while(|&&i| l[i as usize] > f32::NEG_INFINITY).count().max(1)];
         let m = l[ix[0] as usize];
         let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();
         let z: f32 = p.iter().sum();
@@ -245,7 +251,22 @@ pub(super) fn uniform(rng: &mut u64) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Distribution, heap_candidates, select_candidates};
+    use super::{Distribution, Sampling, heap_candidates, select_candidates};
+
+    #[test]
+    fn temperature_zero_is_the_best_token() {
+        let s = Sampling { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.005, seed: None };
+        let target = Distribution::new(&[0.5, 3.0, 2.9, -1.0], &s);
+        let right = Distribution::from_draft((vec![1.0, 4.0], Some(&[3, 1])), 4, &s);
+        let wrong = Distribution::from_draft((vec![1.0, 4.0], Some(&[3, 2])), 4, &s);
+        let mut rng = 1;
+        for _ in 0..100 {
+            assert_eq!((target.draw(&mut rng), right.draw(&mut rng), wrong.draw(&mut rng)), (1, 1, 2));
+            assert_eq!(target.residual(&wrong).draw(&mut rng), 1);
+        }
+        assert_eq!((target.probability(1), target.probability(2)), (1.0, 0.0));
+    }
+
     #[test]
     fn speculative_acceptance_and_residual_recover_target_mass() {
         let target = Distribution { tokens: vec![5, 9, 12], weights: vec![3.0, 3.0, 2.0], total: 8.0 };
@@ -266,7 +287,7 @@ mod tests {
             let s = super::Sampling { temp, top_k, top_p: 0.95, min_p: 0.0, seed: None };
             for i in 0..200 {
                 let dice = |t| super::dice(rng, i, t);
-                let want = if temp > 0.0 { Distribution::new(&capped, &s).pick(dice) } else { super::sample(&capped, &s, &mut 1) };
+                let want = if temp > 0.0 { Distribution::new(&capped, &s).pick(dice) } else { super::candidates(&capped, 1)[0] };
                 assert_eq!(want, super::sample_capped(&raw, cap, &s, dice));
             }
         }

@@ -147,16 +147,38 @@ impl Gguf {
     /// weight that would push the PLE table and other files out of the page cache. Read-only file pages, so a
     /// later read just faults them back in.
     pub fn release_except(&self, keep: &[&[u8]]) {
-        let page = 4096;
         for t in self.tensors.values() {
             if keep.iter().any(|k| std::ptr::eq(k.as_ptr(), t.data.as_ptr())) {
                 continue;
             }
-            let start = t.data.as_ptr() as usize / page * page;
-            let len = t.data.as_ptr() as usize + t.data.len() - start;
-            // SAFETY: an advice on pages of a live read-only mapping; it changes no contents
-            unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_PAGEOUT) };
+            Self::release(t.data);
         }
+    }
+
+    /// Has Linux read `data` (a view into a mapped file), and that alone: around a page fault it reads megabytes, which in a
+    /// random order is most of the work and pushes out what is still to be used. Returns at once.
+    pub fn will_need(data: &[u8]) {
+        let start = data.as_ptr() as usize / 4096 * 4096;
+        let len = data.as_ptr() as usize + data.len() - start;
+        // SAFETY: an advice on pages of a live read-only mapping
+        unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_WILLNEED) };
+    }
+
+    /// Reads `data` (a view into a mapped file) into RAM and maps it; whether that worked.
+    pub fn populate(data: &[u8]) -> bool {
+        Self::will_need(data);
+        let start = data.as_ptr() as usize / 4096 * 4096;
+        let len = data.as_ptr() as usize + data.len() - start;
+        // SAFETY: only faults pages of a live read-only mapping in
+        unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_POPULATE_READ) == 0 }
+    }
+
+    /// Evicts the pages of `data` (a view into a mapped file) from RAM.
+    pub fn release(data: &[u8]) {
+        let start = data.as_ptr() as usize / 4096 * 4096;
+        let len = data.as_ptr() as usize + data.len() - start;
+        // SAFETY: an advice on pages of a live read-only mapping; it changes no contents
+        unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_PAGEOUT) };
     }
 
     /// Opens a GGUF file; for a split model (`-00001-of-0000N.gguf`) every part is opened and merged.

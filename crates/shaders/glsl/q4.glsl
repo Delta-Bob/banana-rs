@@ -11,11 +11,13 @@ layout(constant_id = 0) const uint TY = 0u;
 const uint T_F32 = 0u, T_F16 = 1u, T_BF16 = 2u, T_Q8_0 = 3u, T_Q4K = 4u, T_Q5K = 5u, T_Q6K = 6u, T_IQ4XS = 7u;
 // codebook types (experts only): blocks of 256 as stored, only 2-byte aligned
 const uint T_IQ2XXS = 8u, T_IQ2XS = 9u, T_IQ2S = 10u, T_IQ3XXS = 11u, T_IQ3S = 12u, T_IQ1M = 13u, T_Q4_1 = 14u;
-const uint BLK_BYTES[15] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 112u, 56u, 20u);
-const uint BLK_LEN[15] = uint[](1u, 1u, 1u, 32u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 32u);
+const uint T_MXFP4 = 15u;   // laid out as IQ4_XS: 8 exponent bytes, then the codes (`lin.rs` mxfp4)
+const uint BLK_BYTES[16] = uint[](4u, 2u, 2u, 34u, 144u, 176u, 216u, 136u, 66u, 74u, 82u, 98u, 112u, 56u, 20u, 136u);
+const uint BLK_LEN[16] = uint[](1u, 1u, 1u, 32u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 256u, 32u, 256u);
 // the IQ4_NL values -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113, as signed bytes 4 to a word (an
 // array indexed at run time would live in slow scratch memory)
 float iq4nl(uint q) {
+    if (TY == T_MXFP4) { float v = float((0xC8643210u >> (4u * (q & 7u))) & 15u); return q > 7u ? -v : v; }
     uint w = q < 4u ? 0xBFAD9881u : q < 8u ? 0xF6EADDCFu : q < 12u ? 0x26190D01u : 0x71594535u;
     return float(int(w << (24u - 8u * (q & 3u))) >> 24);
 }
@@ -28,6 +30,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RoV
 
 #define XP(i) ((i) + 4u * ((i) >> 6u))
 uint byte_of(uint w, uint i) { return (w >> (8u * i)) & 255u; }
+float mx_scale(uint e) { return e < 2u ? 0.0 : uintBitsToFloat((e - 1u) << 23); }   // 2^(e - 128): the levels are doubled
 float lo16(uint w) { return unpackHalf2x16(w).x; }
 float hi16(uint w) { return unpackHalf2x16(w).y; }
 
@@ -176,7 +179,7 @@ vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, i
 // IQ4_XS values as floats in shared memory (a lookup, no select chain or conversion per weight): the includer
 // calls q4_init before its first barrier
 shared float iq4s[16];
-void q4_init(uint tid) { if (TY == T_IQ4XS && tid < 16u) iq4s[tid] = iq4nl(tid); }
+void q4_init(uint tid) { if ((TY == T_IQ4XS || TY == T_MXFP4) && tid < 16u) iq4s[tid] = iq4nl(tid); }
 // acc[u] += the dot of task `t` of the row at `row` with XS(x0 + u xst + 64 t ...) for the first nt (<= NTD)
 // activation vectors: the weights are decoded once for all of them, and each vector's sum is formed in the same
 // order whatever nt. XS must be defined by the includer.
@@ -329,7 +332,7 @@ void dotn(uint64_t row, uint t, uint x0, uint xst, uint nt, inout float acc[NTD]
             }
         }
         [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += a6[u] * d;
-    } else if (TY == T_IQ4XS) {
+    } else if (TY == T_IQ4XS || TY == T_MXFP4) {
         // 136-byte block (8-byte aligned): d, scales_h | scales_l | qs; task j's 32 quant bytes at 8 + 32 j
         uint j = t & 3u;
         RoV2 b2 = RoV2(row + uint64_t((t >> 2u) * 136u));
@@ -352,7 +355,7 @@ void dotn(uint64_t row, uint t, uint x0, uint xst, uint nt, inout float acc[NTD]
                     [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) s[u] += lw * XL(u, l) + hw * XL(u, l + 16u);
                 }
             }
-            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += d * float(ls) * s[u];
+            [[unroll]] for (uint u = 0u; u < NTD; u++) if (u < nt) acc[u] += (TY == T_MXFP4 ? mx_scale(byte_of(hd[ib >> 2], ib & 3u)) : d * float(ls)) * s[u];
         }
     } else if (TY >= T_IQ2XXS) {
         // task t = sub-blocks 2j, 2j + 1 of block t / 4: 8 groups of 8 values, each with its own scale
@@ -456,11 +459,11 @@ void decode8(uint64_t row, uint k, out float v[8]) {
                 v[4u * i + c] = d * float(int(q) - 32);
             }
         }
-    } else if (TY == T_IQ4XS) {
+    } else if (TY == T_IQ4XS || TY == T_MXFP4) {
         uint o = (k >> 8) * 34u, w = k & 255u, ib = w >> 5, nib = (w >> 4) & 1u, l0 = w & 15u;
         uint w0 = r.v[o];
         int ls = int(((byte_of(r.v[o + 1u], ib >> 1) >> (4u * (ib & 1u))) & 15u) | (((w0 >> (16u + 2u * ib)) & 3u) << 4)) - 32;
-        float d = lo16(w0) * float(ls);
+        float d = TY == T_MXFP4 ? mx_scale(byte_of(r.v[o + (ib >> 2)], ib & 3u)) : lo16(w0) * float(ls);
         [[unroll]] for (uint i = 0u; i < 2u; i++) {
             uint q = r.v[o + 2u + 4u * ib + l0 / 4u + i];
             [[unroll]] for (uint c = 0u; c < 4u; c++) v[4u * i + c] = d * iq4nl((byte_of(q, c) >> (4u * nib)) & 15u);

@@ -1,16 +1,16 @@
-//! Qwen4 KV format gate: q8_0 KV (or the QWEN4_KV formats in KV_GATE, comma-separated) against f16 KV, at 262k
+//! Qwen4 and NemoChonk KV format gate: q4r KV (or the QWEN4_KV formats in KV_GATE, comma-separated) against f16 KV, at 262k
 //! context (or KV_GATE_CTX).
 //!
 //!   qwen4-kv-gate kl <model.gguf> <corpus.txt> <len,len,..> [scored tokens = 128]
 //!     Per length: prefill len - scored corpus tokens, then teacher-force the scored ones. Mean and max
-//!     KL(f16 || q8), top-1 agreement, and the perplexity of the true tokens under each.
+//!     KL(f16 || q4r), top-1 agreement, and the perplexity of the true tokens under each.
 //!   qwen4-kv-gate needle <model.gguf> <corpus.txt> <len,len,..>
 //!     A pass phrase hidden at 10/50/90% depth of a len-token haystack; the greedy continuation of a question
 //!     after it must contain the phrase. Both formats.
 //!   qwen4-kv-gate speed <model.gguf> <corpus.txt> <len,len,..>
 //!     Per format (KV_GATE only, no f16) and length: prefill len corpus tokens, then 256 greedy plain-decode steps; both speeds.
 //!   qwen4-kv-gate dump|cmp <model.gguf> <corpus.txt> <len> <file> [scored = 256]
-//!     Decode exactness gate for kernel changes (KV format: the first in KV_GATE, q8 without): prefill len - scored tokens, teacher-force the scored ones;
+//!     Decode exactness gate for kernel changes (KV format: the first in KV_GATE, q4r without): prefill len - scored tokens, teacher-force the scored ones;
 //!     dump writes the true token's and the top 32 log-probabilities to file; cmp reports KL(file || now), top-1
 //!     agreement, both perplexities and the paired per-token NLL difference (mean, standard error, t).
 //! KV_GATE_RAM=1 keeps the n-gram table in RAM (as --ngram-ram).
@@ -32,14 +32,37 @@ fn argmax(x: &[f32]) -> usize {
     x.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
 }
 
-fn load(model: &str, kv: &str) -> Result<engine::qwen4::Engine> {
+enum Engine {
+    Qwen4(engine::qwen4::Engine),
+    NemoChonk(engine::nemochonk::Engine),
+}
+
+impl Engine {
+    fn reset(&mut self) -> Result<()> {
+        match self { Self::Qwen4(e) => e.reset(), Self::NemoChonk(e) => e.reset() }
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        match self { Self::Qwen4(e) => e.prefill(tokens), Self::NemoChonk(e) => e.prefill(tokens) }
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        match self { Self::Qwen4(e) => e.step(token), Self::NemoChonk(e) => e.step(token) }
+    }
+    fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
+        match self { Self::Qwen4(e) => e.profile(prefill), Self::NemoChonk(e) => e.profile() }
+    }
+}
+
+fn load(model: &str, kv: &str) -> Result<Engine> {
+    if model::gguf::Gguf::open(model)?.str("general.architecture")? == "nemochonk" {
+        return Ok(Engine::NemoChonk(engine::nemochonk::Engine::load_with(model, ctx(), kv, None)?));
+    }
     engine::NGRAM_RAM.store(std::env::var_os("KV_GATE_RAM").is_some(), std::sync::atomic::Ordering::Relaxed);
-    engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)
+    Ok(Engine::Qwen4(engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)?))
 }
 
 /// BANANA_PROFILE=1: GPU ms per kernel of the last prefill chunk or decode step (read before the next submission
 /// reuses the timestamps)
-fn show_profile(e: &engine::qwen4::Engine, what: &str, prefill: bool) -> Result<()> {
+fn show_profile(e: &Engine, what: &str, prefill: bool) -> Result<()> {
     let p = e.profile(prefill)?;
     if !p.is_empty() {
         eprintln!("  {what}: {:.2} ms", p.iter().map(|x| x.1).sum::<f64>());
@@ -56,7 +79,7 @@ fn main() -> Result<()> {
     drop(g);
     let corpus = tok.encode(&std::fs::read_to_string(&a[3])?, false);
     let lens: Vec<usize> = a[4].split(',').map(|s| s.parse()).collect::<Result<_, _>>()?;
-    let kvs: Vec<String> = ["f16".to_string()].into_iter().chain(std::env::var("KV_GATE").unwrap_or("q8".into()).split(',').map(String::from)).collect();
+    let kvs: Vec<String> = ["f16".to_string()].into_iter().chain(std::env::var("KV_GATE").unwrap_or("q4r".into()).split(',').map(String::from)).collect();
     ensure!(lens.iter().all(|&l| l <= corpus.len().min(ctx() - 64)), "corpus has {} tokens", corpus.len());
     if a[1] == "dump" || a[1] == "cmp" {
         // per scored position: the true token's log-prob, then the top 32 (id, log-prob) of the run
