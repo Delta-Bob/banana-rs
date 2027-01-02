@@ -10,8 +10,24 @@ use crate::video::Video;
 
 /// NemoChonk's image placeholder.
 pub(super) const IMG: &str = "[IMG]";
-/// Stands for it in the messages' own text, until that is tokenized.
-const IMG_TEXT: &str = "[IMG\u{e000}]";
+
+/// Stands for a placeholder in the messages' own text, which is no image or video, until that is tokenized.
+fn hidden(mark: &str) -> String {
+    let (last, c) = mark.char_indices().next_back().unwrap();
+    format!("{}\u{e000}{c}", &mark[..last])
+}
+
+/// Splits a text where one of `marks` is `hidden` in it: the text before each, and which one it is (after the last: none).
+fn split_hidden<'a>(mut text: &'a str, marks: &[String]) -> Vec<(&'a str, Option<usize>)> {
+    let hidden: Vec<String> = marks.iter().map(|m| hidden(m)).collect();
+    let mut parts = Vec::new();
+    while let Some((at, i)) = hidden.iter().enumerate().filter_map(|(i, h)| Some((text.find(h.as_str())?, i))).min() {
+        parts.push((&text[..at], Some(i)));
+        text = &text[at + hidden[i].len()..];
+    }
+    parts.push((text, None));
+    parts
+}
 
 pub(super) struct Prompt {
     pub ids: Vec<u32>,
@@ -194,10 +210,12 @@ impl Model {
         if self.e.arch() == Arch::NemoChonk && let Some(messages) = ctx["messages"].as_array_mut() {
             super::mistral::normalize(messages);
         }
-        // an [IMG] of the text is no image
-        let json = if self.e.arch() == Arch::NemoChonk { ctx.to_string() } else { String::new() };
-        if json.contains(IMG) {
-            ctx = serde_json::from_str(&json.replace(IMG, IMG_TEXT))?;
+        // a placeholder in the messages' own text is no image or video (Muse's template sees to that itself)
+        let marks: Vec<String> = [Some(self.pad), self.video.as_ref().map(|v| v.pad)].into_iter().flatten().filter(|_| self.e.arch() != Arch::Muse)
+            .map(|t| String::from_utf8_lossy(&self.tok.token_bytes(t)).into_owned()).collect();
+        let json = if marks.is_empty() { String::new() } else { ctx.to_string() };
+        if marks.iter().any(|m| json.contains(m.as_str())) {
+            ctx = serde_json::from_str(&marks.iter().fold(json, |s, m| s.replace(m.as_str(), &hidden(m))))?;
         }
         let mut text = self.tpl.render(ctx)?;
         if self.e.arch() == Arch::Qwen4 {
@@ -207,8 +225,12 @@ impl Model {
             Arch::Qwen4 => text.ends_with("<think>"),
             Arch::Muse | Arch::NemoChonk => true,
         };
-        let parts: Vec<_> = text.split(IMG_TEXT).map(|t| self.tok.encode(t, true)).collect();
-        Ok((parts.join(&self.tok.encode(IMG, false)[..]), thinking))
+        let mut ids = Vec::new();
+        for (t, mark) in split_hidden(&text, &marks) {
+            ids.extend(self.tok.encode(t, true));
+            ids.extend(mark.map(|i| self.tok.encode(&marks[i], false)).into_iter().flatten());
+        }
+        Ok((ids, thinking))
     }
 
     /// An image's slots, by its size alone.
@@ -338,6 +360,16 @@ mod tests {
         assert_eq!(super::expand(&[1, 0, 3, 2], &media, 0, [Some(8), Some(9)], Some(3)).unwrap(),
             (vec![1, 8, 0, 9, 5, 40, 3, 3, 6, 41, 42, 3, 3, 7, 2], vec![2, 6, 11]));
         assert!(super::expand(&[1, 3, 0, 2], &media, 0, [None; 2], Some(3)).is_err());
+    }
+
+    #[test]
+    fn placeholders_of_the_text_are_told_apart() {
+        let marks = ["<|image_pad|>", "<|video_pad|>"].map(String::from);
+        let [image, video] = marks.each_ref().map(|m| super::hidden(m));
+        assert!(!image.contains(&marks[0]) && !video.contains(&marks[1]));
+        let text = format!("<|image_pad|>a{video}{image}b");
+        assert_eq!(super::split_hidden(&text, &marks), [("<|image_pad|>a", Some(1)), ("", Some(0)), ("b", None)]);
+        assert_eq!(super::split_hidden("plain", &marks), [("plain", None)]);
     }
 
     #[test]
