@@ -224,7 +224,7 @@ pub struct Experts {
     /// There is less RAM than the experts need.
     short: bool,
     /// At most a tenth less.
-    streams: bool,
+    pub(super) streams: bool,
     scores: Vec<Vec<f32>>,
     recent: Vec<Vec<f32>>,
     /// KV bytes in use: slots below are not usable.

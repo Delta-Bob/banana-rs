@@ -449,7 +449,7 @@ pub struct Engine {
     /// The logits of the last guess for an even layer and for an odd one [2][FEW][EXPERTS + LATENT], and per layer how far
     /// the real ones are from them on average [EXPERTS].
     hints: Buffer,
-    /// For prompts of more than CHUNK tokens, once there was one.
+    /// For prompts of more than FEW tokens, once there was one.
     long: Option<long::Long>,
     head: Lin,
     signs: Option<Signs>,
@@ -911,7 +911,8 @@ impl Engine {
     /// Whether it got to the end.
     fn advance(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<bool> {
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-        if tokens.len() > CHUNK && self.x.streams() {
+        // (not only long ones: experts that pass through come sooner than those that need a place)
+        if tokens.len() > FEW && self.x.streams() {
             return self.advance_long(tokens, progress);
         }
         let mut done = 0;

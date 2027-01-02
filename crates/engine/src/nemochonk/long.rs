@@ -300,9 +300,10 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// A long prompt read a layer at a time leaves about the probabilities that reading it CHUNK tokens at a time does (whose experts are
-    /// not in int8): the prompt's, and those of later tokens, which read its states and KV. The MTP block's may jump at single tokens, by
-    /// rounding alone, so its drafts must be as good: as sure of the text, and mostly the same. Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for these.
+    /// A prompt read at once leaves the bits that reading it CHUNK tokens at a time does: the logits, and the states and KV that later
+    /// tokens read. (But for a last chunk of up to FEW tokens, which has the decode kernels.) And about the probabilities of `run`, for
+    /// too little RAM, whose experts are not in int8. There the MTP block's may jump at single tokens, by rounding alone, so its drafts must
+    /// be as good: as sure of the text, and mostly the same. Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for these.
     #[test]
     fn long_prompts_match_chunks() -> Result<()> {
         let Ok(path) = std::env::var("NEMOCHONK_GGUF") else { return Ok(()) };
@@ -321,12 +322,13 @@ mod tests {
         };
         let best = |l: &[f64]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap();
         // per way: each draft's best token and its loss on the text's
-        let mut drafts: [Vec<(u32, f64)>; 2] = Default::default();
+        let mut drafts: [Vec<(u32, f64)>; 3] = Default::default();
         // (a part and a bit from the start; less than one after a few tokens; one that ends with a whole chunk; and with few tokens)
         for (before, n) in [(0, LONG + CHUNK + 700), (100, 2 * CHUNK + FEW + 1), (300, 2 * CHUNK), (0, 2 * CHUNK + 1), (100, 2 * CHUNK + FEW)] {
             let (first, prompt) = ids[..before + n].split_at(before);
             let mut all = Vec::new();
-            for (way, step) in [CHUNK, n].into_iter().enumerate() {
+            for (way, step) in [CHUNK, n, CHUNK].into_iter().enumerate() {
+                e.x.streams = way > 0;
                 e.reset()?;
                 e.long = None;
                 e.prefill(first)?;
@@ -334,7 +336,7 @@ mod tests {
                 for c in prompt.chunks(step) {
                     out = vec![logp(&e.prefill(c)?)];
                 }
-                assert_eq!(e.long.is_some(), step > CHUNK, "the path");
+                assert_eq!(e.long.is_some(), way > 0, "the path");
                 for t in ids[before + n..][..17].windows(2) {
                     if e.has_mtp() {
                         let (l, of) = e.draft(&t[..1])?;
@@ -344,6 +346,9 @@ mod tests {
                     out.push(logp(e.verify_view(&t[..1])?));
                 }
                 all.push(out);
+            }
+            if !(1..=FEW).contains(&(n % CHUNK)) {
+                assert!(all[1] == all[2], "{n} tokens after {before}: other bits in chunks");
             }
             let kl: Vec<f64> = all[0].iter().zip(&all[1]).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.exp() * (a - b)).sum()).collect();
             let same = all[0].iter().zip(&all[1]).filter(|(a, b)| best(a) == best(b)).count();
