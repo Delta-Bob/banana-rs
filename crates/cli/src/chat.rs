@@ -8,6 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::log::Doing;
+use crate::repeats::Repeats;
 use crate::speculate::Lookahead;
 
 mod parser;
@@ -291,6 +292,7 @@ impl Model {
         }
         let logits = self.e.prefill(&ids[n - 1..])?;
         let mut lookahead = (self.spec && g.sampling.temp <= 0.0 && matches!(self.e, Engine::Qwen4(..))).then(|| Lookahead::new(&ids));
+        let mut seen = (self.spec && matches!(self.e, Engine::NemoChonk(..))).then(|| Repeats::new(&ids));
         (c.read, c.prompt_ms) = (n - from, t0.elapsed().as_secs_f64() * 1e3);
         if !out(Ev::Start { prompt: n, cached: from }) {
             return Ok(Done { finish: Finish::Gone, n: c });
@@ -336,6 +338,9 @@ impl Model {
                 }
             }
             let x = *next.last().unwrap();
+            if let Some(seen) = &mut seen {
+                seen.extend(&next);
+            }
             next = match (&mut self.e, &mut lookahead) {
                 (engine, _) if !self.spec || engine.room() < 2 => {
                     vec![sample(engine.verify_view(&[x])?, &s, &mut rng)]
@@ -358,12 +363,20 @@ impl Model {
                         let at = all.and_then(|(l, ids)| Some((ids.iter().position(|&t| t == d)?, l)));
                         (d, proposal, at.map_or(0.0, |(i, l)| engine::nemochonk::sure(&l, i)))
                     };
-                    let (d, proposal, sure) = guess(e.draft(&next)?, &mut rng);
-                    drafts.push((d, proposal));
-                    if let Some(scores) = e.draft_next(d, next.len(), sure)? {
-                        let (d, proposal, then) = guess(scores, &mut rng);
-                        if sure * then >= engine::nemochonk::SECOND[1] {
-                            drafts.push((d, proposal));
+                    const COPY: usize = engine::nemochonk::NT - 1;
+                    let copy = seen.as_ref().map_or(Vec::new(), |s| s.copy(COPY));
+                    if let Engine::NemoChonk(e, _) = e && copy.len() == COPY && e.max_ctx - e.tokens.len() > COPY {
+                        // (in the middle of a long copy: surer than the drafter, and sooner)
+                        e.skip_draft(&next)?;
+                        drafts.extend(copy.into_iter().map(|d| (d, Distribution::only(d))));
+                    } else {
+                        let (d, proposal, sure) = guess(e.draft(&next)?, &mut rng);
+                        drafts.push((d, proposal));
+                        if let Some(scores) = e.draft_next(d, next.len(), sure)? {
+                            let (d, proposal, then) = guess(scores, &mut rng);
+                            if sure * then >= engine::nemochonk::SECOND[1] {
+                                drafts.push((d, proposal));
+                            }
                         }
                     }
                     if let Some(start) = start_draft { draft_time += start.elapsed(); }

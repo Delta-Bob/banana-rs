@@ -1,9 +1,9 @@
-//! Prompt lookup for Muse's drafts.
+//! Prompt lookup for the drafts of Muse and NemoChonk.
 
 use std::collections::HashMap;
 
 /// Where the last few tokens stood before in a conversation, to copy on from there: Muse's drafter sees only the last
-/// 2048 tokens. Weighs in on its draft tree (`chat::draft_tree`).
+/// 2048 tokens. Weighs in on its draft tree (`chat::draft_tree`). NemoChonk only copies (`copy`).
 pub struct Repeats {
     tokens: Vec<u32>,
     /// for each length of `MATCH`, the token after the last such run, by the run's hash

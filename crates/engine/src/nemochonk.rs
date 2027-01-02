@@ -697,6 +697,12 @@ impl Engine {
         Ok((&self.scores(1)[..ids.len()], ids))
     }
 
+    /// Instead of `draft`, when the drafts come from elsewhere: only what the block must know of `next` for its later ones.
+    pub fn skip_draft(&mut self, next: &[u32]) -> Result<()> {
+        ensure!(self.mtp.is_some(), "no MTP block");
+        self.run(next, self.tokens.len() + 1 - next.len(), Do::Row)
+    }
+
     /// Takes back the last `n` tokens of a step, all but its first at most.
     pub fn rewind(&mut self, n: usize) {
         assert!(self.back == 0 && n < NT && self.tokens.len() > self.begun + n);

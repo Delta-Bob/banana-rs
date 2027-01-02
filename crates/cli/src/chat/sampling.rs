@@ -163,6 +163,11 @@ impl Distribution {
         Self::from_ranked(l, s, &candidates(l, s.kept(l.len())), |i| i)
     }
 
+    /// Sure of `token`.
+    pub(super) fn only(token: u32) -> Self {
+        Self { tokens: vec![token], weights: vec![1.0], total: 1.0 }
+    }
+
     /// A drafter can return scores for the full vocabulary or a subset with explicit token IDs.
     pub(super) fn from_draft((scores, ids): (Vec<f32>, Option<&[u32]>), vocab: usize, s: &Sampling) -> Self {
         match ids {
@@ -190,7 +195,7 @@ impl Distribution {
 
     fn from_ranked(l: &[f32], s: &Sampling, ix: &[u32], token: impl Fn(u32) -> u32) -> Self {
         if s.temp <= 0.0 {
-            return Self { tokens: vec![token(ix[0])], weights: vec![1.0], total: 1.0 };
+            return Self::only(token(ix[0]));
         }
         let m = l[ix[0] as usize];
         let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();

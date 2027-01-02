@@ -108,6 +108,31 @@ fn nemochonk_matches_llama_cpp() -> anyhow::Result<()> {
             eprintln!("  steps of three: the first {same} of {} tokens as without; {right} of {seconds} second drafts right", out.len());
             assert!(same == out.len().min(n), "steps of three change the output");
             assert!(right * 10 >= seconds * 3, "bad second drafts");
+            // steps of three whose drafts come from elsewhere: the block drafts after them as if it had drafted all along
+            let mut all = [Vec::new(), Vec::new()];
+            for (skips, all) in [false, true].into_iter().zip(&mut all) {
+                e.reset()?;
+                e.prefill(&prompt)?;
+                let (mut at, mut new) = (1, 1);
+                for round in 0.. {
+                    if at + 3 > plain.len() {
+                        break;
+                    }
+                    if round % 4 == 3 {
+                        all.push(e.draft(&plain[at - new..at])?.0.iter().map(|l| l.to_bits()).collect::<Vec<_>>());
+                    } else if skips {
+                        e.skip_draft(&plain[at - new..at])?;
+                    } else {
+                        e.draft(&plain[at - new..at])?;
+                    }
+                    // (every other step takes back its last draft)
+                    e.verify_view(&plain[at - 1..at + 2])?;
+                    e.rewind(round % 2);
+                    new = 3 - round % 2;
+                    at += new;
+                }
+            }
+            assert!(!all[0].is_empty() && all[0] == all[1], "skipped drafts change later ones");
         }
         assert!(kl < 0.05 && same * 10 >= n * 8, "NemoChonk differs from llama.cpp");
     }
