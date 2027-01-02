@@ -222,7 +222,7 @@ pub struct Experts {
     /// How many VRAM slots are `saving`.
     saving: usize,
     /// There is less RAM than the experts need.
-    short: bool,
+    pub(super) short: bool,
     scores: Vec<Vec<f32>>,
     recent: Vec<Vec<f32>>,
     /// KV bytes in use: slots below are not usable.
