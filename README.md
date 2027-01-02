@@ -19,6 +19,7 @@ speeds are the median across the whole context range (8k to 262k)
 - an RDNA4 gpu (see below)
 - linux with a vulkan radv driver
 - `glslangValidator` for the shaders (only to build)
+- `ffmpeg` with `ffprobe`, only for videos
 - free disk space for model
 - 32 GB of system ram for nemochonk, about 22 GB of it free: most of its experts are kept there, the most used in vram. with less it still runs, but reads from disk all the time
 
@@ -99,7 +100,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |
-| `--vision-off` | off | no image input: the mmproj is neither downloaded nor loaded |
+| `--vision-off` | off | no image or video input: the mmproj is neither downloaded nor loaded |
 | `--ablate` | off | removes refusals |
 
 `banana models` lists the models banana runs and which are downloaded.
@@ -110,7 +111,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
 - `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit. only `f16` and `q4r` kv
 
-all of them do chat, reasoning, tools and images over openai/anthropic apis.
+all of them do chat, reasoning, tools and images over openai/anthropic apis. muse does videos, too.
 
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.

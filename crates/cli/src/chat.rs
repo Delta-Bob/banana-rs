@@ -2,6 +2,7 @@
 //! drafts, and parsing the output into reasoning, text and tool calls.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
@@ -10,6 +11,7 @@ use serde_json::Value;
 use crate::log::Doing;
 use crate::repeats::Repeats;
 use crate::speculate::Lookahead;
+use crate::video::Video;
 
 mod parser;
 mod prompt;
@@ -17,6 +19,7 @@ mod runs;
 mod sampling;
 
 use parser::Parser;
+pub use prompt::content_key;
 pub use runs::Run;
 pub use sampling::Sampling;
 use sampling::{Distribution, initial_seed, sample, uniform};
@@ -45,13 +48,19 @@ enum Arch {
     NemoChonk,
 }
 
+pub enum Media {
+    /// The file.
+    Image(Vec<u8>),
+    Video(Arc<Video>),
+}
+
 /// A generation request, API-independent.
 pub struct Gen {
-    /// messages in the chat template's form; image parts are {"type": "image"}, their files in `images` in order
+    /// messages in the chat template's form; image and video parts are {"type": "image"} and {"type": "video"}, what they are in `media` in order
     pub messages: Vec<Value>,
     /// OpenAI-style tools ({"type": "function", "function": {name, description, parameters}})
     pub tools: Vec<Value>,
-    pub images: Vec<Vec<u8>>,
+    pub media: Vec<Media>,
     /// the template's reasoning_effort (off, low, high, xhigh); None: the template's default
     pub effort: Option<String>,
     pub max_tokens: Option<usize>,
@@ -175,6 +184,7 @@ pub struct Model {
     eos: Vec<u32>,
     pad: u32,
     image_bounds: [Option<u32>; 2],
+    video: Option<prompt::VideoTokens>,
     bos: String,
     pub sampling: Sampling,
     pub spec: bool,
@@ -219,21 +229,22 @@ impl Model {
         let bos = g.u64("tokenizer.ggml.bos_token_id").ok()
             .map(|id| String::from_utf8_lossy(&tok.token_bytes(id as u32)).into_owned())
             .unwrap_or_default();
-        let (pad, image_bounds, markup) = match arch {
+        let (pad, image_bounds, video, markup) = match arch {
             Arch::Muse => {
                 let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("Muse tokenizer has no {s} token"));
                 let patch = sp("<|patch|>")?;
                 let bounds = [Some(sp("<|image_start|>")?), Some(sp("<|image_end|>")?)];
                 let ids = MuseTokens { eom: sp("<|eom|>")?, eot: sp("<|eot|>")?, start: sp("<|start|>")?, message: sp("<|message|>")? };
-                (patch, bounds, Markup::Muse(ids))
+                let video = prompt::VideoTokens { pad: sp("<|video|>")?, start: sp("<|vid_start|>")?, separator: sp("<|vid_frame_separator|>")?, end: sp("<|vid_end|>")? };
+                (patch, bounds, Some(video), Markup::Muse(ids))
             }
             Arch::Qwen4 => {
                 let pad = g.u64("qwen4exp.ple.image_token_id").unwrap_or(248056) as u32;
-                (pad, [None; 2], Markup::Qwen4)
+                (pad, [None; 2], None, Markup::Qwen4)
             }
             Arch::NemoChonk => {
                 let sp = |s: &str| tok.special(s).ok_or_else(|| anyhow!("NemoChonk tokenizer has no {s} token"));
-                (sp(prompt::IMG)?, [None, Some(sp("[IMG_END]")?)], Markup::NemoChonk)
+                (sp(prompt::IMG)?, [None, Some(sp("[IMG_END]")?)], None, Markup::NemoChonk)
             }
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").trim_end_matches(".gguf");
@@ -265,14 +276,14 @@ impl Model {
             }
         };
         let spec = spec && e.can_draft();
-        Ok(Self { name, ctx, e, tok, tpl, markup, eos, pad, image_bounds, bos, sampling, spec, dates: Vec::new() })
+        Ok(Self { name, ctx, e, tok, tpl, markup, eos, pad, image_bounds, video, bos, sampling, spec, dates: Vec::new() })
     }
 
     /// Runs a request on Qwen4 (Muse: `start`); `out` gets the events and returns false to stop (the client is gone).
     pub fn generate(&mut self, g: &Gen, out: &mut dyn FnMut(Ev) -> bool) -> Result<Done> {
         let t0 = Instant::now();
         let p = self.read_prompt(g)?;
-        let from = self.place_prompt(&p, 0)?;
+        let from = self.place_prompt(&p)?;
         let prompt::Prompt { ids, thinking, .. } = p;
         let n = ids.len();
         let mut c = Counts { prompt: n, cached: from, ..Counts::default() };

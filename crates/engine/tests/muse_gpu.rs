@@ -86,7 +86,8 @@ fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
 }
 
 
-fn vision_ref(mmproj: &str, rgb: &[u8], w: usize, h: usize) -> anyhow::Result<Vec<f32>> {
+/// Of an image, twice the same frame, or a pair of a video's.
+fn vision_ref(mmproj: &str, frames: [&[u8]; 2], w: usize, h: usize) -> anyhow::Result<Vec<f32>> {
     use model::ggml::to_f32;
     use model::gguf::Gguf;
     use rayon::prelude::*;
@@ -98,7 +99,8 @@ fn vision_ref(mmproj: &str, rgb: &[u8], w: usize, h: usize) -> anyhow::Result<Ve
     let n = gw * gh;
     let f = |n: &str| to_f32(g.get(n).unwrap());
 
-    // pixels [n][588]
+    // pixels [n][588] of each
+    let pix = frames.map(|rgb| {
     let mut pix = vec![0f32; n * 3 * P * P];
     for i in 0..n {
         let (py, px) = (i / gw, i % gw);
@@ -111,13 +113,14 @@ fn vision_ref(mmproj: &str, rgb: &[u8], w: usize, h: usize) -> anyhow::Result<Ve
             }
         }
     }
+    pix
+    });
     let w0 = f("v.patch_embd.weight");
     let w1 = f("v.patch_embd.weight.1");
-    let wsum: Vec<f32> = w0.iter().zip(&w1).map(|(a, b)| a + b).collect();
     let mut x: Vec<Vec<f32>> = (0..n).map(|i| {
         let mut o = vec![0f32; E];
         for e in 0..E {
-            o[e] = (0..588).map(|k| wsum[e * 588 + k] * pix[i * 588 + k]).sum();
+            o[e] = (0..588).map(|k| w0[e * 588 + k] * pix[0][i * 588 + k] + w1[e * 588 + k] * pix[1][i * 588 + k]).sum();
         }
         o
     }).collect();
@@ -347,7 +350,7 @@ fn muse_vision_smoke() -> anyhow::Result<()> {
     assert!(emb.iter().all(|x| x.is_finite()), "non-finite vision embedding");
     if std::env::var_os("MUSE_VISION_CPU").is_some() {
         let t2 = std::time::Instant::now();
-        let r = vision_ref(&mmproj, &raw, w, h)?;
+        let r = vision_ref(&mmproj, [&raw, &raw], w, h)?;
         let mut num = 0f64; let mut den = 0f64; let mut maxd = 0f32;
         for (a, b) in emb.iter().zip(&r) {
             num += ((*a - *b) as f64).powi(2); den += (*b as f64).powi(2);
@@ -357,6 +360,55 @@ fn muse_vision_smoke() -> anyhow::Result<()> {
         eprintln!("vision CPU ref in {:.1} s: rel {rel:.3e}, max abs {maxd:.3e}; gpu {:?} cpu {:?}",
             t2.elapsed().as_secs_f64(), &emb[..4], &r[..4]);
         assert!(rel < 2e-2, "vision embeddings relative error {rel:.3e} exceeds 2e-2");
+    }
+    Ok(())
+}
+
+/// Pairs of a video's frames: each is encoded as if it were alone, and as the CPU does (MUSE_VISION_CPU=1). 42 patches high, so
+/// that it has more than one window.
+#[test]
+fn muse_video_pairs() -> anyhow::Result<()> {
+    let (Ok(gguf), Ok(mmproj)) = (std::env::var("MUSE_GGUF"), std::env::var("MUSE_MMPROJ")) else { return Ok(()) };
+    let mut e = engine::muse::Engine::load_with(&gguf, 4096, None, "q4r")?;
+    let v = engine::muse::vision::Vision::load(&mmproj)?;
+    let rel = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / b.iter().map(|y| (*y as f64).powi(2)).sum::<f64>()).sqrt();
+    let (w, h) = (112, 588);
+    let frame = |k: usize| -> Vec<u8> {
+        (0..h * w).flat_map(|i| { let (y, x) = (i / w, i % w); [(x * 2 + 20 * k) as u8, (y / 3) as u8, if (x / 16 + y / 16 + k) % 2 == 0 { 220 } else { 30 }] }).collect()
+    };
+    let frames: Vec<_> = (0..6).map(frame).collect();
+    let pairs: Vec<[&[u8]; 2]> = frames.chunks(2).map(|f| [&f[0][..], &f[1][..]]).collect();
+    let all = e.encode_pairs(&v, &pairs, w, h)?;
+    assert!(all.len() == 3 * 4 * 21 * v.dim && all.iter().all(|x| x.is_finite()));
+    for (i, (p, got)) in pairs.iter().zip(all.chunks(all.len() / 3)).enumerate() {
+        let alone = rel(got, &e.encode_pairs(&v, &[*p], w, h)?);
+        eprintln!("pair {i}: {alone:.1e} from alone");
+        assert!(alone < 1e-3);
+    }
+    let same = rel(&e.encode_pairs(&v, &[[&frames[0], &frames[0]]], w, h)?, &e.encode_image(&v, &frames[0], w, h)?.2);
+    let (one, two) = all.split_at(all.len() / 3);
+    eprintln!("a frame twice: {same:.1e} from an image; pairs differ by {:.1e}", rel(one, two));
+    assert!(same < 1e-2);
+    if std::env::var_os("MUSE_VISION_CPU").is_some() {
+        let ([a, b], one_image) = (pairs[0], e.encode_image(&v, &frames[0], w, h)?.2);
+        let swapped = e.encode_pairs(&v, &[[b, a]], w, h)?;
+        let (cpu, image) = std::thread::scope(|s| {
+            let image = s.spawn(|| vision_ref(&mmproj, [a, a], w, h));
+            (vision_ref(&mmproj, [a, b], w, h), image.join().unwrap())
+        });
+        let cpu = cpu?;
+        eprintln!("from the CPU's: an image {:.1e}, a pair {:.1e}, the wrong way round {:.1e}", rel(&one_image, &image?), rel(one, &cpu), rel(&swapped, &cpu));
+        // rounding: images and pairs of real videos come to 0.2 to 5%, frames in the wrong order to 73%
+        assert!(rel(one, &cpu) < 6e-2 && rel(&swapped, &cpu) > 0.3);
+    }
+    // a video's usual size, as many as go at once
+    let (w, h) = (588, 336);
+    let big = vec![90u8; 3 * w * h];
+    let n = engine::muse::vision::Vision::pairs_at_once(w, h);
+    for _ in 0..2 {
+        let t = std::time::Instant::now();
+        e.encode_pairs(&v, &vec![[&big[..], &big[..]]; n], w, h)?;
+        eprintln!("{n} pairs of {w}x{h} in {:.2} s", t.elapsed().as_secs_f64());
     }
     Ok(())
 }

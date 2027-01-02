@@ -579,6 +579,7 @@ impl Engine {
         for &t in toks {
             ensure!((t as usize) < self.vocab, "token {t} out of range");
         }
+        ensure!(self.sessions[session].images.iter().all(|im| im.end() <= pos0 || im.start >= pos0 + toks.len() || !im.emb.is_empty()), "an image's embeddings are gone");
         assert!(!self.embed_host.ptr().is_null());
         let out = unsafe { std::slice::from_raw_parts_mut((self.embed_host.ptr() as *mut f32).add(r0 * D), toks.len() * D) };
         use rayon::prelude::*;
@@ -894,6 +895,8 @@ impl Engine {
             s.pos += x.t;
             s.cold = if self.half.is_some() { x.kept } else { 0 };
             s.tokens.extend_from_slice(p.toks);
+            // a long video's would take GBs
+            s.images.iter_mut().filter(|im| im.end() <= s.pos).for_each(|im| im.emb = Arc::default());
             // rows without logits do not count
             s.rows = (x.r0.saturating_sub(t - logits), x.t);
             s.used = self.steps;
@@ -1009,7 +1012,17 @@ impl Engine {
         Ok(self.row(0))
     }
 
+    /// Whether the image at `start` has its embeddings: `run` drops them once it is past it, but a prompt may go on inside.
+    pub fn has_image(&self, start: usize) -> bool {
+        self.on().images.iter().any(|im| im.start == start && !im.emb.is_empty())
+    }
+
+    /// Adds an image behind the others, or its embeddings again.
     pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
+        if let Some(im) = self.on_mut().images.iter_mut().find(|im| (im.key, im.start, im.nx * im.ny * D) == (key, start, emb.len())) {
+            im.emb = Arc::new(emb);
+            return Ok(());
+        }
         convo::add_image(&mut self.on_mut().images, D, (key, start, nx, ny), emb)
     }
 }

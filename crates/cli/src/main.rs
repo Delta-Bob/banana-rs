@@ -1,11 +1,12 @@
 //! `banana serve`: Qwen4 and Muse Glimmer 1.5 on one RX 9070 behind an HTTP server speaking the OpenAI chat
-//! completions and Anthropic messages APIs (streaming, tools, reasoning, images).
+//! completions and Anthropic messages APIs (streaming, tools, reasoning, images, videos).
 
 mod api;
 mod chat;
 mod http;
 mod log;
 mod repeats;
+mod video;
 mod speculate;
 mod hub;
 
@@ -442,6 +443,7 @@ fn serve(model: Option<String>, host: String, port: u16, s: Settings) -> Result<
             } else {
                 Connection::Buffered(req)
             };
+            api::decode_videos(&body);
             let _ = tx.send(Job { at: Instant::now(), connection, endpoint, body });
         }
         _ => not_found(req),
@@ -708,8 +710,11 @@ fn prepare_job(m: &chat::Model, id: usize, Job { at, connection, endpoint, body 
     if !g.tools.is_empty() {
         what.push(plural(g.tools.len(), "tool"));
     }
-    if !g.images.is_empty() {
-        what.push(plural(g.images.len(), "image"));
+    let videos = g.media.iter().filter(|m| matches!(m, chat::Media::Video(_))).count();
+    for (n, w) in [(g.media.len() - videos, "image"), (videos, "video")] {
+        if n > 0 {
+            what.push(plural(n, w));
+        }
     }
     what.push(format!("reasoning {}", g.effort.as_deref().unwrap_or("default")));
     if let Some(k) = g.max_tokens {
