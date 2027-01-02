@@ -1,4 +1,4 @@
-//! Qwen4 KV format gate: q4r KV (or the QWEN4_KV formats in KV_GATE, comma-separated) against f16 KV, at 262k
+//! Qwen4 and NemoChonk KV format gate: q4r KV (or the QWEN4_KV formats in KV_GATE, comma-separated) against f16 KV, at 262k
 //! context (or KV_GATE_CTX).
 //!
 //!   qwen4-kv-gate kl <model.gguf> <corpus.txt> <len,len,..> [scored tokens = 128]
@@ -32,14 +32,37 @@ fn argmax(x: &[f32]) -> usize {
     x.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
 }
 
-fn load(model: &str, kv: &str) -> Result<engine::qwen4::Engine> {
+enum Engine {
+    Qwen4(engine::qwen4::Engine),
+    NemoChonk(engine::nemochonk::Engine),
+}
+
+impl Engine {
+    fn reset(&mut self) -> Result<()> {
+        match self { Self::Qwen4(e) => e.reset(), Self::NemoChonk(e) => e.reset() }
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        match self { Self::Qwen4(e) => e.prefill(tokens), Self::NemoChonk(e) => e.prefill(tokens) }
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        match self { Self::Qwen4(e) => e.step(token), Self::NemoChonk(e) => e.step(token) }
+    }
+    fn profile(&self, prefill: bool) -> Result<Vec<(String, f64, usize)>> {
+        match self { Self::Qwen4(e) => e.profile(prefill), Self::NemoChonk(e) => e.profile() }
+    }
+}
+
+fn load(model: &str, kv: &str) -> Result<Engine> {
+    if model::gguf::Gguf::open(model)?.str("general.architecture")? == "nemochonk" {
+        return Ok(Engine::NemoChonk(engine::nemochonk::Engine::load_with(model, ctx(), kv, None)?));
+    }
     engine::NGRAM_RAM.store(std::env::var_os("KV_GATE_RAM").is_some(), std::sync::atomic::Ordering::Relaxed);
-    engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)
+    Ok(Engine::Qwen4(engine::qwen4::Engine::load_with(model, ctx(), std::env::var_os("KV_GATE_MTP").is_some(), kv)?))
 }
 
 /// BANANA_PROFILE=1: GPU ms per kernel of the last prefill chunk or decode step (read before the next submission
 /// reuses the timestamps)
-fn show_profile(e: &engine::qwen4::Engine, what: &str, prefill: bool) -> Result<()> {
+fn show_profile(e: &Engine, what: &str, prefill: bool) -> Result<()> {
     let p = e.profile(prefill)?;
     if !p.is_empty() {
         eprintln!("  {what}: {:.2} ms", p.iter().map(|x| x.1).sum::<f64>());

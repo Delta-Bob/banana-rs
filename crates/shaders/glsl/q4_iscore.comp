@@ -18,12 +18,13 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint KVF = 0u;
 layout(constant_id = 8) const uint POOL = 4u;
 layout(constant_id = 9) const uint WS = 0u;   // floats per token in wts (0: none)
-// Up to 4 tokens (q4r only): 16 rows are all of Q, so the waves share the keys instead of each reading them all.
+// Up to 4 tokens: 16 rows are all of Q, so the waves share the keys instead of each reading them all.
 layout(constant_id = 10) const bool FEW = false;
 // q4r stores pooled keys as contiguous f16 matrix rows.
 const bool DIRECT = KVF == 2u;
+const uint KEY = POOL == 1u ? 18u : KV_BLOCK;   // q2r: words from a key to the next
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; uint64_t wts; } p;
-shared uvec4 As[FEW ? 16 * 16 : 128 * 16], Bs[DIRECT ? 1 : 16 * 16];
+shared uvec4 As[FEW ? 16 * 16 : 128 * 16], Bs[DIRECT ? 1 : FEW ? 32 * 16 : 16 * 16];
 shared uint lut[KVF == 3u ? 256 : 1];   // q2r: two levels as halves, by byte
 uint ordered(uint x) { uint neg = (x >> 15 & 0x10001u) * 0xffffu; return x ^ (neg | 0x80008000u); }   // both halves
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -48,29 +49,31 @@ void main() {
     uint64_t page = p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 12);
     for (uint bt = FEW ? 16u * gl_SubgroupID : 0u; bt < min(256u, nvmax - b0); bt += FEW ? 32u : 16u) {
         if (!DIRECT) {
-            barrier();
-            [[unroll]] for (uint u = tid; u < 256u; u += 64u) {
+            // (few: each wave has keys of its own)
+            uint own = FEW ? 256u * gl_SubgroupID : 0u;
+            if (FEW) { subgroupMemoryBarrierShared(); subgroupBarrier(); } else barrier();
+            [[unroll]] for (uint u = FEW ? lane : tid; u < 256u; u += FEW ? 32u : 64u) {
                 uint part = u & 15u;
                 if (KVF == 3u) {
-                    RwU32 k = RwU32(page + uint64_t((bt + (u >> 4)) * KV_BLOCK) * 4ul);
+                    RwU32 k = RwU32(page + uint64_t((bt + (u >> 4)) * KEY) * 4ul);
                     uint w = k.v[2u + part];
                     f16vec2 s = f16vec2(unpackFloat2x16(k.v[part >> 3] >> (16u * (part >> 2 & 1u))).x);
-                    Bs[u] = uvec4(packFloat2x16(unpackFloat2x16(lut[w & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 8 & 255u]) * s),
+                    Bs[own + u] = uvec4(packFloat2x16(unpackFloat2x16(lut[w & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 8 & 255u]) * s),
                                   packFloat2x16(unpackFloat2x16(lut[w >> 16 & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 24]) * s));
                 } else {
                     V4 k = V4(page + uint64_t(bt + (u >> 4)) * 512ul + 32ul * part);
                     vec4 x = k.v[0], y = k.v[1];
-                    Bs[u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
+                    Bs[own + u] = uvec4(pack16(x.x, x.y), pack16(x.z, x.w), pack16(y.x, y.y), pack16(y.z, y.w));
                 }
             }
-            barrier();
+            if (FEW) { subgroupMemoryBarrierShared(); subgroupBarrier(); } else barrier();
         }
         ACC c[4];
         [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = ACC(0.0);
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
             if (DIRECT) coopMatLoad(mb, RoVec4(page + uint64_t(bt) * 256ul).v, 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-            else coopMatLoad(mb, Bs, 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            else coopMatLoad(mb, Bs, (FEW ? 256u * gl_SubgroupID : 0u) + 2u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for (uint j = 0u; j < (FEW ? 1u : 4u); j++) c[j] = coopMatMulAdd(ma[8u * j + k], mb, c[j]);
         }
         // rows 4 token + head: a lane has all 4 heads of 2 tokens for its key

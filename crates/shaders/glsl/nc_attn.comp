@@ -14,7 +14,7 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint KVF = 2u;
-layout(push_constant) uniform P { uint64_t qr; uint64_t kv; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; } p;
+layout(push_constant) uniform P { uint64_t qr; uint64_t kv; uint64_t sel; uint64_t part; uint64_t params; uint top; uint splits; uint pg; uint mask; uint64_t hot; } p;
 
 // in uvec4 (8 halves): K tile [16][33], V tile [16][33], and per wave P [16][3]
 const uint TS = 33u, VS = 16u * TS, PS = 2u * VS, REC = KVF == 0u ? 512u : 144u;
@@ -23,6 +23,10 @@ shared uint lut[256];         // two levels as halves, by byte
 shared float sp[2][256];      // a wave's part of S
 #define KV_STAGE sh
 #include "kv.glsl"
+#define KV_SHAPE
+const uint KV_STREAMS = 2u, KV_BLOCK = 132u, KV_PAGE = 6u, KEYS = 18432u;   // q2r: see nc_attn_prep
+#include "q4_kv.glsl"
+shared float tcq[KVF == 3u ? 448 : 1];
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -35,6 +39,8 @@ void main() {
     uint all = min(pos + 1u, p.top), per = ((all + 15u) / 16u + p.splits - 1u) / p.splits;
     uint t0 = min(per * gl_WorkGroupID.x, (all + 15u) / 16u), t1 = min(t0 + per, (all + 15u) / 16u);
     [[unroll]] for (uint i = tid; i < 256u; i += 64u) lut[i] = pack16(KV_LEVELS[i & 15u], KV_LEVELS[i >> 4]);
+
+    if (KVF == 3u) for (uint i = tid; i < 448u; i += 64u) tcq[i] = KV_TCQ[i];
 
     // Q: this wave's 128 dimensions of the 16 heads, scaled to log2
     MA qa[8];
@@ -56,9 +62,16 @@ void main() {
 
     // a lane stages word `lane` (8 dimensions) of all 16 cells; loads are used a tile later, so none is waited for
     uvec4 code[16];
-    uint scl[16];
+    uint scl[16], cell[16], scl2[16];
+    uint hot = RwU32(p.params).v[2];   // q2r: from here on, the 4-bit records
 #define FETCH(t) [[unroll]] for (uint e = 0u; e < 16u; e++) { \
         uint i = min(16u * (t) + e, all - 1u), c = dense ? i : sel.v[i]; \
+        if (KVF == 3u) { \
+            cell[e] = c; \
+            if (c >= hot) { RwU32 r = RwU32(p.hot + uint64_t(((c & p.mask) * 2u + w) * REC)); code[e].x = r.v[4u + lane]; scl[e] = r.v[lane >> 3]; } \
+            else { RwU32 r = RwU32(kv_cold(p.kv + KEYS, p.pg, c >> 2, w)); code[e] = uvec4(kv_bits(r, 0u, lane), kv_bits(r, 1u, lane), kv_bits(r, 2u, lane), kv_bits(r, 3u, lane)); scl[e] = r.v[0]; scl2[e] = r.v[1]; } \
+            continue; \
+        } \
         uint64_t r = p.kv + uint64_t(c >> 8) * (uint64_t(p.pg) << 12) + 65536ul + uint64_t((w * 256u + (c & 255u)) * REC); \
         if (KVF == 0u) code[e] = RoVec4(r).v[lane]; \
         else { code[e].x = RwU32(r).v[4u + lane]; scl[e] = RwU32(r).v[lane >> 3]; } }
@@ -67,7 +80,15 @@ void main() {
         barrier();
         [[unroll]] for (uint e = 0u; e < 16u; e++) {
             uvec4 v = code[e];
-            if (KVF != 0u) {
+            if (KVF == 3u && cell[e] < hot) {
+                // the 4 bands, by the Hadamard row of its position in the block
+                uint k = cell[e] & 3u;
+                vec4 s = 0.5 * vec4(unpackHalf2x16(scl[e]), unpackHalf2x16(scl2[e])) * vec4(1.0, k < 2u ? 1.0 : -1.0, k == 0u || k == 3u ? 1.0 : -1.0, k == 0u || k == 2u ? 1.0 : -1.0);
+                float y[8];
+                [[unroll]] for (uint j = 0u; j < 8u; j++)
+                    y[j] = tcq[KV_WIN(v.x, 0u, j)] * s.x + tcq[KV_WIN(v.y, 1u, j)] * s.y + tcq[KV_WIN(v.z, 2u, j)] * s.z + tcq[KV_WIN(v.w, 3u, j)] * s.w;
+                v = uvec4(pack16(y[0], y[1]), pack16(y[2], y[3]), pack16(y[4], y[5]), pack16(y[6], y[7]));
+            } else if (KVF != 0u) {
                 uint x = v.x;
                 f16vec2 s = f16vec2(unpackFloat2x16(scl[e] >> (16u * ((lane >> 2) & 1u))).x);
                 v = uvec4(packFloat2x16(unpackFloat2x16(lut[x & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[(x >> 8) & 255u]) * s),

@@ -6,7 +6,7 @@ use vk::{Buffer, Cmd, Mem};
 
 use super::{Engine, IK_RING, KV_HOT};
 use crate::convo::mem_available;
-use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
+use crate::convo::{Image, PARKED_BYTES, WORTH, fits, reusable};
 
 /// Parked conversations also leave programs at least this much to take.
 const SPARE: u64 = 2 << 30;
@@ -28,25 +28,49 @@ impl Parked {
         self.kv.len() + self.rings.iter().chain(self.snaps.iter().map(|s| &s.1)).map(Vec::len).sum::<usize>()
     }
 
+    /// A copy of its first `at` tokens, one of its snapshots; `kv`: their bytes.
+    fn head(&self, at: usize, kv: usize) -> Self {
+        Self {
+            tokens: self.tokens[..at].to_vec(),
+            imgs: self.imgs.iter().filter(|im| im.start < at).cloned().collect(),
+            kv: self.kv[..kv].to_vec(),
+            rings: self.rings.clone(),
+            hot: self.hot,
+            snaps: self.snaps.iter().filter(|s| s.0 <= at).cloned().collect(),
+        }
+    }
+
     fn reusable(&self, ids: &[u32], images: &[(usize, u64)]) -> usize {
         reusable(&self.tokens, &self.imgs, self.snaps.iter().map(|s| s.0), ids, images)
     }
 }
 
 impl Engine {
+    /// Whether conversations of these lengths may all be parked.
+    pub fn parks(&self, lens: impl Iterator<Item = usize>) -> bool {
+        let rings = self.snap_keys.iter().filter(|k| k.3 == KV_HOT).count();
+        let of = |n: usize| self.kv_bytes(n + 1) + (rings * n.min(IK_RING) * KV_HOT * 4) as u64 + 2 * self.snap.size;
+        fits(lens.map(of).sum(), self.parked.iter().map(Parked::bytes).sum(), PARKED_BYTES)
+    }
+
     /// Makes the conversation that shares the most with a prompt the active one, cut to what they share; the prompt
-    /// goes on from the returned position. The one it replaces is parked.
-    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
+    /// goes on from the returned position. The one it replaces is parked. `keep`: others are still being written, so none
+    /// may lose its end.
+    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], keep: bool) -> Result<usize> {
         let at = reusable(&self.tokens, &self.imgs, self.snap_at.into_iter().chain([self.pos]), ids, images);
         let parked = self.parked.iter().map(|p| p.reusable(ids, images)).enumerate().max_by_key(|p| p.1);
         if let Some((i, at)) = parked.filter(|p| p.1 > at) {
-            let p = self.parked.remove(i);
-            self.park(p.bytes())?;
+            let p = &self.parked[i];
+            let p = if keep && at < p.tokens.len() { p.head(at, self.kv_bytes(at + 1) as usize) } else { self.parked.remove(i) };
+            self.park(p.bytes(), keep)?;
             self.unpark(p, at)?;
             return Ok(at);
         }
+        if keep && at < self.pos && self.park(0, true)? {
+            return self.resume(ids, images, keep);
+        }
         if at == 0 {
-            self.park(0)?;
+            self.park(0, keep)?;
             self.reset()?;
         } else if at < self.pos {
             self.restore()?;
@@ -56,10 +80,10 @@ impl Engine {
     }
 
     /// Copies the active conversation to host memory, if it is worth it and fits beside `held` more bytes of parked
-    /// ones; the oldest make room.
-    fn park(&mut self, held: usize) -> Result<()> {
-        if self.pos < WORTH {
-            return Ok(());
+    /// ones; the oldest make room. Returns whether it did.
+    fn park(&mut self, held: usize, short: bool) -> Result<bool> {
+        if self.pos < if short { 1 } else { WORTH } {
+            return Ok(false);
         }
         let kv = self.kv_bytes(self.pos + 1) as usize; // + 1: the MTP row a draft may have added
         let ring = (self.pos + 1).min(IK_RING) * KV_HOT * 4;
@@ -73,7 +97,7 @@ impl Engine {
         {
             if self.parked.is_empty() {
                 eprintln!("  note      no memory to keep the last conversation ({:.1} GiB): it will be read again", need as f64 / (1u64 << 30) as f64);
-                return Ok(());
+                return Ok(false);
             }
             self.parked.remove(0);
         }
@@ -92,7 +116,8 @@ impl Engine {
             tokens: std::mem::take(&mut self.tokens),
             imgs: std::mem::take(&mut self.imgs),
         });
-        self.reset()
+        self.reset()?;
+        Ok(true)
     }
 
     /// Makes the first `at` tokens of `p` active.
@@ -110,6 +135,11 @@ impl Engine {
         self.snap_at = Some(at);
         self.restore()?;
         self.put_rpos(0, at);
+        // the snapshot is still that of the last `save`: the next turn may go on from there
+        if let Some((to, s)) = p.snaps.iter().find(|s| s.0 < at) {
+            self.put(&stage, s, &self.snap, 0)?;
+            self.snap_at = Some(*to);
+        }
         Ok(())
     }
 

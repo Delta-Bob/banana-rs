@@ -6,7 +6,11 @@
 // most of the energy), an f16 scale per band, then the bands in 3, 2, 2, 1 bits a value: trellis codes of 32 states.
 // Value i of a band of R bits is KV_TCQ[window], the window the R + 5 bits from bit (255 - i) R on: its own code and
 // the 5 bits before.
-const uint KV_RING = 16384u, KV_HOT = 36u, KV_COLD = 66u, KV_BLOCK = 282u;
+const uint KV_RING = 16384u, KV_HOT = 36u, KV_COLD = 66u;
+#ifndef KV_SHAPE
+// streams of a block, its words, and blocks of a page (log2). NemoChonk (nc_attn_prep) has one head, and its indexer keys apart.
+const uint KV_STREAMS = 4u, KV_BLOCK = 282u, KV_PAGE = 8u;
+#endif
 const uint KV_BITS[4] = uint[4](3u, 2u, 2u, 1u), KV_AT[4] = uint[4](2u, 26u, 42u, 58u);
 #define KV_TAB(r) ((32u << (r)) - 64u)   // where the levels of rate r start
 // 64 levels for 1 bit, 128 for 2, 256 for 3: fitted to rotated K and V
@@ -41,7 +45,7 @@ const float KV_TCQ[448] = float[448](
     -2.768, -1.291, -0.801, -0.411, 0.001, 0.351, 0.804, 1.309, -1.598, -0.868, -0.367, 0.003, 0.398, 0.834, 1.340, 2.083);
 
 uint64_t kv_cold(uint64_t kc, uint pg, uint block, uint stream) {
-    return kc + uint64_t(block >> 8) * (uint64_t(pg) << 12) + uint64_t((block & 255u) * KV_BLOCK + stream * KV_COLD) * 4ul;
+    return kc + uint64_t(block >> KV_PAGE) * (uint64_t(pg) << 12) + uint64_t((block & ((1u << KV_PAGE) - 1u)) * KV_BLOCK + stream * KV_COLD) * 4ul;
 }
 // The bits of band b for values 8 lane .. 8 lane + 7 (value 8 lane + j: KV_WIN)
 uint kv_bits(RwU32 r, uint b, uint lane) {

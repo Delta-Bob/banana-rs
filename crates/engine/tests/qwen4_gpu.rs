@@ -414,7 +414,7 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     let with = |ids: &[u32], more: &[u32]| [ids, more].concat();
 
     // (once ahead of each reference: with q2r, running on moves the 4-bit ring for good)
-    assert_eq!(gpu.resume(&a, &[])?, 0);
+    assert_eq!(gpu.resume(&a, &[], false)?, 0);
     gpu.prefill(&a)?;
     gpu.save()?;
     go_on(&mut gpu)?;
@@ -426,7 +426,7 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     gpu.restore()?;
     go_on(&mut gpu)?;
 
-    assert_eq!(gpu.resume(&b, &[])?, 0);
+    assert_eq!(gpu.resume(&b, &[], false)?, 0);
     gpu.prefill(&b)?;
     gpu.save()?;
     go_on(&mut gpu)?;
@@ -434,12 +434,12 @@ fn qwen4_parked_conversations_resume() -> anyhow::Result<()> {
     let b_want = go_on(&mut gpu)?;
 
     let t = std::time::Instant::now();
-    assert_eq!(gpu.resume(&with(&a, &[1]), &[])?, n);
+    assert_eq!(gpu.resume(&with(&a, &[1]), &[], false)?, n);
     eprintln!("switched conversations of {n} tokens in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     assert!(go_on(&mut gpu)? == from_snap, "a differs from its snapshot");
-    assert_eq!(gpu.resume(&with(&b, &[1]), &[])?, b.len());
+    assert_eq!(gpu.resume(&with(&b, &[1]), &[], false)?, b.len());
     assert!(go_on(&mut gpu)? == b_want, "b differs from its snapshot");
-    assert_eq!(gpu.resume(&with(&end, &[1]), &[])?, end.len());
+    assert_eq!(gpu.resume(&with(&end, &[1]), &[], false)?, end.len());
     assert_eq!(gpu.tokens(), end);
     assert!(go_on(&mut gpu)? == from_end, "a differs from its end");
     Ok(())

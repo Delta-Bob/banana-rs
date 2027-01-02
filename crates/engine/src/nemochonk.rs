@@ -32,8 +32,20 @@ use head::Signs;
 
 /// Tokens per step of prefill.
 const CHUNK: usize = 2048;
-/// Tokens whose attention selection runs at once.
+/// Tokens whose attention selection runs at once, up to FULL tokens of context; fewer behind them.
 const GROUP: usize = 128;
+const FULL: usize = 262144;
+/// The most context, which it was trained for.
+const MOST: usize = 1 << 20;
+/// KV formats, as the shaders know them.
+const KV_F16: u32 = 0;
+const KV_Q4R: u32 = 2;
+const KV_Q2R: u32 = 3;
+/// q2r (nc_attn_prep.comp): bytes of a page's 4-bit index keys and of its blocks, of a position's 4-bit K and V, and how many
+/// positions are read from those, the newest.
+const Q2_PAGE: u64 = 256 * 72 + 64 * 528;
+const HOT: usize = 288;
+const RING: usize = 16384;
 /// Steps of up to this many tokens use the decode kernel.
 const FEW: usize = 4;
 const FF: usize = 4096;
@@ -67,7 +79,8 @@ const SPARE: u64 = 600 << 20;
 enum Mixer {
     Delta { proj: Lin, out: Lin, conv: u64, dt: u64, a: u64, norm: u64, ring: u64, state: u64, mid: u64 },
     /// `kv`: the layer's part of the first KV page.
-    Attn { proj: Lin, out: Lin, iq: Lin, iq_norm: u64, ik_norm: u64, kv: u64 },
+    /// `hot`: q2r's 4-bit records of the last RING positions.
+    Attn { proj: Lin, out: Lin, iq: Lin, iq_norm: u64, ik_norm: u64, kv: u64, hot: u64 },
 }
 
 enum Mlp {
@@ -112,6 +125,11 @@ pub fn sure(scores: &[f32], i: usize) -> f32 {
     (scores[i] - max).exp() / sum
 }
 
+/// q2r: where the positions begin that are read from 4-bit records once there are `end`.
+fn hot_from(was: usize, end: usize) -> usize {
+    was.max(end.saturating_sub(RING).next_multiple_of(4))
+}
+
 /// What a step does: reads a prompt (with the logits of its last token, or none), also into the MTP block's KV; the trunk
 /// alone, with the logits of up to NT tokens; or the MTP block, with logits or only its KV rows.
 #[derive(Clone, Copy, PartialEq)]
@@ -143,6 +161,8 @@ struct Pipes {
     /// Both and the delta output at once, for a step of 1, 2 .. FEW tokens.
     delta: [Pipeline; FEW],
     attn_prep: Pipeline,
+    /// q2r: what makes blocks of 4-bit records
+    cold: Pipeline,
     /// [for many tokens | for a few]
     iscore: [Pipeline; 2],
     pselect: Pipeline,
@@ -180,7 +200,8 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
         delta_scan: p("q4_delta_scan", shaders::Q4_DELTA_SCAN, [0; 3], &[24, 24, 64, 3])?,
         delta: [delta(1)?, delta(2)?, delta(3)?, delta(4)?],
         attn_prep: p("nc_attn_prep", shaders::NC_ATTN_PREP, [0; 3], &[])?,
-        iscore: [p("nc_iscore", shaders::NC_ISCORE, [ATTN as u32, 0, 0], &[])?, p("q4_iscore", shaders::Q4_ISCORE, [2, 0, 0], &[1, ATTN as u32, 1])?],
+        cold: p("q4_cold", shaders::Q4_COLD, [0, 0, 1], &[])?,
+        iscore: [p("nc_iscore", shaders::NC_ISCORE, [ATTN as u32, kvf, 0], &[])?, p("q4_iscore", shaders::Q4_ISCORE, [kvf.max(KV_Q4R), 0, 0], &[1, ATTN as u32, 1])?],
         pselect: p("q4_pselect", shaders::Q4_PSELECT, [2, 0, 0], &[1])?,
         attn: p("nc_attn", shaders::NC_ATTN, [kvf, 0, 0], &[])?,
         merge: [merge(64)?, merge(16)?, merge(1)?],
@@ -217,7 +238,7 @@ impl Scratch {
         let mut f = |n: usize| a.f32s(n * CHUNK);
         let s = Self {
             streams: f(3 * D), y: f(D), y2: f(D), x: f(D / 2), short: f(D / 2), latent: f(LATENT / 2), wts: f(2 * USED), sel: f(TOP),
-            scores: 0, hidden: f(D / 2), big: f((DELTA + QKV + 96 + V + 1024).max(ATTENDS + GROUP * max_ctx.next_multiple_of(256) / CHUNK)),
+            scores: 0, hidden: f(D / 2), big: f((DELTA + QKV + 96 + V + 1024).max(ATTENDS + GROUP * max_ctx.min(FULL).next_multiple_of(256) / CHUNK)),
         };
         (Self { scores: s.big + (4 * ATTENDS * CHUNK) as u64, ..s }, a.off)
     }
@@ -288,7 +309,7 @@ impl Step<'_, '_> {
                 }
                 self.gemm("mixer out", out, dq, s.y, D, 0, true);
             }
-            Mixer::Attn { proj, out, iq, iq_norm, ik_norm, kv } => {
+            Mixer::Attn { proj, out, iq, iq_norm, ik_norm, kv, hot } => {
                 let (qr, iqr) = (self.big(ATTN), self.big(ATTN + 4096));
                 let part = self.big(ATTN + 4096 + 512);
                 let params = self.params;
@@ -297,20 +318,26 @@ impl Step<'_, '_> {
                 if index { // (beside the projection, and the index query beside what comes after that)
                     r.go("index norm", &p.ops[LNORM], [t32, 1, 1], Push::new().u64(s.x).u64(part).u64(*iq_norm).u64(0).u64(0).f32(1e-6).u32(0), false);
                 }
+                let (hot, mask) = (*hot, RING as u32 - 1);
                 self.gemm("attn proj", proj, s.x, s.big, ATTN, 0, true);
                 if index {
                     self.gemm("index q", iq, part, iqr, 512, 0, false);
                 }
-                let push = Push::new().u64(s.big).u64(*ik_norm).u64(qr).u64(*kv).u64(params).f32(1e-6).u32(self.pg).u32(self.kvf);
+                let push = Push::new().u64(s.big).u64(*ik_norm).u64(qr).u64(*kv).u64(params).f32(1e-6).u32(self.pg).u32(self.kvf).u32(mask).u64(hot);
                 r.go("attn prep", &p.attn_prep, [19, t32, 1], push, true);
+                if self.kvf == KV_Q2R && pos0 / 4 < (pos0 + tn) / 4 {
+                    let push = Push::new().u64(*kv + 256 * 72).u64(hot).u64(params).u32(self.pg).u32(t32).u32(mask);
+                    r.go("cold kv", &p.cold, [2, ((pos0 + tn) / 4 - pos0 / 4) as u32, 1], push, rows_only);
+                }
                 if rows_only {
                     return;
                 }
                 let stride = (pos0 + tn).next_multiple_of(256);
+                let group = if stride <= FULL { GROUP } else { GROUP * FULL / stride / 32 * 32 };
                 // (a group's selection runs beside the next one's scores)
-                let half = |t0: usize| s.scores + ((t0 - first) / GROUP % 2 * 2 * GROUP * stride) as u64;
+                let half = |t0: usize| s.scores + ((t0 - first) / group % 2 * 2 * group * stride) as u64;
                 let score = |t0: usize| {
-                    let g = GROUP.min(tn - t0) as u32;
+                    let g = group.min(tn - t0) as u32;
                     let push = Push::new().u64(iqr).u64(*kv).u64(half(t0)).u64(params).u32(t0 as u32).u32(g).u32(stride as u32).u32(self.pg).u32(2);
                     let groups = [(stride / 256) as u32, g.div_ceil(if few { 32 } else { GROUP as u32 }), 1];
                     r.go("index score", &p.iscore[few as usize], groups, push.u64(s.big + 4 * (ATTN - 4) as u64), true);
@@ -318,16 +345,16 @@ impl Step<'_, '_> {
                 if first < tn {
                     score(first);
                 }
-                for t0 in (first..tn).step_by(GROUP) {
+                for t0 in (first..tn).step_by(group) {
                     let push = Push::new().u64(half(t0)).u64(s.sel).u64(params).u32(TOP as u32).u32(t0 as u32).u32(stride as u32);
-                    let next = t0 + GROUP < tn;
-                    r.go("index select", &p.pselect, [GROUP.min(tn - t0) as u32, 1, 1], push, !next);
+                    let next = t0 + group < tn;
+                    r.go("index select", &p.pselect, [group.min(tn - t0) as u32, 1, 1], push, !next);
                     if next {
-                        score(t0 + GROUP);
+                        score(t0 + group);
                     }
                 }
                 let (splits, merge) = if few { (64, 0) } else if tn <= 16 { (16, 1) } else { (1, 2) };
-                let push = Push::new().u64(qr).u64(*kv).u64(s.sel).u64(part).u64(params).u32(TOP as u32).u32(splits).u32(self.pg);
+                let push = Push::new().u64(qr).u64(*kv).u64(s.sel).u64(part).u64(params).u32(TOP as u32).u32(splits).u32(self.pg).u32(mask).u64(hot);
                 r.go("attn", &p.attn, [splits, 1, t32], push, true);
                 r.go("attn merge", &p.merge[merge], [16, t32, 1], Push::new().u64(part).u64(qr).u32(self.kvf), true);
                 self.gemm("mixer out", out, qr, s.y, D, 0, true);
@@ -339,8 +366,9 @@ impl Step<'_, '_> {
 pub struct Engine {
     ctx: Arc<Context>,
     w: Weights,
-    /// Weights; the delta nets' states and the trunk's last output; scratch; the states before the last token
-    bufs: [Buffer; 4],
+    /// Weights; the delta nets' states, q2r's records of the block that is not complete yet (`tails`) and the trunk's last output;
+    /// scratch; the states before the last token; q2r's records of the last RING positions
+    bufs: [Buffer; 5],
     p: Pipes,
     /// Two for steps of many tokens, in turn; a step of a few takes one per SEGMENT MoE layers.
     cmds: Vec<Cmd>,
@@ -363,6 +391,8 @@ pub struct Engine {
     mtp: Option<Mtp>,
     /// The next step starts from the state before this many of the last tokens (`rewind`).
     back: usize,
+    /// q2r: the first position that is read from the 4-bit records.
+    hot: usize,
     /// Where the trunk's last step began.
     begun: usize,
     /// Positions that have their row of the MTP block's KV.
@@ -403,11 +433,12 @@ impl Engine {
     /// `mtp`: a GGUF with the MTP block, for `draft`.
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, kv: &str, mtp: Option<&Path>) -> Result<Self> {
         let kvf = match kv {
-            "f16" => 0,
-            "q4r" | "q4" => 2,
-            _ => bail!("KV format {kv}: NemoChonk has q4r and f16"),
+            "f16" => KV_F16,
+            "q4r" | "q4" => KV_Q4R,
+            "q2r" => KV_Q2R,
+            _ => bail!("KV format {kv}: NemoChonk has q4r, q2r and f16"),
         };
-        ensure!((1..=262144).contains(&max_ctx), "NemoChonk runs with up to 262144 tokens of context here");
+        ensure!((1..=MOST).contains(&max_ctx), "NemoChonk takes at most {MOST} tokens in a conversation, not {max_ctx}");
         let w = Weights::load(path)?;
         let ablate: Vec<f32> = crate::ABLATION.lock().unwrap().iter().flatten().copied().collect::<Vec<u8>>().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         ensure!(ablate.is_empty() || ablate.len() == w.layers.len() * 3 * D, "ablation: NemoChonk wants 3 rows of {D} f32 for each of its {} layers", w.layers.len());
@@ -438,9 +469,12 @@ impl Engine {
         let mut start = mix(&mut pk, vec![0.0; 12], r0);
         let (n_attn, n_delta) = (w.layers.iter().filter(|l| l.0).count() + mtp.is_some() as usize, w.layers.iter().filter(|l| !l.0).count());
         // KV pages of 256 positions: index keys, K, V (nc_attn_prep.comp)
-        let own = (65536 + 2 * 256 * if kvf == 0 { 512 } else { 144u64 }) >> 12;
+        let own = match kvf { KV_F16 => 65536 + 2 * 256 * 512, KV_Q2R => Q2_PAGE, _ => 65536 + 2 * 256 * 144u64 }.div_ceil(4096);
         let kv_bytes = (max_ctx.div_ceil(256) * n_attn) as u64 * (own << 12);
-        let state = Buffer::new(&ctx, (n_delta * (8 * QKV * 4 + STATE)) as u64 + 2 * D as u64, Mem::Device)?;
+        // (snapshots are copies of it)
+        let tails = (n_delta * (8 * QKV * 4 + STATE)) as u64;
+        let state = Buffer::new(&ctx, tails + (n_attn * 4 * HOT + 2 * D) as u64, Mem::Device)?;
+        let ring = Buffer::new(&ctx, if kvf == KV_Q2R { (n_attn * RING * HOT) as u64 } else { 256 }, Mem::Device)?;
         let mid = Buffer::new(&ctx, (n_delta * (NT - 1) * STATE) as u64, Mem::Device)?;
         let attn_mixer = |pk: &mut Pack, w: &Weights, i: usize, at: u64| -> Result<Mixer> {
             Ok(Mixer::Attn {
@@ -450,6 +484,7 @@ impl Engine {
                 iq_norm: pk.f32(&w.f32s(i, &["indexer.q_norm.weight", "indexer.q_norm.bias"])?),
                 ik_norm: pk.f32(&w.f32s(i, &["indexer.k_norm.weight", "indexer.k_norm.bias"])?),
                 kv: at * (own << 12),
+                hot: ring.addr + at * (RING * HOT) as u64,
             })
         };
         let moe = |pk: &mut Pack, w: &Weights, i: usize, pairs: &mut Vec<(Tensor, Tensor)>| -> Result<Mlp> {
@@ -610,7 +645,7 @@ impl Engine {
             cmds: (0..3 + EXPERTS_LAYERS / SEGMENT).map(|_| Cmd::new(&ctx)).collect::<Result<_>>()?,
             routed: [HostEvent::new(&ctx)?, HostEvent::new(&ctx)?],
             events: x.layers.iter().map(|_| Ok([HostEvent::new(&ctx)?, HostEvent::new(&ctx)?])).collect::<Result<_>>()?,
-            ctx, w, bufs: [weights, state, scratch, mid], p, layers, start, guess, hints, long: None, head, signs, short, mtp, back: 0, begun: 0, mtp_at: 0, chain: None, s, x, embd, input, routes, logits, lists, prof,
+            ctx, w, bufs: [weights, state, scratch, mid, ring], p, layers, start, guess, hints, long: None, head, signs, short, mtp, back: 0, hot: 0, begun: 0, mtp_at: 0, chain: None, s, x, embd, input, routes, logits, lists, prof,
             labels: Vec::new(), pg: (n_attn as u64 * own) as u32, kvf, tokens: Vec::new(), images: Vec::new(), snaps: Vec::new(), parked: Vec::new(), max_ctx, vocab, waits: [0.0; 2],
         };
         e.reset()?;
@@ -622,7 +657,7 @@ impl Engine {
         self.tokens.clear();
         self.images.clear();
         self.snaps.clear();
-        (self.back, self.mtp_at) = (0, 0);
+        (self.back, self.hot, self.mtp_at) = (0, 0, 0);
         self.short.iter_mut().for_each(|s| s.seen = 0);
         let c = &self.cmds[0];
         c.begin(false)?.fill(&self.bufs[1], 0, self.bufs[1].size, 0).end()?;
@@ -643,15 +678,51 @@ impl Engine {
         }
         // (the KV rows behind a snapshot are still those of the same tokens: it only grows)
         self.snaps.retain(|s| s.0 <= at);
-        let Some((_, from)) = self.snaps.last() else {
+        let Some((to, from)) = self.snaps.pop() else {
             self.reset()?;
             return Ok(0);
         };
-        self.copy_state(from, &self.bufs[1])?;
+        let done = self.go_back(&from, at);
+        self.snaps.push((to, from));
+        done?;
+        (self.back, self.begun, self.mtp_at) = (0, at - 1, at);
+        self.short.iter_mut().for_each(|s| s.back(at));
         self.tokens.truncate(at);
         self.images.retain(|im| im.start < at);
-        (self.back, self.mtp_at) = (0, at);
         Ok(at)
+    }
+
+    /// Takes the state from a copy, and for the next draft the trunk's output for the last token.
+    fn go_back(&mut self, from: &Buffer, at: usize) -> Result<()> {
+        // (the ring may have moved on: older positions are read from their blocks)
+        self.hot = self.hot.min(at / 4 * 4);
+        let (c, row) = (&self.cmds[0], 2 * D as u64);
+        c.begin(false)?.transfer_barrier().copy(from, 0, &self.bufs[1], 0, from.size);
+        c.copy(from, from.size - row, &self.bufs[2], self.s.hidden - self.bufs[2].addr, row);
+        self.tails(at, |ring, tail| { c.copy(from, tail, &self.bufs[4], ring, HOT as u64); });
+        c.transfer_barrier().end()?;
+        c.submit_wait()
+    }
+
+    /// q2r: calls `f` for each record of the block that the first `n` tokens do not complete, with where it is in the ring and in the
+    /// state (`bufs`).
+    fn tails(&self, n: usize, mut f: impl FnMut(u64, u64)) {
+        if self.kvf == KV_Q2R {
+            let layers = self.bufs[4].size as usize / (RING * HOT);
+            let at = self.bufs[1].size as usize - 2 * D - layers * 4 * HOT;
+            for (l, i) in (0..layers).flat_map(|l| (n / 4 * 4..n).map(move |i| (l, i))) {
+                f(((l * RING + i % RING) * HOT) as u64, (at + (l * 4 + i % 4) * HOT) as u64);
+            }
+        }
+    }
+
+    /// Puts what `tails` are of into the state, for a copy of it.
+    fn keep_tails(&self) -> Result<()> {
+        let c = &self.cmds[0];
+        c.begin(false)?.transfer_barrier();
+        self.tails(self.tokens.len(), |ring, tail| { c.copy(&self.bufs[4], ring, &self.bufs[1], tail, HOT as u64); });
+        c.transfer_barrier().end()?;
+        c.submit_wait()
     }
 
     /// Gives the MTP block's KV the rows it lacks, those of accepted drafts; whether it has all of them then.
@@ -671,6 +742,7 @@ impl Engine {
             return Ok(());
         }
         let b = if self.snaps.len() == SNAPS { self.snaps.remove(0).1 } else { Buffer::new(&self.ctx, self.bufs[1].size, Mem::Upload)? };
+        self.keep_tails()?;
         self.copy_state(&self.bufs[1], &b)?;
         self.snaps.push((at, b));
         self.snaps.sort_by_key(|s| s.0);
@@ -686,6 +758,10 @@ impl Engine {
     /// Puts an image of `encode_image` at `start` of the prompt to come.
     pub fn add_image(&mut self, key: u64, start: usize, n: usize, emb: Vec<f32>) -> Result<()> {
         convo::add_image(&mut self.images, D, (key, start, n, 1), emb)
+    }
+
+    pub fn has_image(&self, start: usize) -> bool {
+        self.images.iter().any(|im| im.start == start)
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -810,7 +886,8 @@ impl Engine {
         let trunk = matches!(what, Do::Read(_) | Do::Verify);
         let mtp = self.mtp.as_ref().filter(|_| what != Do::Verify);
         self.x.set_kv(((pos0 + tn).div_ceil(256) * self.pg as usize * 4096) as u64);
-        self.input.write(0, &[pos0 as u32, 0, 0]);
+        self.hot = hot_from(self.hot, pos0 + tn);
+        self.input.write(0, &[pos0 as u32, 0, self.hot as u32]);
         // SAFETY: mapped, and the GPU is idle
         self.embed(toks, pos0, unsafe { std::slice::from_raw_parts_mut(self.input.ptr().add(256) as *mut f32, tn * D) })?;
         // A step of a few tokens is submitted without waiting for its routes: the GPU waits at each layer until its experts are there.
@@ -1107,6 +1184,31 @@ mod tests {
                     assert!(i == 3 || bits(&one[i]) == bits(&new[i]), "{tn} tokens at {pos}, one by one: {what}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The selection (q4_pselect.comp) takes the best TOP keys, of equal ones the first, however many there are (no model needed).
+    #[test]
+    fn selection() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        let p = pipelines(&ctx, KV_Q2R)?;
+        // (`kinds`: how many different scores there are)
+        for (n, kinds) in [(5000, 65536), (FULL, 65536), (FULL + 1, 65536), (600_001, 300), (MOST, 65536), (MOST, 40), (MOST, 1)] {
+            let scores: Vec<u16> = (0..n as u64).map(|i| (((i * i * 7 + i + 11).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % kinds) as u16).collect();
+            let b = Buffer::new(&ctx, (256 + 4 * TOP + 2 * MOST) as u64, Mem::Readback)?;
+            b.write(0, &[n as u32 - 1]);
+            b.write(256 + 4 * TOP, &scores);
+            let push = Push::new().u64(b.addr + (256 + 4 * TOP) as u64).u64(b.addr + 256).u64(b.addr).u32(TOP as u32).u32(0).u32(MOST as u32);
+            let c = Cmd::new(&ctx)?;
+            c.begin(false)?.barrier();
+            c.dispatch(&p.pselect, [1, 1, 1], &push.0).host_barrier().end()?;
+            c.submit_wait()?;
+            let mut want: Vec<u32> = (0..n as u32).collect();
+            want.sort_by_key(|&i| (std::cmp::Reverse(scores[i as usize]), i));
+            want.truncate(TOP);
+            want.sort();
+            assert!(b.read::<u32>(256, TOP) == want, "{n} keys of {kinds} scores");
         }
         Ok(())
     }

@@ -309,6 +309,10 @@ pub struct Engine {
     tokens: Vec<u32>,
     /// the last decode's experts, not yet shown to the cache (`observe`)
     routes_seen: Vec<u32>,
+    /// Where the trunk's last step began (after a prompt: its last token): `Scratch::h` has the streams from there on.
+    begun: usize,
+    /// Positions that have their row of the MTP block's KV.
+    mtp_at: usize,
     /// (pos, token): slot 0 of the decode inputs already holds this token's (`draft` prepares the next verify)
     pre: Option<(usize, u32)>,
     pub n_layers: usize,
@@ -952,6 +956,8 @@ impl Engine {
             pos: 0,
             tokens: Vec::new(),
             routes_seen: Vec::new(),
+            begun: 0,
+            mtp_at: 0,
             pre: None,
             ple_cache: w.ple_table.as_ref().and_then(|t| PleCache::new(&w.gguf, t)),
             dvocab,
@@ -976,7 +982,7 @@ impl Engine {
         c.fill(&self.state, 0, self.state.size, 0);
         c.end()?;
         c.submit_wait()?;
-        self.pos = 0;
+        (self.pos, self.begun, self.mtp_at) = (0, 0, 0);
         self.kv_hot = 0;
         self.last_nt = 1;
         self.from = 0;
@@ -1000,6 +1006,7 @@ impl Engine {
     /// it; KV and pooled keys need no copy: positions are written before they are read).
     pub fn save(&mut self) -> Result<()> {
         self.settle()?;
+        self.catch_up()?;
         self.state_copy(self.pos, true)?;
         self.snap_at = Some(self.pos);
         Ok(())
@@ -1014,11 +1021,12 @@ impl Engine {
     pub fn restore(&mut self) -> Result<()> {
         let at = self.snap_at.ok_or_else(|| anyhow::anyhow!("nothing saved"))?;
         self.state_copy(at, false)?;
-        self.pos = at;
+        (self.pos, self.begun, self.mtp_at) = (at, at.saturating_sub(1), at);
         // the ring may have moved on: older positions are read from their 2-bit blocks
         self.kv_hot = self.kv_hot.min(at.saturating_sub(NT - 1) & !3);
         self.from = 0;
         self.pre = None;
+        self.dvocab.iter_mut().for_each(|d| d.back(at));
         self.tokens.truncate(at);
         self.imgs.retain(|i| i.start < at);
         Ok(())
@@ -1089,6 +1097,10 @@ impl Engine {
     pub fn add_image(&mut self, key: u64, start: usize, nx: usize, ny: usize, emb: Vec<f32>) -> Result<()> {
         ensure!(start >= self.pos, "bad image placement");
         convo::add_image(&mut self.imgs, D, (key, start, nx, ny), emb)
+    }
+
+    pub fn has_image(&self, start: usize) -> bool {
+        self.imgs.iter().any(|im| im.start == start)
     }
 
     /// The RoPE position (time, height, width) of slot s.
@@ -1190,6 +1202,11 @@ impl Engine {
         let nt = toks.len();
         ensure!((1..=NT).contains(&nt), "1 to {NT} tokens per step");
         ensure!(self.pos + nt <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        if self.has_mtp() && self.mtp_at <= self.pos {
+            // without a draft: its rows must have no gap (stale memory there can hang the GPU)
+            self.catch_up()?;
+            self.draft_history(&toks[..1])?;
+        }
         self.observe()?;
         self.cache.set_kv(self.kv_bytes(self.pos + nt + 1))?; // + 1: the MTP row a draft may add
         let pre = self.upload(toks);
@@ -1211,6 +1228,7 @@ impl Engine {
         served?;
         self.from = 0;
         self.last_nt = nt;
+        self.begun = self.pos;
         self.pos += nt;
         self.routes_seen = self.routes.read(0, 8 * self.n_layers * nt);
         Ok(nt)
@@ -1225,6 +1243,7 @@ impl Engine {
         }
         assert!(n < self.last_nt && self.from == 0, "rewind only within the last verify");
         self.pos -= n;
+        self.mtp_at = self.mtp_at.min(self.pos);
         self.tokens.truncate(self.pos);
         self.from = (self.last_nt - n) as u32;
     }
@@ -1269,17 +1288,43 @@ impl Engine {
         self.update_draft(toks, false)
     }
 
-    fn update_draft(&mut self, toks: &[u32], output: bool) -> Result<()> {
+    /// The MTP block's inputs for `toks` from position `at` on.
+    fn upload_draft(&mut self, toks: &[u32], at: usize) -> Result<()> {
         let nt = toks.len();
         ensure!(self.has_mtp() && (1..=NT).contains(&nt), "no MTP block, or not 1 to {NT} rows");
         let hot = self.hot(self.pos + 1);
-        self.io.write(128, &[(self.pos + 1 - nt) as u32, 0, hot]);
-        self.put_rpos(self.pos + 1 - nt, nt);
+        self.io.write(128, &[at as u32, 0, hot]);
+        self.put_rpos(at, nt);
         let mut x = vec![0f32; D * nt];
         for (x, &t) in x.chunks_exact_mut(D).zip(toks) {
             row(&self.w.tok_embd, t as usize, x);
         }
         self.io.write(256 + 8 * D * NT, &x);
+        Ok(())
+    }
+
+    /// Gives the MTP block the rows it lacks, those of accepted drafts, so that the next draft is of one token again.
+    fn catch_up(&mut self) -> Result<()> {
+        let at = self.begun + 1;
+        if !self.has_mtp() || at >= self.pos {
+            return Ok(());
+        }
+        let rows = self.tokens[at..self.pos].to_vec();
+        self.upload_draft(&rows, at)?;
+        self.mrows[rows.len() - 1].submit()?;
+        self.mrows[rows.len() - 1].wait()?;
+        let (c, h, row) = (Cmd::new(&self.ctx)?, self.g.s.h - self.state.addr, (HC * D * 4) as u64);
+        c.begin(false)?;
+        c.copy(&self.state, h + rows.len() as u64 * row, &self.state, h, row).host_barrier().end()?;
+        c.submit_wait()?;
+        (self.begun, self.mtp_at) = (self.pos - 1, self.pos);
+        Ok(())
+    }
+
+    fn update_draft(&mut self, toks: &[u32], output: bool) -> Result<()> {
+        let nt = toks.len();
+        self.upload_draft(toks, self.pos + 1 - nt)?;
+        self.mtp_at = self.pos + 1;
         let cmd = if output { &self.mcmds[nt - 1] } else { &self.mrows[nt - 1] };
         cmd.submit()?;
         // while the GPU drafts (the MTP block reads its own experts and inputs): the next verify's first token
@@ -1352,6 +1397,7 @@ impl Engine {
             return self.step(tokens[0]);
         }
         self.settle()?;
+        self.catch_up()?;
         self.observe()?;
         self.pre = None;
         let top = self.g.cfg.idx_top_k / self.g.cfg.kpool;
@@ -1454,6 +1500,7 @@ impl Engine {
                 );
             }
             self.pos += chunk.len();
+            (self.begun, self.mtp_at) = (self.pos - 1, self.pos);
             logits = self.read_logits(0);
             if !progress(done) {
                 logits.clear();
@@ -1827,7 +1874,7 @@ impl Graph {
     /// q2r: writes the 2-bit blocks that the n tokens at `params`' position complete in layer `l`. No barrier after.
     fn cold_kv(&self, r: &Rec<'_, Pipes>, l: &LayerA, params: u64, n: usize) {
         if let (KV_Q2R, MixA::Attn { kc, vc, .. }) = (self.kvf, &l.mix) {
-            let push = Push::new().u64(*kc).u64(*vc).u64(params).u32(self.pg).u32(n as u32);
+            let push = Push::new().u64(*kc).u64(*vc).u64(params).u32(self.pg).u32(n as u32).u32(IK_RING as u32 - 1);
             r.go("cold_kv", &r.p.cold_kv, [4, (n as u32 + 2) / 4 + 1, 1], push, false);
         }
     }
@@ -2271,6 +2318,11 @@ impl DraftVocab {
 
     pub fn lin(&self) -> Lin {
         Lin::gguf(self.ty, self.buf.addr, self.token.len(), self.k)
+    }
+
+    /// The history was cut to `n` tokens: what follows them is new.
+    pub fn back(&mut self, n: usize) {
+        self.seen = self.seen.min(n);
     }
 
     /// Adds the history's new tokens and `toks`.

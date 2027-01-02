@@ -2,10 +2,10 @@
 
 use super::{Channel, Ev, Finish, Stream, Value};
 
-const TOOL: u32 = 9;
-const ARGS: u32 = 32;
-const THINK: u32 = 34;
-const THINK_END: u32 = 35;
+pub(in crate::chat) const TOOL: u32 = 9;
+pub(in crate::chat) const ARGS: u32 = 32;
+pub(in crate::chat) const THINK: u32 = 34;
+pub(in crate::chat) const THINK_END: u32 = 35;
 
 #[derive(Default)]
 pub(super) struct Nemo {
@@ -19,12 +19,8 @@ impl Nemo {
         if self.thinking { Channel::QwenThink } else { Channel::Text }
     }
 
-    pub(super) fn push(&mut self, tok: &text::Tokenizer, t: u32, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
-        self.push_raw(t, &tok.token_bytes(t), tok.is_special(t), stream, out)
-    }
-
     /// Processes one token given its id, bytes and whether the tokenizer calls it special.
-    fn push_raw(&mut self, t: u32, bytes: &[u8], special: bool, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+    pub(super) fn push(&mut self, t: u32, bytes: &[u8], special: bool, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
         match t {
             THINK | THINK_END | TOOL => {
                 self.end(stream, out);
@@ -47,16 +43,13 @@ impl Nemo {
         None
     }
 
-    /// Sends what is held back, and the call: as text if it is malformed or was cut off, rather than dropping it.
+    /// Sends what is held back, and the call.
     pub(super) fn end(&mut self, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) {
         stream.flush(self.channel(), out);
         let Some((name, args)) = self.call.take() else { return };
-        let json = args.as_deref().map(|a| serde_json::from_str(if a.trim().is_empty() { "{}" } else { a }));
-        if let Some(Ok(args @ Value::Object(_))) = json && !name.trim().is_empty() {
-            stream.tool(name.trim().to_string(), args, out);
-        } else {
-            stream.emit(name + &args.unwrap_or_default(), Channel::Text, out);
-        }
+        let json = args.as_deref().map(|a| serde_json::from_str::<Value>(if a.trim().is_empty() { "{}" } else { a }));
+        let call = json.and_then(Result::ok).filter(|a| a.is_object() && !name.trim().is_empty()).map(|a| (name.trim().to_string(), a));
+        stream.call(name + &args.unwrap_or_default(), call, out);
     }
 }
 
@@ -70,14 +63,14 @@ mod tests {
         let mut out = |ev| {
             evs.push(match ev {
                 Ev::Think(s) => ("think", s),
-                Ev::Text(s) => ("text", s),
+                Ev::Text(s, _) => ("text", s),
                 Ev::Tool { name, args } => ("tool", format!("{name} {args}")),
                 _ => unreachable!(),
             });
             true
         };
         for &(t, text) in parts {
-            assert!(p.push_raw(t, text.unwrap_or("[X]").as_bytes(), text.is_none(), &mut stream, &mut out).is_none());
+            assert!(p.push(t, text.unwrap_or("[X]").as_bytes(), text.is_none(), &mut stream, &mut out).is_none());
         }
         p.end(&mut stream, &mut out);
         (evs, stream.tools_called)

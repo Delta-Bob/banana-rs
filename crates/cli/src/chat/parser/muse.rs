@@ -49,22 +49,12 @@ impl MuseParser {
         let body = String::from_utf8_lossy(&self.tool).into_owned();
         self.tool.clear();
         let MuseMode::Tool(recipient) = &self.mode else { return };
-        if let Some((name, args)) = parse_atem(&body, recipient, &stream.tools) {
-            stream.tool(name, args, out);
-        } else if !body.trim().is_empty() {
-            // Malformed tool markup: keep it as visible text rather than dropping it.
-            stream.emit(body, Channel::Text, out);
-        }
-    }
-
-    pub(super) fn push(&mut self, tok: &text::Tokenizer, t: u32, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
-        let bytes = tok.token_bytes(t);
-        let special = tok.is_special(t);
-        self.push_raw(t, &bytes, special, stream, out)
+        let call = parse_atem(&body, recipient, &stream.tools);
+        stream.call(body, call, out);
     }
 
     /// Processes one token given its id, bytes and whether the tokenizer calls it special.
-    fn push_raw(&mut self, t: u32, bytes: &[u8], special: bool, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
+    pub(super) fn push(&mut self, t: u32, bytes: &[u8], special: bool, stream: &mut Stream, out: &mut dyn FnMut(Ev) -> bool) -> Option<Finish> {
         let ids = self.ids;
         if t == ids.start {
             match self.mode {
@@ -213,7 +203,7 @@ mod tests {
         match ev {
             Ev::Start { .. } | Ev::Wait | Ev::Progress(..) => ("start".into(), String::new()),
             Ev::Think(s) => ("think".into(), s),
-            Ev::Text(s) => ("text".into(), s),
+            Ev::Text(s, _) => ("text".into(), s),
             Ev::Tool { name, args } => ("tool".into(), format!("{name}:{args}")),
         }
     }
@@ -224,7 +214,7 @@ mod tests {
             let special = tok.is_some();
             let t = tok.unwrap_or(99);
             let Format::Muse(m) = &mut p.format else { unreachable!() };
-            let f = m.push_raw(t, bytes, special, &mut p.stream, &mut |ev| {
+            let f = m.push(t, bytes, special, &mut p.stream, &mut |ev| {
                 evs.push(ev_detail(ev));
                 true
             });

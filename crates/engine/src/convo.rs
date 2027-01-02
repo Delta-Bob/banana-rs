@@ -50,6 +50,12 @@ pub fn reusable(tokens: &[u32], old: &[Image], ends: impl Iterator<Item = usize>
     ends.filter(|&at| at <= common && at < ids.len()).max().unwrap_or(0)
 }
 
+/// Whether conversations that take `need` bytes of host memory in all may be parked, `parked` being there already, of at most
+/// `most`, and leave programs some.
+pub fn fits(need: u64, parked: usize, most: u64) -> bool {
+    need <= most && mem_available().is_none_or(|m| m + parked as u64 >= need + (2 << 30))
+}
+
 /// Bytes of RAM programs can still take: the page cache included, and the pages the GPU's driver keeps from programs that
 /// have ended (many GiB after a model with experts in RAM), which the kernel gives out too but leaves out of MemAvailable.
 pub fn mem_available() -> Option<u64> {

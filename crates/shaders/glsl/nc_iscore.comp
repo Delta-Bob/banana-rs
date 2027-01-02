@@ -12,9 +12,20 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint WS = 1u;   // floats per token in wts
+layout(constant_id = 1) const uint KVF = 2u;  // 3 (q2r): keys of 4 bits, see nc_attn_prep
 layout(push_constant) uniform P { uint64_t iqr; uint64_t pooled; uint64_t scores; uint64_t params; uint t0; uint g; uint stride; uint pg; uint kvf; uint64_t wts; } p;
 shared uvec4 As[512 * 4];   // 32 of the 128 columns of all query rows, then the keys [2][16][16]
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared uint lut[KVF == 3u ? 256 : 1];         // two levels as halves, by byte
+// 8 values of key `i` of a page, from 8 part on
+uvec4 load_key(uint64_t page, uint i, uint part) {
+    if (KVF != 3u) return RoVec4(page).v[16u * i + part];
+    RwU32 k = RwU32(page + uint64_t(i * 72u));
+    uint w = k.v[2u + part];
+    f16vec2 s = f16vec2(unpackFloat2x16(k.v[part >> 3] >> (16u * (part >> 2 & 1u))).x);
+    return uvec4(packFloat2x16(unpackFloat2x16(lut[w & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 8 & 255u]) * s),
+                 packFloat2x16(unpackFloat2x16(lut[w >> 16 & 255u]) * s), packFloat2x16(unpackFloat2x16(lut[w >> 24]) * s));
+}
 uint ordered(uint x) { uint neg = (x >> 15 & 0x10001u) * 0xffffu; return x ^ (neg | 0x80008000u); }   // both halves
 
 void main() {
@@ -22,6 +33,7 @@ void main() {
     uint tb = 128u * gl_WorkGroupID.y, nt = min(128u, p.g - tb), pos0 = RwU32(p.params).v[0] + p.t0 + tb;
     uint nvmax = pos0 + nt, b0 = 256u * gl_WorkGroupID.x;
     if (b0 >= nvmax) return;
+    if (KVF == 3u) lut[tid] = pack16(KV_LEVELS[tid & 15u], KV_LEVELS[tid >> 4]);   // (256 threads; the barriers below are behind it)
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[32];   // [16 rows][16 of the 128 columns]
     [[unroll]] for (uint c = 0u; c < 4u; c++) {
         // (rows past the last token are its)
@@ -42,14 +54,14 @@ void main() {
         [[unroll]] for (uint h = 0u; h < 4u; h++) w[j][h][e] = F32(p.wts).v[(p.t0 + tb + min(ti, nt - 1u)) * WS + h] * inversesqrt(512.0);
     }
     // 16 keys at a time, in two places in turn; the next ones are on their way meanwhile
-    RoVec4 page = RoVec4(p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 12));
+    uint64_t page = p.pooled + uint64_t(b0 >> 8) * (uint64_t(p.pg) << 12);
     uint n = min(256u, nvmax - b0);
-    uvec4 key = page.v[tid];
+    uvec4 key = load_key(page, tid >> 4, tid & 15u);
     for (uint bt = 0u; bt < n; bt += 16u) {
         uint at = (bt & 16u) * 16u;
         As[at + tid] = key;
         barrier();
-        if (bt + 16u < n) key = page.v[16u * bt + 256u + tid];
+        if (bt + 16u < n) key = load_key(page, bt + 16u + (tid >> 4), tid & 15u);
         ACC c[4];
         [[unroll]] for (uint j = 0u; j < 4u; j++) c[j] = ACC(0.0);
         [[unroll]] for (uint k = 0u; k < 8u; k++) {

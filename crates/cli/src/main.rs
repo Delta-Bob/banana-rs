@@ -10,7 +10,7 @@ mod video;
 mod speculate;
 mod hub;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -43,11 +43,11 @@ enum Cmd {
         #[arg(short, long)]
         model: Option<String>,
         /// Context, in tokens: a pool that all conversations share, the only thing that sizes the KV cache. Each one can
-        /// grow to --max-len of it; when it is full, the newest one pauses until there is room. Qwen4 and NemoChonk have one at a time.
+        /// grow to --max-len of it; when it is full, the newest one pauses until there is room. Qwen4's and NemoChonk's take turns in it instead: each can have all of it.
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// The most tokens one conversation can have, never more than -c. Default: the length the model was trained for
-        /// (Muse 1048576, Qwen4 262144). Longer prompts are rejected.
+        /// (1048576, all of them). Longer prompts are rejected.
         #[arg(long)]
         max_len: Option<usize>,
         /// Allows a --max-len past the length the model was trained for, where its answers are untested.
@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q4r", "q2r"])]
         kv: String,
         /// The most requests to work on at once. By default as many as the context pool and memory allow, up to 16; others wait.
-        /// Muse only: Qwen4 and NemoChonk take one after the other.
+        /// Muse works on all of them together; Qwen4 and NemoChonk give each a turn of a second or more.
         #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=16))]
         parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
@@ -133,7 +133,7 @@ fn base_model(g: &model::gguf::Gguf) -> Result<String> {
 /// The context a model was trained for, by its architecture.
 fn trained_len(arch: &str) -> usize {
     match arch {
-        "muse-glimmer" => 1 << 20,
+        "muse-glimmer" | "qwen4exp" | "nemochonk" => 1 << 20,
         _ => 262144,
     }
 }
@@ -242,12 +242,13 @@ impl Router {
         let cap = conversation_cap(s, trained_len(arch), self.build.map_or(fallback.as_str(), |b| b.name))?;
         let mut m = chat::Model::load(&g, path, mmproj.as_deref(), draft.as_deref(), cap, &s.kv, s.spec, (s.parallel, s.ctx))?;
         let sp = m.sampling;
-        let ctx = if m.runs() {
+        let ctx = if m.together() {
             let (seats, full) = (m.seats(), s.ctx / m.ctx);
             let fit = if full < seats { format!("{full} at the full {}, or up to {seats} shorter ones", m.ctx) } else { format!("{seats}, each up to the full {}", m.ctx) };
             format!("{} tokens, conversations at once: {fit}", s.ctx)
         } else {
-            format!("{} tokens", m.ctx)
+            let seats = m.seats();
+            format!("{} tokens, up to {seats} conversations taking turns", m.ctx)
         };
         eprintln!("  context   {ctx}, {} KV, {}", s.kv, if m.spec { format!("{drafter} speculative decoding") } else { "plain decode".into() });
         eprintln!("  defaults  temp {}, top_k {}, top_p {}, min_p {}", sp.temp, sp.top_k, sp.top_p, sp.min_p);
@@ -477,26 +478,89 @@ impl Queue {
     }
 }
 
-/// Serves the jobs: Qwen4 one after the other, Muse as many at once as it has room for.
+/// The requests that are being answered, by id.
+type Jobs = HashMap<usize, JobReply>;
+
+/// What a round sees of the clients.
+struct Live<'a> {
+    jobs: &'a mut Jobs,
+    queue: &'a mut Queue,
+    /// What the status says, which a long step keeps up to date, and the run of each row.
+    rows: Vec<(chat::Id, Row)>,
+    model: log::Model,
+    beat: &'a mut Instant,
+}
+
+impl chat::Clients for Live<'_> {
+    fn event(&mut self, id: chat::Id, ev: chat::Ev) -> bool {
+        let Some(job) = self.jobs.get_mut(&id.0) else { return false };
+        let chat::Ev::Progress(doing, n) = ev else { return job.out.ev(id.1, ev) };
+        self.queue.tend();
+        if let Doing::Reading { at, .. } | Doing::Writing { context: at, .. } = doing {
+            self.model.context.0 = at;
+        }
+        if let Some((_, row)) = self.rows.iter_mut().find(|r| r.0 == id) {
+            (row.doing, row.n) = (doing, n);
+        }
+        log::status(false, || Now { rows: self.rows.iter().map(|r| r.1.clone()).collect(), queued: self.queue.jobs.len(), model: Some(self.model.clone()) });
+        if self.beat.elapsed().as_secs() < 2 {
+            return true;
+        }
+        *self.beat = Instant::now();
+        // (that another one's client has gone shows in its own events)
+        let mut alive = true;
+        for (&i, job) in self.jobs.iter_mut() {
+            alive &= job.out.ping() || i != id.0;
+        }
+        alive
+    }
+
+    fn waiting(&mut self) -> bool {
+        self.queue.tend();
+        !self.queue.jobs.is_empty()
+    }
+}
+
+/// Ends a run, and its request if that was its last one or failed.
+fn end(jobs: &mut Jobs, id: chat::Id, result: Result<chat::Done>) {
+    let Some(job) = jobs.get_mut(&id.0) else { return };
+    let all = match result {
+        Ok(d) => match job.out.end(id.1, d) {
+            Some(d) => Ok(d),
+            None => return,
+        },
+        Err(e) => Err(e),
+    };
+    jobs.remove(&id.0).unwrap().finish(all);
+}
+
+/// Serves the jobs, as many at once as the model has room for.
 fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()> {
     let mut id = 0;
     let mut waiting = Queue { rx, jobs: VecDeque::new(), beat: Instant::now() };
-    let mut active: Vec<(JobReply, chat::Run)> = Vec::new();
-    // those that wait for room: paused ones, then a new one
-    let mut pending: Vec<(JobReply, chat::Run)> = Vec::new();
+    let mut jobs = Jobs::new();
+    let mut active: Vec<chat::Run> = Vec::new();
+    // those that wait for room: paused ones, then those of a new request
+    let mut pending: Vec<chat::Run> = Vec::new();
     // time that decoding is owed for a long prompt's chunks
     let mut owed = Duration::ZERO;
     let mut turn = 0usize;
+    let mut beat = Instant::now();
     loop {
+        // (a request fails as a whole)
+        active.retain(|r| jobs.contains_key(&r.id.0));
+        pending.retain(|r| jobs.contains_key(&r.id.0));
         let idle = active.is_empty() && pending.is_empty() && waiting.jobs.is_empty();
-        log::status(idle, || {
-            let row = |(j, r): &(JobReply, chat::Run), doing| Row { id: r.id, at: j.at, doing, n: r.counts() };
-            Now {
-                rows: active.iter().map(|a| row(a, a.1.doing(active.iter().map(|a| &a.1))))
-                    .chain(pending.iter().map(|p| row(p, Doing::Waiting("for room in the context pool")))).collect(),
-                queued: waiting.jobs.len(),
-                model: router.m.as_mut().map(|m| log::Model { name: router.build.map_or(m.name.clone(), |b| b.name.into()), max_len: m.ctx, context: m.context() }),
-            }
+        let build = router.build;
+        let model = |m: &mut chat::Model| log::Model { name: build.map_or(m.name.clone(), |b| b.name.into()), max_len: m.ctx, context: m.context() };
+        let rows = |active: &[chat::Run], pending: &[chat::Run], jobs: &Jobs| -> Vec<(chat::Id, Row)> {
+            let row = |r: &chat::Run, doing| (r.id, Row { id: r.id.0, at: jobs[&r.id.0].at, doing, n: r.counts() });
+            active.iter().map(|r| row(r, r.doing(active.iter()))).chain(pending.iter().map(|r| row(r, Doing::Waiting("for room in the context pool")))).collect()
+        };
+        log::status(idle, || Now {
+            rows: rows(&active, &pending, &jobs).into_iter().map(|r| r.1).collect(),
+            queued: waiting.jobs.len(),
+            model: router.m.as_mut().map(model),
         });
         if idle {
             match waiting.rx.recv() {
@@ -521,7 +585,6 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                     reject(id, job, &e);
                     continue;
                 }
-                let build = router.build;
                 let m = match router.model() {
                     Ok(m) => m,
                     Err(e) => {
@@ -529,71 +592,52 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
                         continue;
                     }
                 };
-                let Some((mut reply, g)) = prepare_job(m, id, job) else { continue };
-                if !m.runs() {
-                    let mut beat = Instant::now();
-                    let (of, name, at) = (m.ctx, build.map_or(m.name.clone(), |b| b.name.into()), reply.at);
-                    let result = m.generate(&g, &mut |ev| {
-                        waiting.tend();
-                        if let chat::Ev::Progress(doing, n) = ev {
-                            let context = match doing { Doing::Writing { context, .. } => context, Doing::Reading { at, .. } => at, Doing::Waiting(_) => 0 };
-                            let model = || Some(log::Model { name: name.clone(), max_len: of, context: (context, of, of) });
-                            log::status(false, || Now { rows: vec![Row { id, at, doing, n }], queued: waiting.jobs.len(), model: model() });
-                            if beat.elapsed().as_secs() < 2 {
-                                return true;
-                            }
-                            beat = Instant::now();
-                        }
-                        reply.out.ev(ev)
-                    });
-                    reply.finish(result);
-                    continue;
-                }
-                match m.start(&g, id) {
-                    Ok(run) => pending.push((reply, run)),
+                let Some((reply, g)) = prepare_job(m, id, job) else { continue };
+                match (0..g.n).map(|i| m.start(&g, (id, i))).collect::<Result<Vec<_>>>() {
+                    Ok(runs) => {
+                        pending = runs;
+                        jobs.insert(id, reply);
+                    }
                     Err(e) => {
                         reply.finish(Err(e));
                         continue;
                     }
                 }
             }
-            match router.model()?.seat(&mut pending[0].1, &mut runs(&mut active)) {
+            match router.model()?.seat(&mut pending[0], &mut active.iter_mut().collect::<Vec<_>>()) {
                 Ok(true) => active.push(pending.remove(0)),
                 Ok(false) => break,
-                Err(e) => pending.remove(0).0.finish(Err(e)),
+                Err(e) => {
+                    let id = pending.remove(0).id;
+                    end(&mut jobs, id, Err(e));
+                    pending.retain(|r| r.id.0 != id.0);
+                }
             }
         }
-        for i in (0..pending.len()).rev() {
-            let (reply, run) = &mut pending[i];
-            if !run.alive(&mut |ev| reply.out.ev(ev)) {
-                let (reply, run) = pending.remove(i);
-                reply.finish(Ok(run.stopped()));
-            }
-        }
+        gone(&mut pending, &mut jobs);
         if active.is_empty() {
             continue;
         }
         let m = router.model()?;
-        while active.len() > 1 && !m.fits(&runs(&mut active))? {
-            let i = (0..active.len()).max_by_key(|&i| active[i].1.id).unwrap();
-            let (reply, mut run) = active.remove(i);
+        while active.len() > 1 && !m.fits(&active.iter_mut().collect::<Vec<_>>())? {
+            let i = (0..active.len()).max_by_key(|&i| active[i].id).unwrap();
+            let mut run = active.remove(i);
             m.pause(&mut run);
-            log::line(&request(run.id, &log::yellow("paused"), "the context pool is full"));
-            pending.insert(0, (reply, run));
+            log::line(&request(run.id.0, &log::yellow("paused"), "the context pool is full"));
+            pending.insert(0, run);
         }
         let t = Instant::now();
+        let mut live = Live { rows: rows(&active, &pending, &jobs), model: model(m), jobs: &mut jobs, queue: &mut waiting, beat: &mut beat };
         // prompts first: rounds pay with many sessions. Only a long prompt shares the time with those that already decode, beyond
         // what they get in its steps
-        let decoding = active.iter().any(|(_, r)| r.left() == 0);
-        let waits: Vec<bool> = active.iter().map(|(_, r)| r.waits(active.iter().map(|a| &a.1))).collect();
-        let (mut at, mut outs, mut runs, mut prompts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (i, (reply, run)) in active.iter_mut().enumerate() {
+        let (count, decoding) = (active.len(), active.iter().any(|r| r.left() == 0));
+        let waits: Vec<bool> = active.iter().map(|r| r.waits(active.iter())).collect();
+        let (mut runs, mut prompts) = (Vec::new(), Vec::new());
+        for (run, waits) in active.iter_mut().zip(waits) {
             if run.left() == 0 {
-                at.push(i);
-                outs.push(&mut reply.out);
                 runs.push(run);
-            } else if !waits[i] && (!decoding || owed.is_zero()) {
-                prompts.push((reply.at, run));
+            } else if !waits && (!decoding || owed.is_zero() || !m.together()) {
+                prompts.push((live.jobs[&run.id.0].at, run));
             }
         }
         // the shortest first; but every third step is for the one that came first, or a long one might never get through
@@ -607,29 +651,34 @@ fn work(mut router: Router, rx: mpsc::Receiver<Job>, pinned: bool) -> Result<()>
         }
         let mut prompts: Vec<_> = prompts.into_iter().map(|p| p.1).collect();
         let long = decoding && prompts.first().is_some_and(|r| r.left() > LONG);
-        match m.round(&mut prompts, &mut runs, &mut |i, ev| outs[i].ev(ev)) {
-            Ok(done) => for (i, d) in done.into_iter().rev() {
-                active.remove(at[i]).0.finish(Ok(d));
+        match m.round(&mut prompts, &mut runs, count, &mut live) {
+            Ok(done) => for (id, d) in done {
+                active.retain(|r| r.id != id);
+                end(&mut jobs, id, d);
             },
             // the engine's state is unknown: none of them can go on
-            Err(e) => for (reply, _) in active.drain(..) {
-                reply.finish(Err(anyhow::anyhow!("{e:#}")));
+            Err(e) => for run in active.drain(..) {
+                end(&mut jobs, run.id, Err(anyhow::anyhow!("{e:#}")));
             },
         }
         owed = if long { t.elapsed() } else { owed.saturating_sub(t.elapsed()) };
-        // prompts also need signs of life
-        for i in (0..active.len()).rev() {
-            let (reply, run) = &mut active[i];
-            if run.left() > 0 && !run.alive(&mut |ev| reply.out.ev(ev)) {
-                let (reply, run) = active.remove(i);
-                reply.finish(Ok(run.stopped()));
-            }
-        }
+        // prompts also need signs of life, and those that wait for their turn
+        active.retain(|r| jobs.contains_key(&r.id.0));
+        gone(&mut active, &mut jobs);
     }
 }
 
-fn runs(active: &mut [(JobReply, chat::Run)]) -> Vec<&mut chat::Run> {
-    active.iter_mut().map(|(_, r)| r).collect()
+/// Ends the `runs` whose clients are gone.
+fn gone(runs: &mut Vec<chat::Run>, jobs: &mut Jobs) {
+    runs.retain_mut(|run| {
+        let Some(job) = jobs.get_mut(&run.id.0) else { return false };
+        let answer = run.id.1;
+        let alive = run.alive(&mut |ev| job.out.ev(answer, ev));
+        if !alive {
+            end(jobs, run.id, Ok(run.stopped()));
+        }
+        alive
+    });
 }
 
 /// Prompts longer than this take turns with decoding.
@@ -667,6 +716,7 @@ struct JobReply {
 }
 
 impl JobReply {
+    /// What all its answers took, or an error.
     fn finish(self, result: Result<chat::Done>) {
         let Self { api, id, at, about, req, out } = self;
         match result {
@@ -741,14 +791,13 @@ fn post_routes() {
 fn conversation_caps() {
     let s = |ctx, max_len, max_len_override| Settings { ctx, max_len, max_len_override, kv: "q4r".into(), parallel: 16, spec: true, vision: true, ablate: None };
     let (muse, qwen4) = (trained_len("muse-glimmer"), trained_len("qwen4exp"));
-    assert_eq!((muse, qwen4), (1 << 20, 262144));
+    assert_eq!((muse, qwen4), (1 << 20, 1 << 20));
     // the trained length, clamped to the pool
     assert_eq!(conversation_cap(&s(262144, None, false), muse, "muse").unwrap(), 262144);
     assert_eq!(conversation_cap(&s(524288, None, false), muse, "muse").unwrap(), 524288);
     assert_eq!(conversation_cap(&s(2 << 20, None, false), muse, "muse").unwrap(), 1 << 20);
-    assert_eq!(conversation_cap(&s(1 << 20, None, false), qwen4, "qwen4").unwrap(), 262144);
     // --max-len below it, and past it only with the override
     assert_eq!(conversation_cap(&s(1 << 20, Some(131072), false), muse, "muse").unwrap(), 131072);
-    assert!(conversation_cap(&s(1 << 20, Some(524288), false), qwen4, "qwen4").is_err());
-    assert_eq!(conversation_cap(&s(1 << 20, Some(524288), true), qwen4, "qwen4").unwrap(), 524288);
+    assert!(conversation_cap(&s(2 << 20, Some(2 << 20), false), qwen4, "qwen4").is_err());
+    assert_eq!(conversation_cap(&s(2 << 20, Some(2 << 20), true), qwen4, "qwen4").unwrap(), 2 << 20);
 }

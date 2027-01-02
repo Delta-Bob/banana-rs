@@ -69,12 +69,12 @@ void main() {
             // Keep the block size dynamic. Constant folding changed Q4R output on RADV.
             uint bs = p.kvf == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (128u / bs + 32u);   // record words
             fwht(t);
-            q4_put(RwU32(p.kc + pa), o, t, bs);
+            q4_put(RwU32(p.kc + pa), o, t, bs, 256u);
             barrier();
             xs[t] = pr.v[8704u + h * 256u + t];
             barrier();
             fwht(t);
-            q4_put(RwU32(p.vc + pa), o, t, bs);
+            q4_put(RwU32(p.vc + pa), o, t, bs, 256u);
         }
     } else if (g < 22u) {
         uint h = g - 18u;

@@ -1,7 +1,7 @@
 //! Conversations other ones replaced, parked in host memory (ordinary memory: the experts take almost all the GPU may map).
 
 use super::*;
-use crate::convo::{WORTH, mem_available, reusable};
+use crate::convo::{WORTH, fits, mem_available, reusable};
 
 /// What parked conversations may take (a full 262k one with q4r KV: 1.3 GiB), and what they leave to other programs.
 const PARKED: usize = 2 << 30;
@@ -15,28 +15,49 @@ pub(super) struct Parked {
     images: Vec<Image>,
     /// The KV pages.
     kv: Vec<u8>,
-    /// `Engine::snaps`
+    /// q2r: its ring, and where it begins.
+    ring: Vec<u8>,
+    hot: usize,
+    /// `Engine::snaps`, and the state at the end, if that is no snapshot.
     snaps: Vec<(usize, Vec<u8>)>,
+    end: bool,
 }
 
 impl Parked {
     fn bytes(&self) -> usize {
-        self.kv.len() + self.snaps.iter().map(|s| s.1.len()).sum::<usize>()
+        self.kv.len() + self.ring.len() + self.snaps.iter().map(|s| s.1.len()).sum::<usize>()
+    }
+
+    /// A copy of its first `at` tokens, one of its snapshots; `kv`: their bytes.
+    fn head(&self, at: usize, kv: usize) -> Self {
+        Self {
+            tokens: self.tokens[..at].to_vec(),
+            images: self.images.iter().filter(|im| im.start < at).cloned().collect(),
+            kv: self.kv[..kv].to_vec(),
+            ring: self.ring.clone(),
+            hot: self.hot,
+            snaps: self.snaps.iter().filter(|s| s.0 <= at).cloned().collect(),
+            end: false,
+        }
     }
 }
 
 impl Engine {
     /// Makes the conversation that shares the most with the prompt `ids` with `images` (first slot, content key) the active one,
-    /// cut to what they share; returns how many tokens. One that loses much by it is parked first.
-    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
+    /// cut to what they share; returns how many tokens. One that loses much by it is parked first; with `keep`, which means that
+    /// others are still being written, one that loses anything.
+    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)], keep: bool) -> Result<usize> {
         let len = self.tokens.len();
         let here = reusable(&self.tokens, &self.images, self.snaps.iter().map(|s| s.0).chain([len]), ids, images);
         let there = |p: &Parked| reusable(&p.tokens, &p.images, p.snaps.iter().map(|s| s.0), ids, images);
         let best = self.parked.iter().map(there).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > here);
-        let back = best.map(|(i, at)| (self.parked.remove(i), at));
+        let back = best.map(|(i, at)| {
+            let p = &self.parked[i];
+            (if keep && at < p.tokens.len() { p.head(at, self.kv_bytes(at)) } else { self.parked.remove(i) }, at)
+        });
         // (a turn that only loses its end, its reasoning for one, is still the same conversation)
-        if back.is_some() || here < len / 2 {
-            if let Err(e) = self.park(back.as_ref().map_or(0, |b| b.0.bytes())) {
+        if back.is_some() || here < if keep { len } else { len / 2 } {
+            if let Err(e) = self.park(back.as_ref().map_or(0, |b| b.0.bytes()), keep) {
                 eprintln!("  note      the last conversation is not kept: {e:#}");
             }
         }
@@ -46,18 +67,32 @@ impl Engine {
         }
     }
 
+    fn kv_bytes(&self, n: usize) -> usize {
+        n.div_ceil(256) * self.pg as usize * 4096
+    }
+
+    fn ring(&self) -> usize {
+        if self.kvf == KV_Q2R { self.bufs[4].size as usize } else { 0 }
+    }
+
+    /// Whether conversations of these lengths may all be parked.
+    pub fn parks(&self, lens: impl Iterator<Item = usize>) -> bool {
+        let of = |n: usize| self.kv_bytes(n) as u64 + self.ring() as u64 + (KEPT + 1) as u64 * self.bufs[1].size;
+        fits(lens.map(of).sum(), self.parked.iter().map(Parked::bytes).sum(), PARKED as u64)
+    }
+
     /// Copies the active conversation to host memory, if it is worth it and there is room beside `held` more bytes of parked
     /// ones; the oldest make room.
-    fn park(&mut self, held: usize) -> Result<()> {
-        if self.tokens.len() < WORTH {
+    fn park(&mut self, held: usize, short: bool) -> Result<()> {
+        if self.tokens.len() < if short { 1 } else { WORTH } {
             return Ok(());
         }
         let whole = self.catch_up()?;
         self.settle()?;
         let n = self.tokens.len();
-        let kv = n.div_ceil(256) * self.pg as usize * 4096;
+        let kv = self.kv_bytes(n);
         let state = self.bufs[1].size as usize;
-        let need = kv + (KEPT + 1) * state;
+        let need = kv + self.ring() + (KEPT + 1) * state;
         let free = || mem_available().is_none_or(|m| m as usize >= need + LEFT);
         while need <= PARKED && !self.parked.is_empty() && (held + need + self.parked.iter().map(Parked::bytes).sum::<usize>() > PARKED || !free()) {
             self.parked.remove(0);
@@ -71,28 +106,42 @@ impl Engine {
         for (at, b) in &self.snaps[self.snaps.len().saturating_sub(KEPT)..] {
             snaps.push((*at, self.fetch(&stage, b, state)?));
         }
-        if whole && snaps.last().is_none_or(|s| s.0 < n) {
+        let end = whole && snaps.last().is_none_or(|s| s.0 < n);
+        if end {
+            self.keep_tails()?;
             snaps.push((n, self.fetch(&stage, &self.bufs[1], state)?));
         }
         let kv = self.fetch(&stage, &self.x.buf, kv)?;
+        let ring = self.fetch(&stage, &self.bufs[4], self.ring())?;
         let images = self.images.iter().filter(|im| im.start < n).cloned().collect();
-        self.parked.push(Parked { tokens: self.tokens.clone(), images, kv, snaps });
+        self.parked.push(Parked { tokens: self.tokens.clone(), images, kv, ring, hot: self.hot, snaps, end });
         Ok(())
     }
 
     /// Makes the first `at` tokens of `p` active, `at` one of its snapshots.
     fn unpark(&mut self, p: Parked, at: usize) -> Result<usize> {
         self.reset()?;
-        let kv = at.div_ceil(256) * self.pg as usize * 4096;
+        let kv = self.kv_bytes(at);
         self.x.set_kv(kv as u64); // (moves the experts out of there)
         self.x.buf.write(0, &p.kv[..kv]);
+        if !p.ring.is_empty() {
+            let b = Buffer::new(&self.ctx, p.ring.len() as u64, Mem::Upload)?;
+            b.write(0, &p.ring);
+            self.copy_state(&b, &self.bufs[4])?;
+            self.hot = p.hot;
+        }
         for (to, state) in p.snaps.into_iter().filter(|s| s.0 <= at) {
             let b = Buffer::new(&self.ctx, state.len() as u64, Mem::Upload)?;
             b.write(0, &state);
-            self.snaps.push((to, b));
+            if to == at {
+                self.go_back(&b, at)?;
+            }
+            // (taking turns must not push out the snapshots that the next prompt may go on from)
+            if !(p.end && to == p.tokens.len()) {
+                self.snaps.push((to, b));
+            }
         }
-        self.copy_state(&self.snaps[self.snaps.len() - 1].1, &self.bufs[1])?;
-        (self.tokens, self.images, self.mtp_at) = (p.tokens, p.images, at);
+        (self.tokens, self.images, self.begun, self.mtp_at) = (p.tokens, p.images, at - 1, at);
         self.tokens.truncate(at);
         self.images.retain(|im| im.start < at);
         Ok(at)
@@ -103,7 +152,7 @@ impl Engine {
         if self.back == 0 {
             return Ok(());
         }
-        let [_, live, scratch, mid] = &self.bufs;
+        let [_, live, scratch, mid, _] = &self.bufs;
         let c = &self.cmds[0];
         c.begin(false)?.transfer_barrier();
         for l in &self.layers {
@@ -140,12 +189,22 @@ mod tests {
     /// it was. Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for its block's.
     #[test]
     fn conversations_take_turns() -> Result<()> {
+        take_turns("q4r")
+    }
+
+    /// (the prompts are longer than the ring)
+    #[test]
+    fn conversations_take_turns_q2r() -> Result<()> {
+        take_turns("q2r")
+    }
+
+    fn take_turns(kv: &str) -> Result<()> {
         let Ok(path) = std::env::var("NEMOCHONK_GGUF") else { return Ok(()) };
         let tok = text::Tokenizer::from_gguf(&Gguf::open(&path)?)?;
         let ids = tok.encode(concat!(include_str!("../nemochonk.rs"), include_str!("experts.rs"), include_str!("long.rs")), false);
         let ids: Vec<u32> = ids.into_iter().cycle().take(44000).collect();
         let mtp = std::env::var_os("NEMOCHONK_MTP");
-        let mut e = Engine::load_with(path, 262144, "q4r", mtp.as_ref().map(|p| p.as_ref()))?;
+        let mut e = Engine::load_with(path, 262144, kv, mtp.as_ref().map(|p| p.as_ref()))?;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         eprintln!("  {:.1} GiB of RAM left", gib(mem_available().unwrap_or(0)));
         // where it goes on, and the logits as the prompt and a reply go in, with drafts of which the last is wrong
@@ -154,7 +213,7 @@ mod tests {
         let drafts = |(l, ids): (&[f32], &[u32])| ids.iter().zip(l).map(|(&id, l)| (id, l.to_bits())).collect::<Scores>();
         let turn = |e: &mut Engine, prompt: &[u32], reply: &[u32]| -> Result<(usize, Vec<Scores>)> {
             let (vocab, bits) = (e.vocab, |l: &[f32]| (0..).zip(l).map(|(id, l)| (id, l.to_bits())).collect::<Scores>());
-            let at = e.resume(prompt, &[])?;
+            let at = e.resume(prompt, &[], false)?;
             let (most, last) = prompt.split_at(prompt.len() - 1);
             e.prefill(&most[at..])?;
             e.save()?;

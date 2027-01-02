@@ -18,7 +18,7 @@ void fwht(uint t) {
     barrier();
 }
 
-// 4-bit KV record (a scale per 32 values, 144 bytes) of the 256 rotated values in
+// 4-bit KV record (a scale per 32 values, 144 bytes) of the n = 256 rotated values (or a key of 128) in
 // xs at word o of r: the f16 scales (as words of 2), then 256 nibbles (value i in word i / 8, bits 4 (i % 8)), each
 // a code into the 16 Lloyd-Max levels of a unit Gaussian (KV_LEVELS): after the rotation the values are close to
 // Gaussian. A block's scale is the best of 16 candidates amax / c (one thread each) by squared error, refit by least squares to the
@@ -28,9 +28,9 @@ uint q4_code(float x, float inv) {
     uint m = uint(a > 0.25825) + uint(a > 0.52245) + uint(a > 0.79960) + uint(a > 1.09930) + uint(a > 1.43715) + uint(a > 1.84355) + uint(a > 2.40080);
     return x >= 0.0 ? 8u + m : 7u - m;
 }
-void q4_put(RwU32 r, uint o, uint t, uint bs) {
+void q4_put(RwU32 r, uint o, uint t, uint bs, uint n) {
     // thread (block t / 16, candidate t % 16): the candidate scale amax / (1.5 + 0.1 c), refit, its squared error
-    uint nb = 256u / bs, b0 = bs * (t / 16u);
+    uint nb = n / bs, b0 = bs * (t / 16u);
     if (t < nb * 16u) {
         float m = 0.0;
         for (uint i = 0u; i < bs; i++) m = max(m, abs(xs[b0 + i]));
@@ -51,7 +51,7 @@ void q4_put(RwU32 r, uint o, uint t, uint bs) {
     barrier();
     uint nsw = nb / 2u;
     if (t < nsw) r.v[o + t] = pack16(scales[2u * t], scales[2u * t + 1u]);
-    if (t < 32u) {
+    if (t < n / 8u) {
         float sc = scales[8u * t / bs], inv = sc > 0.0 ? 1.0 / sc : 0.0;
         uint w = 0u;
         for (uint i = 0u; i < 8u; i++) w |= q4_code(xs[8u * t + i], inv) << (4u * i);

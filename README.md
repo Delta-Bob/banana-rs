@@ -93,9 +93,9 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 |---|---|---|
 | `-m, --model <model>` | first supported model in hf cache | a name from `banana models` (downloaded if missing) |
 | `-c, --ctx-size <n>` | `262144` | the context pool in tokens: what all conversations share, and the only thing that sizes the kv cache |
-| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4 and nemochonk. never more than `-c`; longer prompts are rejected |
+| `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576, for all models. never more than `-c`; longer prompts are rejected |
 | `--max-len-override` | off | lets `--max-len` go past the trained length, where answers are untested |
-| `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
+| `--parallel <n>` | `16` | the most requests at the same time, if they fit in memory. 16 is the maximum. see [several agents](#several-agents-at-once) |
 | `--kv <format>` | `q4r` | KV cache format: `f16`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
@@ -109,16 +109,30 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 - `unsloth:UD-Q4_K_M` - qwen4-35b-a3b, unsloth's 4-bit
 - `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
-- `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit. only `f16` and `q4r` kv
+- `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit
 
-all of them do chat, reasoning, tools and images over openai/anthropic apis. muse does videos, too.
+all of them do chat, reasoning, tools and images over openai/anthropic apis. qwen4 and muse do videos, too.
+
+### What a request can ask for
+the same for every model:
+
+| openai | anthropic | what it does |
+|---|---|---|
+| `response_format` (`json_schema`, `json_object`) | `output_config.format` | the answer is json that follows the schema, always: other tokens can't be picked |
+| `tool_choice`: `required`, or a tool | `any`, or a `tool` | it has to call a tool, or that one. the arguments follow the tool's schema |
+| `parallel_tool_calls: false` | `disable_parallel_tool_use` | at most one call |
+| `frequency_penalty`, `presence_penalty` | | -2 to 2 |
+| `logprobs`, `top_logprobs` | | the probability of each token of the answer, and of up to 20 others |
+| `n` | | several answers to one prompt, up to 128 |
+
+the model can still think first, whatever the answer has to look like. a tool call that is malformed or cut off comes as text.
 
 ## Several agents at once
 send muse as many requests as you like: it decodes them together as long as they fit in the context pool (`-c`) and in memory, the others wait. if the pool runs full, the newest one pauses until there is room, and the oldest always goes on. what conversations have in common is read and stored once.
 
 any one conversation can grow to `--max-len` of the pool: by default the 1,048,576 tokens muse was trained for, or all of `-c` if that is less.
 
-qwen4 and nemochonk take one request after the other. agents can still take turns: the conversation that another one replaces is kept in system ram if there is room (up to 2 GiB for nemochonk, 5 for qwen4), so it isn't read again.
+qwen4 and nemochonk work on several requests, too, but not together: they take turns of a second or more. so a short one doesn't wait for a long one to end, but all of them together aren't faster than one after the other. each can have all of `-c`. the conversations that wait are kept in system ram (up to 2 GiB for nemochonk, 5 for qwen4), and so are older ones if there is room, so they aren't read again. a request whose conversation doesn't fit there waits for the others to end.
 
 each conversation needs ~150 MB of its own at a cap of 262k, ~230 MB at 1M, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 

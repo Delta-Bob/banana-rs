@@ -89,7 +89,8 @@ impl Engine {
         let (pos0, n) = (self.tokens.len(), toks.len());
         let heads = LONG / CHUNK * 256;
         for j in 0..n.div_ceil(CHUNK) {
-            long.input.write(j * 256, &[(pos0 + j * CHUNK) as u32, 0, 0]);
+            self.hot = hot_from(self.hot, (pos0 + (j + 1) * CHUNK).min(pos0 + n));
+            long.input.write(j * 256, &[(pos0 + j * CHUNK) as u32, 0, self.hot as u32]);
         }
         // SAFETY: mapped, and the GPU is idle
         self.embed(toks, pos0, unsafe { std::slice::from_raw_parts_mut(long.input.ptr().add(heads) as *mut f32, n * D) })?;

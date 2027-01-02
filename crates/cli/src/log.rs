@@ -220,6 +220,7 @@ pub struct Now {
 }
 
 /// A request: its number, when it came, and what it is at.
+#[derive(Clone)]
 pub struct Row {
     pub id: usize,
     pub at: Instant,
@@ -227,6 +228,7 @@ pub struct Row {
     pub n: Counts,
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub name: String,
     /// The most tokens of a conversation.

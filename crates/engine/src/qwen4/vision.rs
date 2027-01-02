@@ -25,8 +25,8 @@ pub struct Vision {
     g: Gguf,
     n_layer: usize,
     eps: f32,
-    /// the summed patch filter [E][3 x 16 x 16]
-    patch: Vec<f32>,
+    /// the patch filter: of images [E][3 x 16 x 16], both frames' summed, and of pairs of a video's [E][2 x 3 x 16 x 16]
+    patch: [Vec<f32>; 2],
     /// learned position embeddings [side][side][E]
     pos: Vec<f32>,
     side: usize,
@@ -53,6 +53,42 @@ pub fn target_size(w: usize, h: usize) -> (usize, usize) {
     (wb as usize, hb as usize)
 }
 
+/// The size of a video's `n` frames of w x h (Hugging Face's `Qwen3VLVideoProcessor` with the model's settings and
+/// `cap_pixels_per_frame`, as qwen-vl-utils has it): aspect kept, sides multiples of 32, up to 768 merged tokens, and 12288 for
+/// all pairs.
+pub fn frame_size(n: usize, w: usize, h: usize) -> (usize, usize) {
+    const F: f64 = (2 * PATCH) as f64;
+    const LEAST: usize = 4096;
+    const MOST: usize = 25_165_824;
+    let most = ((768 * 4 * PATCH * PATCH).min(MOST / n).max(LEAST * 105 / 100) * n) as f64;
+    let (mut wf, mut hf) = (w as f64, h as f64);
+    if wf < F || hf < F {
+        let scale = (F / wf).max(F / hf);
+        (wf, hf) = ((wf * scale).floor(), (hf * scale).floor());
+    }
+    let t = n.next_multiple_of(2) as f64;
+    let sides = [wf, hf].map(|v| (v / F).round_ties_even() * F);
+    let area = t * sides[0] * sides[1];
+    let sides = if area > most {
+        let beta = (t * wf * hf / most).sqrt();
+        [wf, hf].map(|v| F.max((v / beta / F).floor() * F))
+    } else if area < LEAST as f64 {
+        let beta = (LEAST as f64 / (t * wf * hf)).sqrt();
+        [wf, hf].map(|v| (v * beta / F).ceil() * F)
+    } else {
+        sides
+    };
+    (sides[0] as usize, sides[1] as usize)
+}
+
+#[test]
+fn frame_sizes() {
+    assert_eq!(frame_size(6, 640, 360), (640, 352));
+    assert_eq!(frame_size(6, 1920, 1080), (1152, 640)); // 768 tokens at most
+    assert_eq!(frame_size(768, 1920, 1080), (224, 128)); // the whole video's
+    assert_eq!(frame_size(2, 16, 16), (64, 64));
+}
+
 fn f32s(t: &Tensor) -> Vec<f32> {
     let mut v = vec![0f32; t.rows() * t.cols()];
     v.chunks_exact_mut(t.cols()).enumerate().for_each(|(r, o)| row(t, r, o));
@@ -66,7 +102,9 @@ impl Vision {
         ensure!(g.usize("clip.vision.embedding_length")? == E && g.usize("clip.vision.attention.head_count")? == HEADS, "unexpected ViT size");
         ensure!(g.usize("clip.vision.patch_size")? == PATCH && g.usize("clip.vision.spatial_merge_size")? == 2, "unexpected patching");
         ensure!(g.arr("clip.vision.is_deepstack_layers").map_or(true, |a| a.iter().all(|v| matches!(v, Value::Bool(false)))), "deepstack layers are not supported");
-        let patch: Vec<f32> = f32s(g.get("v.patch_embd.weight")?).iter().zip(f32s(g.get("v.patch_embd.weight.1")?)).map(|(a, b)| a + b).collect();
+        let (a, b) = (f32s(g.get("v.patch_embd.weight")?), f32s(g.get("v.patch_embd.weight.1")?));
+        let kp = 3 * PATCH * PATCH;
+        let patch = [a.iter().zip(&b).map(|(a, b)| a + b).collect(), a.chunks(kp).zip(b.chunks(kp)).flat_map(|(a, b)| [a, b]).flatten().copied().collect()];
         let pos = f32s(g.get("v.position_embd.weight")?);
         let side = ((pos.len() / E) as f64).sqrt() as usize;
         ensure!(side * side * E == pos.len(), "position embeddings are not square");
@@ -82,19 +120,24 @@ impl Vision {
         })
     }
 
-    /// The encoder's inputs for an RGB image (w x h, both multiples of 32: see `target_size`): (n patches, nx, ny,
-    /// pixels [n][3 x 16 x 16] in [-1, 1], position embeddings [n][E], RoPE (cos, sin) [n][36]), patches in 2 x 2
-    /// merge order (merged tokens row-major).
-    fn prep(&self, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, usize, Vec<f32>, Vec<f32>, Vec<(f32, f32)>)> {
-        ensure!(w.is_multiple_of(2 * PATCH) && h.is_multiple_of(2 * PATCH) && rgb.len() == 3 * w * h, "image size");
+    /// How many pairs of a video's frames of w x h `encode_pairs` takes: as much as the largest image.
+    pub fn pairs_at_once(w: usize, h: usize) -> usize {
+        (MAX_TOKENS / (w * h / (4 * PATCH * PATCH))).max(1)
+    }
+
+    /// The encoder's inputs for `items` of `K` RGB frames each (w x h, both multiples of 32: see `target_size`): (n patches of
+    /// one, its nx, ny, pixels [items][n][K][3 x 16 x 16] in [-1, 1], position embeddings [items][n][E], RoPE (cos, sin)
+    /// [items][n][36]), patches in 2 x 2 merge order (merged tokens row-major).
+    fn prep<const K: usize>(&self, items: &[[&[u8]; K]], w: usize, h: usize) -> Result<(usize, usize, usize, Vec<f32>, Vec<f32>, Vec<(f32, f32)>)> {
+        ensure!(w.is_multiple_of(2 * PATCH) && h.is_multiple_of(2 * PATCH) && items.iter().flatten().all(|f| f.len() == 3 * w * h), "image size");
         let (gw, gh) = (w / PATCH, h / PATCH);
         let (n, nx, ny) = (gw * gh, gw / 2, gh / 2);
         let kp = 3 * PATCH * PATCH;
         // (y, x) of patch i
         let yx = |i: usize| ((i / 4 / nx) * 2 + i % 4 / 2, (i / 4 % nx) * 2 + i % 2);
-        let mut pix = vec![0f32; n * kp];
+        let mut pix = vec![0f32; items.len() * n * K * kp];
         pix.par_chunks_mut(kp).enumerate().for_each(|(i, p)| {
-            let (y, x) = yx(i);
+            let ((y, x), rgb) = (yx(i / K % n), items[i / K / n][i % K]);
             for (j, v) in p.iter_mut().enumerate() {
                 let (c, ky, kx) = (j / (PATCH * PATCH), j / PATCH % PATCH, j % PATCH);
                 *v = rgb[((y * PATCH + ky) * w + x * PATCH + kx) * 3 + c] as f32 / 127.5 - 1.0;
@@ -127,8 +170,8 @@ impl Vision {
                     (th.cos(), th.sin())
                 })
             })
-            .collect();
-        Ok((n, nx, ny, pix, pos, rope))
+            .collect::<Vec<_>>();
+        Ok((n, nx, ny, pix, pos.repeat(items.len()), rope.repeat(items.len())))
     }
 
 }
@@ -141,7 +184,18 @@ impl super::Engine {
     /// residual stream). Weights go to VRAM a stage at a time (the host fills one slot while the GPU runs the other);
     /// activations use VRAM lent by the expert cache, as prefill does.
     pub fn encode_image(&mut self, v: &Vision, rgb: &[u8], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
-        let (n, nx, ny, pix, pos, rope) = v.prep(rgb, w, h)?;
+        self.encode(v, &[[rgb]], w, h)
+    }
+
+    /// Pairs of a video's frames, up to `Vision::pairs_at_once`, into embeddings [pairs][nx * ny][dim].
+    pub fn encode_pairs(&mut self, v: &Vision, pairs: &[[&[u8]; 2]], w: usize, h: usize) -> Result<Vec<f32>> {
+        Ok(self.encode(v, pairs, w, h)?.2)
+    }
+
+    fn encode<const K: usize>(&mut self, v: &Vision, items: &[[&[u8]; K]], w: usize, h: usize) -> Result<(usize, usize, Vec<f32>)> {
+        let (one, nx, ny, pix, pos, rope) = v.prep(items, w, h)?;
+        let n = one * items.len();
+        let windows: Vec<_> = (0..items.len()).map(|i| (i * one, 0, one, 1)).collect();
         self.settle()?;
         // VRAM: x f32 [n][E] | a16 f16 [n][4320] | y f32 [n][4320] | q, k, v f16 [3][16][n][80] | rope [n][36][2] | stage weights
         let (kf, al) = (4320, |b: usize| b.next_multiple_of(256) as u64);
@@ -183,12 +237,12 @@ impl super::Engine {
             c.barrier(); // after the previous stage (submission order)
             if s == 0 {
                 let p16: Vec<u16> = pix.par_iter().map(|&x| f16_bits(x)).collect();
-                let (pa, pw, pb) = (put.bytes(as_bytes(&p16)), put.bytes(as_bytes(&v.patch)), put.vec(t("v.patch_embd.bias")?)?);
+                let (pa, pw, pb) = (put.bytes(as_bytes(&p16)), put.bytes(as_bytes(&v.patch[K - 1])), put.vec(t("v.patch_embd.bias")?)?);
                 let ps = put.bytes(as_bytes(&pos));
                 let rs = put.bytes(as_bytes(&rope));
                 copy(c, host.addr + (s % 2 * SLOT) as u64, wv, put.off);
                 copy(c, wv + rs, rp, n * 36 * 8);
-                gemm(c, wv + pa, wv + pw, GgmlType::F32, x, n, E, 3 * PATCH * PATCH);
+                gemm(c, wv + pa, wv + pw, GgmlType::F32, x, n, E, K * 3 * PATCH * PATCH);
                 vit.add(x, wv + ps, wv + pb, 0, Tile::all(n)).record(c);
             } else if s <= v.n_layer {
                 let l = s - 1;
@@ -207,7 +261,7 @@ impl super::Engine {
                 ln(c, wv + l1w, wv + l1b, a16, n);
                 gemm(c, a16, wv + qw, GgmlType::BF16, y, n, 3 * E, E);
                 vit.qkv(y, wv + qb, rp, qkv, Tile::all(n), n, 1.0 / (HD as f32).sqrt()).record(c);
-                vit.attend(c, qkv, a16, n, (n, 1), &[(0, 0, n, 1)], 1.0); // all n patches are one window; q is scaled already
+                vit.attend(c, qkv, a16, n, (n, 1), &windows, 1.0); // all patches of an item are one window; q is scaled already
                 gemm(c, a16, wv + ow, GgmlType::BF16, y, n, E, E);
                 vit.add(x, y, wv + ob, 0, Tile::all(n)).record(c);
                 ln(c, wv + l2w, wv + l2b, a16, n);

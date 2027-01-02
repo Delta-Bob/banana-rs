@@ -3,7 +3,7 @@
 /// candidates kept for sampling when top_k is 0 (llama.cpp keeps all; the rest have no mass that matters)
 const MAX_CANDIDATES: usize = 1000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Sampling {
     pub temp: f32,
     pub top_k: usize,
@@ -26,14 +26,6 @@ impl Sampling {
 pub(super) fn initial_seed(sampling: Sampling) -> u64 {
     sampling.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)) | 1
-}
-
-/// llama.cpp's default chain for the samplers we take: top-k, top-p, min-p, then temperature.
-pub(super) fn sample(l: &[f32], s: &Sampling, rng: &mut u64) -> u32 {
-    if s.temp <= 0.0 {
-        return l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-    }
-    Distribution::new(l, s).draw(rng)
 }
 
 /// Dice thrown before the logits are known: Gumbel noise of its own for each token of the `i`th place in a text. The token of
@@ -148,7 +140,7 @@ fn heap_candidates(logits: &[f32], k: usize) -> Vec<u32> {
 }
 
 /// The `k` largest logits, best first.
-fn candidates(l: &[f32], k: usize) -> Vec<u32> {
+pub(super) fn candidates(l: &[f32], k: usize) -> Vec<u32> {
     if k <= 64 && l.len() >= 4096 { heap_candidates(l, k) } else { select_candidates(l, k) }
 }
 
@@ -197,6 +189,8 @@ impl Distribution {
         if s.temp <= 0.0 {
             return Self::only(token(ix[0]));
         }
+        // (what cannot be is no candidate)
+        let ix = &ix[..ix.iter().take_while(|&&i| l[i as usize] > f32::NEG_INFINITY).count().max(1)];
         let m = l[ix[0] as usize];
         let p: Vec<f32> = ix.iter().map(|&i| (l[i as usize] - m).exp()).collect();
         let z: f32 = p.iter().sum();
@@ -293,7 +287,7 @@ mod tests {
             let s = super::Sampling { temp, top_k, top_p: 0.95, min_p: 0.0, seed: None };
             for i in 0..200 {
                 let dice = |t| super::dice(rng, i, t);
-                let want = if temp > 0.0 { Distribution::new(&capped, &s).pick(dice) } else { super::sample(&capped, &s, &mut 1) };
+                let want = if temp > 0.0 { Distribution::new(&capped, &s).pick(dice) } else { super::candidates(&capped, 1)[0] };
                 assert_eq!(want, super::sample_capped(&raw, cap, &s, dice));
             }
         }
