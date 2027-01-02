@@ -32,7 +32,7 @@ const DECAY: f32 = 0.995;
 const RECENT: f32 = 0.98;
 const LONG: f32 = 0.05;
 const PIECE: usize = 256 << 10;
-/// RAM for second copies, and what is left to others.
+/// RAM for second copies, a quarter of it if there is no more, and what is left to others.
 const TWICE: usize = 1 << 30;
 const RAM_SPARE: usize = 2 << 30;
 /// Experts on their way back to RAM at once, ahead of time.
@@ -223,6 +223,8 @@ pub struct Experts {
     saving: usize,
     /// There is less RAM than the experts need.
     short: bool,
+    /// At most a tenth less.
+    streams: bool,
     scores: Vec<Vec<f32>>,
     recent: Vec<Vec<f32>>,
     /// KV bytes in use: slots below are not usable.
@@ -280,14 +282,18 @@ impl Experts {
             end = off;
         }
         // RAM for those that VRAM has no slot for once the KV cache is full, and for second copies.
-        let mut want: Vec<usize> = classes.iter().enumerate().map(|(c, &(size, layers))| {
-            let all = layers * EXPERTS;
-            let vram = slots.iter().filter(|s| s.class == c && s.off >= kv_max).count();
-            (all - vram.min(all) + (TWICE / classes.len()).div_ceil(size)).min(all)
-        }).collect();
+        let with = |twice: usize| -> Vec<usize> {
+            classes.iter().enumerate().map(|(c, &(size, layers))| {
+                let all = layers * EXPERTS;
+                let vram = slots.iter().filter(|s| s.class == c && s.off >= kv_max).count();
+                (all - vram.min(all) + (twice / classes.len()).div_ceil(size)).min(all)
+            }).collect()
+        };
         let bytes = |n: &[usize]| n.iter().zip(&classes).map(|(n, c)| n * c.0).sum::<usize>();
-        let (need, room) = (bytes(&want), (mem_available().unwrap_or(0) as usize).saturating_sub(RAM_SPARE));
-        let short = need > room;
+        let room = (mem_available().unwrap_or(0) as usize).saturating_sub(RAM_SPARE);
+        let mut want = (1..=4).rev().map(|k| with(TWICE / 4 * k)).find(|w| bytes(w) <= room).unwrap_or_else(|| with(TWICE / 4));
+        let need = bytes(&want);
+        let (short, streams) = (need > room, need / 10 * 9 <= room);
         if short {
             want.iter_mut().for_each(|n| *n = (*n as f64 * room as f64 / need as f64) as usize);
             let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
@@ -306,7 +312,7 @@ impl Experts {
         let table = Buffer::new(ctx, (layers.len() * EXPERTS * 8) as u64, Mem::Rebar)?;
         let scores = load_profile(profile(layers.len()), layers.len(), EXPERTS);
         let recent = vec![vec![0.0; EXPERTS]; layers.len()];
-        let mut me = Self { layers, slots, flying: Vec::new(), ram, homes, class_homes, saving: 0, short, scores, recent, kv_used: 0, buf, table, round: 2, pool: Pool::new(5), round_few: false, uses: 0, misses: 0, from_file: 0, saves: 0 };
+        let mut me = Self { layers, slots, flying: Vec::new(), ram, homes, class_homes, saving: 0, short, streams, scores, recent, kv_used: 0, buf, table, round: 2, pool: Pool::new(5), round_few: false, uses: 0, misses: 0, from_file: 0, saves: 0 };
         me.fill_best()?;
         Ok(me)
     }
@@ -553,9 +559,10 @@ impl Experts {
         Ok(off)
     }
 
-    /// Whether long prompts can have experts pass through lent VRAM: all that are not in VRAM are in RAM.
+    /// Whether long prompts can have experts pass through lent VRAM: almost all that are not in VRAM are in RAM. (A few may come
+    /// from the file, but the GPU must not wait for them for seconds.)
     pub fn streams(&self) -> bool {
-        !self.short
+        self.streams
     }
 
     /// Lends `bytes` behind a KV cache of `kv` bytes, until `passed`; returns their offset.

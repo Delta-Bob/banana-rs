@@ -307,7 +307,8 @@ mod tests {
     fn long_prompts_match_chunks() -> Result<()> {
         let Ok(path) = std::env::var("NEMOCHONK_GGUF") else { return Ok(()) };
         let tok = text::Tokenizer::from_gguf(&Gguf::open(&path)?)?;
-        let text = tok.encode(concat!(include_str!("../nemochonk.rs"), include_str!("experts.rs")), false);
+        // (a text that stays: how far rounding moves single tokens depends on it)
+        let text = tok.encode(include_str!("../../tests/long_prompt.txt"), false);
         const CTX: usize = 262144;
         let ids: Vec<u32> = text.into_iter().cycle().take(CTX).collect();
         let mtp = std::env::var_os("NEMOCHONK_MTP");
