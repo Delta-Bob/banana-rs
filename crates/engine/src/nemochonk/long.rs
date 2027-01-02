@@ -50,10 +50,14 @@ impl Long {
     }
 }
 
-/// Experts that run together: how many assignments, and which passing part of VRAM they need.
+/// Experts of a batch that are unpacked together: a few, so that the GPU's cache holds their weights.
+const TOGETHER: usize = 6;
+
+/// Experts that run together: where their lists are, for each TOGETHER of them where these are and which tiles they have, and
+/// which passing part of VRAM they need.
 struct Batch {
-    tiles: u32,
     list: usize,
+    few: Vec<(Vec<u64>, std::ops::Range<usize>)>,
     part: Option<usize>,
 }
 
@@ -66,7 +70,7 @@ impl Engine {
         let t = tokens.len().min(LONG).next_multiple_of(CHUNK);
         let kv = ((self.tokens.len() + tokens.len()).div_ceil(256) * self.pg as usize * 4096) as u64;
         let kept = 4 * KEPT.iter().sum::<usize>() * t;
-        let at = self.x.pass(kv, (kept + PARTS * PART) as u64)?;
+        let at = self.x.pass(kv, (kept + PARTS * PART + SHELF + t * (LATENT + LATENT / 64)) as u64)?;
         let mut done = 0;
         let mut result = Ok(true);
         for c in tokens.chunks(LONG) {
@@ -99,12 +103,13 @@ impl Engine {
         let outs = base + ends[5];
         let pass = at + ends[6];
         let r = Rec { cmds: &long.cmds, cur: Default::default(), p: &self.p, prof: self.prof.as_ref(), labels: Default::default(), tn: n };
+        let shelf = Shelf::new(base + ends[6] + (PARTS * PART) as u64, true);
         let steps: Vec<(Step, u64)> = (0..n.div_ceil(CHUNK)).map(|j| {
             let of = |i: usize| base + ends[i] + (4 * KEPT[i] * CHUNK * j) as u64;
             let s = Scratch { streams: of(0), x: of(1), short: of(2), latent: of(3), wts: of(4), ..self.s };
             let back = if j == 0 { self.back } else { 0 };
             let tn = CHUNK.min(n - j * CHUNK);
-            (Step { r: &r, p: &self.p, s, tn, pos0: pos0 + j * CHUNK, few: false, back, params: long.input.addr + 256 * j as u64, pg: self.pg, kvf: self.kvf },
+            (Step { r: &r, p: &self.p, s, tn, pos0: pos0 + j * CHUNK, few: false, back, params: long.input.addr + 256 * j as u64, pg: self.pg, kvf: self.kvf, shelf: &shelf },
                 long.input.addr + (heads + 4 * D * CHUNK * j) as u64)
         }).collect();
         let hidden = |i: usize| self.s.hidden + (i * 2 * D) as u64;
@@ -128,6 +133,7 @@ impl Engine {
         steps.iter().for_each(|(st, emb)| st.mix(0, &self.start, *emb, st.s.x));
         for (i, l) in self.layers.iter().enumerate() {
             let last = i + 1 == self.layers.len();
+            shelf.clear();
             if let Mlp::Moe { router, bias, .. } = &l.mlp {
                 long.routed.reset()?;
                 for (j, (st, _)) in steps.iter().enumerate() {
@@ -172,32 +178,60 @@ impl Engine {
             let mut todo = Vec::new();
             let mut at = 0;
             for (b, batch) in batches.iter().enumerate() {
-                let (from, mut tiles) = (at, vec![0u32; 4]);
-                for (e, rows) in &batch.experts {
+                let (from, mut tiles, mut few) = (at, Vec::new(), Vec::new());
+                for (i, (w, rows)) in batch.experts.iter().enumerate() {
+                    if i % TOGETHER == 0 {
+                        few.push((Vec::new(), tiles.len() / 4..0));
+                    }
+                    let f: &mut (Vec<u64>, std::ops::Range<usize>) = few.last_mut().unwrap();
+                    f.0.push(*w);
                     for (k, c) in rows.chunks(256).enumerate() {
-                        tiles.extend([*e as u32, (at - from + 256 * k) as u32, c.len() as u32, 0]);
+                        tiles.extend([(i % TOGETHER) as u32, (at - from + 256 * k) as u32, c.len() as u32, 0]);
                     }
                     lists.write(4 * at, rows);
+                    f.1.end = tiles.len() / 4;
                     at += rows.len();
                 }
-                tiles[0] = tiles.len() as u32 / 4 - 1;
                 lists.write(LONG * USED * 4 + b * TILED, &tiles);
-                todo.push(Batch { tiles: tiles[0], list: 4 * from, part: batch.part });
+                todo.push(Batch { list: 4 * from, few, part: batch.part });
                 long.there[b].reset()?;
                 long.done[b].reset()?;
             }
-            let (e, act) = (&self.x.layers[li], self.s.big);
-            let (table, (ty_up, ty_down)) = (self.x.table.addr + (li * EXPERTS * 8) as u64, (ty_id(e.up.ty)?, ty_id(e.down.ty)?));
+            let (e, lin) = (&self.x.layers[li], &self.p.lin);
+            // the latent and what is between an expert's matrices, in int8
+            let a8 = shelf.at + SHELF as u64;
+            let latent = Input { f16: steps[0].0.s.latent, a8, scales: a8 + (t * LATENT) as u64 };
+            let act = Input { f16: 0, a8: self.s.big, scales: self.s.big + (ROWS * FF) as u64 };
+            r.op("experts up", lin.to_i8_rows(latent, LATENT, n), true);
+            shelf.clear();
+            let part = |t: &model::ggml::GgmlType, off: usize, n: usize| Ok::<_, anyhow::Error>(Part { fmt: Fmt::Gguf(ty_id(*t)?), w: off as u64, h: 0, n, r0: 0 });
+            let parts = [part(&e.up.ty, 0, FF)?, part(&e.down.ty, e.down_off, LATENT)?];
+            let half = LATENT * FF + LATENT * FF / 64;
             for (b, batch) in todo.iter().enumerate() {
                 if batch.part.is_some() {
                     r.cmd().wait_host(&long.there[b]);
                 }
                 let (list, tiles) = (lists.addr + batch.list as u64, lists.addr + (LONG * USED * 4 + b * TILED) as u64);
-                for (label, ty, t, a, y, off, mode) in [("experts up", ty_up, &e.up, steps[0].0.s.latent, act, 0, 3), ("experts down", ty_down, &e.down, act, outs, e.down_off, 2)] {
-                    let (k, n) = (t.cols() as u32, t.dims[1] as u32);
-                    let push = Push::new().u64(a).u64(0).u64(y).u64(table).u64(list).u64(tiles)
-                        .u32(u32::MAX).u32(n).u32(k).u32(mode).u32(n).u32(off as u32).u32(0).u64(self.p.lin.grid.addr);
-                    r.go(label, &self.p.lin.f16_gemm(ty), [n / 64, batch.tiles, 1], push, true);
+                let place = |g: usize| shelf.at + (g % 3 * TOGETHER * 2 * half) as u64;
+                // while some are unpacked, those before them go up and those before these down
+                for g in 0..batch.few.len() + 2 {
+                    for (up, g) in [(false, g.checked_sub(2)), (true, g.checked_sub(1))] {
+                        let Some((g, f)) = g.and_then(|g| Some((g, batch.few.get(g)?))) else { continue };
+                        let tiles = (tiles + 16 * f.1.start as u64, f.1.len());
+                        let op = if up {
+                            lin.experts_i8(true, (place(g), 2 * half), (FF, LATENT), latent, act.a8, act.scales, list, tiles)
+                        } else {
+                            lin.experts_i8(false, (place(g) + half as u64, 2 * half), (LATENT, FF), act, outs, 0, list, tiles)
+                        };
+                        r.op(if up { "experts up" } else { "experts down" }, op, false);
+                    }
+                    for (i, w) in batch.few.get(g).iter().flat_map(|f| &f.0).enumerate() {
+                        for (part, k, to) in [(&parts[0], LATENT, 0), (&parts[1], FF, half)] {
+                            let part = Part { w: w + part.w, ..part.clone() };
+                            r.op("experts unpack", lin.unpack(&part, k, place(g) + (i * 2 * half + to) as u64), false);
+                        }
+                    }
+                    r.cmd().barrier();
                 }
                 if batch.part.is_some() {
                     r.cmd().set_host(&long.done[b]);
@@ -265,9 +299,9 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// A long prompt read a layer at a time leaves the bits that reading it CHUNK tokens at a time does: the logits, the states and
-    /// KV that later tokens read, and the MTP block's. (A last chunk of up to FEW tokens has the decode kernels, whose bits are others:
-    /// then the probabilities are about the same.) Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for the last.
+    /// A long prompt read a layer at a time leaves about the probabilities that reading it CHUNK tokens at a time does (whose experts are
+    /// not in int8): the prompt's, and those of later tokens, which read its states and KV. The MTP block's may jump at single tokens, by
+    /// rounding alone, so its drafts must be as good: as sure of the text, and mostly the same. Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for these.
     #[test]
     fn long_prompts_match_chunks() -> Result<()> {
         let Ok(path) = std::env::var("NEMOCHONK_GGUF") else { return Ok(()) };
@@ -278,50 +312,49 @@ mod tests {
         let mtp = std::env::var_os("NEMOCHONK_MTP");
         let mut e = Engine::load_with(path, CTX, "q4r", mtp.as_ref().map(|p| p.as_ref()))?;
         ensure!(e.x.streams(), "too little free RAM: long prompts are read in chunks");
-        let bits = |l: &[f32]| l.iter().map(|l| l.to_bits()).collect::<Vec<_>>();
-        // KL of b from a, and whether their best tokens are the same
-        let apart = |a: &[u32], b: &[u32]| {
-            let logp = |l: &[u32]| {
-                let l: Vec<f64> = l.iter().map(|&l| f32::from_bits(l) as f64).collect();
-                let max = l.iter().cloned().fold(f64::MIN, f64::max);
-                let z = max + l.iter().map(|l| (l - max).exp()).sum::<f64>().ln();
-                l.into_iter().map(|l| l - z).collect::<Vec<_>>()
-            };
-            let (a, b) = (logp(a), logp(b));
-            let best = |l: &[f64]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j]));
-            (a.iter().zip(&b).map(|(a, b)| a.exp() * (a - b)).sum::<f64>(), best(&a) == best(&b))
+        let logp = |l: &[f32]| {
+            let max = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            let z = max + l.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln();
+            l.iter().map(|&l| l as f64 - z).collect::<Vec<_>>()
         };
+        let best = |l: &[f64]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap();
+        // per way: each draft's best token and its loss on the text's
+        let mut drafts: [Vec<(u32, f64)>; 2] = Default::default();
         // (a part and a bit from the start; less than one after a few tokens; one that ends with a whole chunk; and with few tokens)
         for (before, n) in [(0, LONG + CHUNK + 700), (100, 2 * CHUNK + FEW + 1), (300, 2 * CHUNK), (0, 2 * CHUNK + 1), (100, 2 * CHUNK + FEW)] {
             let (first, prompt) = ids[..before + n].split_at(before);
-            let after = &ids[before + n..][..4];
             let mut all = Vec::new();
-            for step in [CHUNK, n] {
+            for (way, step) in [CHUNK, n].into_iter().enumerate() {
                 e.reset()?;
                 e.long = None;
                 e.prefill(first)?;
                 let mut out = Vec::new();
                 for c in prompt.chunks(step) {
-                    out = vec![bits(&e.prefill(c)?)];
+                    out = vec![logp(&e.prefill(c)?)];
                 }
                 assert_eq!(e.long.is_some(), step > CHUNK, "the path");
-                for &t in after {
+                for t in ids[before + n..][..17].windows(2) {
                     if e.has_mtp() {
-                        out.push(bits(e.draft(&[t])?.0));
+                        let (l, of) = e.draft(&t[..1])?;
+                        let l = logp(l);
+                        drafts[way].push((of[best(&l)], of.iter().position(|&o| o == t[1]).map_or(20.0, |i| -l[i])));
                     }
-                    out.push(bits(e.verify_view(&[t])?));
+                    out.push(logp(e.verify_view(&t[..1])?));
                 }
                 all.push(out);
             }
-            if (1..=FEW).contains(&(n % CHUNK)) {
-                let apart: Vec<_> = all[0].iter().zip(&all[1]).map(|(a, b)| apart(a, b)).collect();
-                eprintln!("  {n} tokens after {before}: KL, same best token: {apart:.4?}");
-                assert!(apart.iter().map(|a| a.0).sum::<f64>() < 0.05 * apart.len() as f64, "{n} tokens after {before}");
-                continue;
-            }
-            let same: Vec<bool> = all[0].iter().zip(&all[1]).map(|(a, b)| a == b).collect();
-            eprintln!("  {n} tokens after {before}: the same bits: {same:?}");
-            assert!(same.iter().all(|&s| s), "{n} tokens after {before}: {same:?}");
+            let kl: Vec<f64> = all[0].iter().zip(&all[1]).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.exp() * (a - b)).sum()).collect();
+            let same = all[0].iter().zip(&all[1]).filter(|(a, b)| best(a) == best(b)).count();
+            let mean = kl.iter().sum::<f64>() / kl.len() as f64;
+            eprintln!("  {n} tokens after {before}: KL {mean:.4}, at most {:.4}, same best token {same} of {}", kl.iter().cloned().fold(0.0, f64::max), kl.len());
+            assert!(mean < 0.02 && same + 2 >= kl.len(), "{n} tokens after {before}");
+        }
+        if e.has_mtp() {
+            let n = drafts[0].len();
+            let loss = drafts.each_ref().map(|d| d.iter().map(|d| d.1).sum::<f64>() / n as f64);
+            let same = drafts[0].iter().zip(&drafts[1]).filter(|(a, b)| a.0 == b.0).count();
+            eprintln!("  drafts: loss {loss:.4?}, same best token {same} of {n}");
+            assert!(loss[1] < loss[0] + 0.15 && same * 100 >= n * 85, "worse drafts");
         }
         Ok(())
     }

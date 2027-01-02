@@ -1,0 +1,120 @@
+#version 460
+// Prefill GEMM of int8 rows a [m][k] (scales as [m][k / 256]) by weights that nc_unpack.comp made int8: w [n][k], scales [n][k / 256] at ws.
+// gemm8's tiles and order of work: a workgroup does 256 rows x 128 columns, each of 16 waves 64 x 32.
+//  OUT 0: y f32. 3: f16 relu(16 tanh(y / 16))^2. 1: that as int8, with scales per 128 columns behind the rows at ys. 2: f16.
+//  LIST: NemoChonk's experts, for the `tiles` [expert, first, rows, 0] of a list of assignments (q4_gemm.comp), expert e's weights being at
+//  w + e ws. 1 takes a's rows list / 10 and has a row per assignment in the list's order; 2 takes those rows, and y's row is the list's.
+//  a has a scale per AB columns.
+// RDNA4 only: element i of a 16 x 16 accumulator in lane l is row (l >> 4) * 8 + i, column l & 15.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint OUT = 0u;
+layout(constant_id = 1) const bool LIST = false;
+layout(constant_id = 2) const uint AB = 256u;
+layout(push_constant) uniform P { uint64_t a; uint64_t as; uint64_t w; uint64_t ws; uint64_t y; uint m; uint n; uint k; uint ldy; uint64_t ys; uint64_t list; uint64_t tiles; } p;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+#define ACC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define IA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define IB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+const uint ST = 9u;   // 8-byte units per 64-byte row: odd, so the 16 rows of a fragment hit distinct LDS banks
+shared uvec2 As[2][256 * ST], Bs[2][128 * ST];
+shared float sas[2][256], sws[2][128];
+
+float act(float v) { v = max(16.0 * tanh_s(v / 16.0), 0.0); return v * v; }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint n0 = gl_WorkGroupID.y * 128u, m0 = gl_WorkGroupID.x * 256u, rows;
+    uint64_t wb = p.w, hb = p.ws;
+    if (LIST) {
+        uvec4 t = RoVec4(p.tiles).v[gl_WorkGroupID.x];
+        m0 = t.y; rows = t.z;
+        wb += uint64_t(t.x) * p.ws;
+        hb = wb + uint64_t(p.n * p.k);
+    } else rows = min(256u, p.m - m0);
+    uint wr = (sg >> 2) * 64u, wc = (sg & 3u) * 32u, ar = tid >> 1, ah = tid & 1u, br = tid >> 2, bh = tid & 3u;
+    uint src = m0 + min(ar, rows - 1u), wn = min(n0 + br, p.n - 1u), steps = p.k >> 6, nb = p.k >> 8, na = p.k / AB;
+    const uint PER = AB / 64u;   // steps per scale of a
+    if (LIST && OUT == 1u) src = RwU32(p.list).v[src] / 10u;
+    uint64_t arow = p.a + uint64_t(src) * uint64_t(p.k) + 16u * ah, wrow = wb + uint64_t(wn) * uint64_t(p.k) + 16u * bh;
+    F32 srow = F32(p.as + uint64_t(src * na) * 4ul), hrow = F32(hb + uint64_t(wn * nb) * 4ul);
+    ACF f[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) f[i] = ACF(0.0);
+    uvec4 a0 = RoVec4(arow).v[0], a1 = RoVec4(arow).v[2], q = RoVec4(wrow).v[0];
+    float sa = srow.v[0], sw = hrow.v[0];
+    ACC c[8];
+    for (uint s = 0u; s < steps; s++) {
+        uint buf = s & 1u, bb = (s >> 2) & 1u, ab = (s / PER) & 1u, ai = ar * ST + 2u * ah, bi = br * ST + 2u * bh, t = s + 1u;
+        As[buf][ai] = a0.xy; As[buf][ai + 1u] = a0.zw; As[buf][ai + 4u] = a1.xy; As[buf][ai + 5u] = a1.zw;
+        Bs[buf][bi] = q.xy; Bs[buf][bi + 1u] = q.zw;
+        if (s % PER == 0u && ah == 0u) sas[ab][ar] = sa;
+        if ((s & 3u) == 0u && bh == 0u) sws[bb][br] = sw;
+        if (t < steps) {   // the next step's loads
+            a0 = RoVec4(arow).v[4u * t]; a1 = RoVec4(arow).v[4u * t + 2u]; q = RoVec4(wrow).v[4u * t];
+            if (t % PER == 0u) sa = srow.v[t / PER];
+            if ((t & 3u) == 0u) sw = hrow.v[t >> 2];
+        }
+        barrier();
+        if (s % PER == 0u) [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = ACC(0);
+        if (wr < rows) [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+            IA ma[4];
+            IB mb[2];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) coopMatLoad(ma[i], As[buf], (wr + 16u * i) * ST + 2u * kk, ST, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0u; i < 2u; i++) coopMatLoad(mb[i], Bs[buf], (wc + 16u * i) * ST + 2u * kk, ST, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) c[i] = coopMatMulAdd(ma[i >> 1], mb[i & 1u], c[i]);
+        }
+        // (these scales are overwritten two blocks later, barriers away)
+        if (s % PER == PER - 1u && wr < rows) [[unroll]] for (uint u = 0u; u < 2u; u++) {
+            float w = sws[bb][wc + 16u * u + (lane & 15u)];
+            [[unroll]] for (uint r = 0u; r < 4u; r++)
+                [[unroll]] for (uint i = 0u; i < 8u; i++)
+                    f[2u * r + u][i] += w * sas[ab][wr + 16u * r + (lane >> 4) * 8u + i] * float(c[2u * r + u][i]);
+        }
+    }
+    uint row = (lane >> 4) * 8u, col = lane & 15u;
+    if (OUT == 1u) {
+        barrier();
+        float mx[32];
+        [[unroll]] for (uint r = 0u; r < 4u; r++) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float x = f[2u * r][i] = act(f[2u * r][i]), y = f[2u * r + 1u][i] = act(f[2u * r + 1u][i]), m = subgroupClusteredMax(max(x, y), 16u);
+            if (col == 0u) As[0][(wr + 16u * r + row + i) * 4u + (sg & 3u)].x = floatBitsToUint(m);
+        }
+        barrier();
+        [[unroll]] for (uint r = 0u; r < 4u; r++) [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint at = wr + 16u * r + row + i;
+            float m = 1e-18;
+            [[unroll]] for (uint g = 0u; g < 4u; g++) m = max(m, uintBitsToFloat(As[0][at * 4u + g].x));
+            if (at < rows && (sg & 3u) == 0u && col == 0u) F32(p.ys).v[(m0 + at) * (p.n / 128u) + n0 / 128u] = m / 127.0;
+            [[unroll]] for (uint u = 0u; u < 2u; u++) {
+                float v = f[2u * r + u][i] / m;
+                uint b = packSnorm4x8(vec4(subgroupQuadBroadcast(v, 0u), subgroupQuadBroadcast(v, 1u), subgroupQuadBroadcast(v, 2u), subgroupQuadBroadcast(v, 3u)));
+                if (at < rows && (lane & 3u) == 0u) RwU32(p.y + uint64_t((m0 + at) * p.n + n0 + wc + 16u * u + col)).v[0] = b;
+            }
+        }
+        return;
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint r = wr + 16u * (i >> 1), c = n0 + wc + 16u * (i & 1u);
+        if (r >= rows || c >= p.n) continue;
+        if (LIST) {
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint at = r + row + e;
+                uint v = pack16(f[i][e], subgroupShuffleXor(f[i][e], 1u));
+                if (at < rows && (lane & 1u) == 0u) RwU32(p.y + uint64_t(RwU32(p.list).v[m0 + at] * p.ldy + c + col) * 2ul).v[0] = v;
+            }
+        } else if (OUT == 0u) coopMatStore(f[i], F32(p.y).v, (m0 + r) * p.ldy + c, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+        else {
+            [[unroll]] for (uint e = 0u; e < 8u; e++) f[i][e] = rne16(OUT == 3u ? act(f[i][e]) : f[i][e]);
+            coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(f[i]), H16(p.y).v, (m0 + r) * p.ldy + c, p.ldy, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

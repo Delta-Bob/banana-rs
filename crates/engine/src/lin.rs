@@ -204,6 +204,35 @@ impl Kernels {
         Op { pl: self.pipe("to_i8", shaders::TO_I8, [0; 5]), groups: [(k / 256) as u32, m as u32, 1], push }
     }
 
+    /// `to_i8`, but the scales of a row come together, as `gemm_i8` takes them.
+    pub fn to_i8_rows(&self, x: Input, k: usize, m: usize) -> Op {
+        let push = Push::new().u64(x.f16).u64(x.a8).u64(x.scales).u32(k as u32).u32(0);
+        Op { pl: self.pipe("to_i8", shaders::TO_I8, [1, 0, 0, 0, 0]), groups: [(k / 256) as u32, m as u32, 1], push }
+    }
+
+    /// The weights [n][k] of a part as int8 at `w`, and their scales behind them (nc_unpack.comp): for `gemm_i8`.
+    pub fn unpack(&self, part: &Part, k: usize, w: u64) -> Op {
+        let Fmt::Gguf(ty) = part.fmt else { panic!("unpack takes GGUF weights") };
+        let push = Push::new().u64(part.w).u64(w).u64(w + (part.n * k) as u64).u64(self.grid.addr).u32(k as u32);
+        Op { pl: self.pipe("nc_unpack", shaders::NC_UNPACK, [ty, 0, 0, 0, 0]), groups: [(k / 256) as u32, part.n.div_ceil(4) as u32, 1], push }
+    }
+
+    /// `gemm` of int8 rows of `to_i8_rows` by `unpack`ed weights [n][k]; `flags`: 0 or RELU2. Writes up to the next 16 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_i8(&self, w: u64, (n, k): (usize, usize), x: Input, m: usize, y: u64, ldy: usize, flags: u32) -> Op {
+        let push = Push::new().u64(x.a8).u64(x.scales).u64(w).u64(w + (n * k) as u64).u64(y).u32(m as u32).u32(n as u32).u32(k as u32).u32(ldy as u32).u64(0).u64(0).u64(0);
+        Op { pl: self.pipe("nc_gemm_i8", shaders::NC_GEMM_I8, [if flags & RELU2 != 0 { 3 } else { 0 }, 0, 256, 0, 0]), groups: [m.div_ceil(256) as u32, n.div_ceil(128) as u32, 1], push }
+    }
+
+    /// Half of NemoChonk's experts for `tiles` of a list of assignments (nc_gemm_i8.comp), by weights [n][k] that `unpack` left every
+    /// `each` bytes from `w` on: `up`, latent -> relu(..)^2, int8 rows in the list's order with their scales at `ys`; else those (`x`) -> f16
+    /// latent [assignment][n].
+    #[allow(clippy::too_many_arguments)]
+    pub fn experts_i8(&self, up: bool, (w, each): (u64, usize), (n, k): (usize, usize), x: Input, y: u64, ys: u64, list: u64, (tiles, count): (u64, usize)) -> Op {
+        let push = Push::new().u64(x.a8).u64(x.scales).u64(w).u64(each as u64).u64(y).u32(0).u32(n as u32).u32(k as u32).u32(n as u32).u64(ys).u64(list).u64(tiles);
+        Op { pl: self.pipe("nc_gemm_i8", shaders::NC_GEMM_I8, if up { [1, 1, 256, 0, 0] } else { [2, 1, 128, 0, 0] }), groups: [count as u32, n.div_ceil(128) as u32, 1], push }
+    }
+
     /// y [m][ldy] = x * lin^T, a dispatch per part. They write disjoint columns. Int8 input is worked on (and y written)
     /// up to the next 16 or 256 rows. In turn: the second may need the first.
     pub fn gemm(&self, lin: &Lin, x: Input, m: usize, y: u64, ldy: usize, flags: u32) -> impl Iterator<Item = Op> {
@@ -440,6 +469,70 @@ mod tests {
                 }
                 assert!(err < 1e-10 * all, "{m} rows, k {k}: relative error {:.1e}", (err / all).sqrt());
             }
+        }
+        Ok(())
+    }
+
+    /// The int8 GEMM for codebook formats (nc_gemm_i8.comp) against the f16 one: how far apart, and how long each takes (no model needed).
+    #[test]
+    fn codebook_gemms() -> Result<()> {
+        use GgmlType::*;
+        let ctx = Arc::new(Context::new(false)?);
+        let p = Kernels::new(&ctx)?;
+        let ts = vk::Timestamps::new(&ctx, 64)?;
+        let rnd = |i: usize| {
+            let x = (i as u64 ^ i as u64 >> 30).wrapping_mul(0xBF58476D1CE4E5B9);
+            let x = (x ^ x >> 27).wrapping_mul(0x94D049BB133111EB);
+            (x ^ x >> 31) as u32
+        };
+        let (m, k) = (2048, 3072);
+        let gauss = |i: usize| (0..6).map(|j| rnd(6 * i + j) as f32 / 4294967296.0 - 0.5).sum::<f32>() * 1.4;
+        let x: Vec<u16> = (0..m * k).map(|i| f32_to_f16(gauss(i))).collect();
+        for (ty, n) in [(IQ3S, 9216), (IQ3XXS, 4608), (IQ2S, 4608), (IQ2XS, 3072), (IQ2XXS, 1536), (IQ1M, 1536), (IQ4XS, 4608)] {
+            let rb = gpu_row_bytes(ty, k);
+            let mut w: Vec<u8> = (0..n * rb).map(|i| rnd(i + 7) as u8).collect();
+            let blk = rb / (k / 256);
+            for (i, b) in w.chunks_exact_mut(blk).enumerate() {
+                let d = f32_to_f16(0.01 * (1.0 + (i % 7) as f32)).to_le_bytes();
+                match ty {
+                    IQ3S => b[108..110].copy_from_slice(&d),
+                    IQ1M => (0..4).for_each(|j| b[49 + 2 * j] = b[49 + 2 * j] & 15 | (u16::from_le_bytes(d) >> (4 * j) << 4) as u8),
+                    _ => b[..2].copy_from_slice(&d),
+                }
+            }
+            let wb = Buffer::new(&ctx, w.len() as u64 + 16, Mem::Rebar)?; // (some formats are read 2 bytes past their end)
+            wb.write(0, &w);
+            let (x_at, a8, sc, y) = (0, 2 * m * k, 3 * m * k, 3 * m * k + 4 * m * k / 256);
+            let w8 = y + 8 * m * n;
+            let b = Buffer::new(&ctx, (w8 + n * k + n * k / 64) as u64, Mem::Device)?;
+            let out = Buffer::new(&ctx, b.size, Mem::Readback)?;
+            out.write(x_at, &x);
+            let at = |o: usize| b.addr + o as u64;
+            let lin = Lin::gguf(ty, wb.addr, n, k);
+            let input = Input { f16: at(0), a8: at(a8), scales: at(sc) };
+            let cmd = Cmd::new(&ctx)?;
+            cmd.begin(false)?.copy(&out, 0, &b, 0, b.size).transfer_barrier();
+            cmd.reset_timestamps(&ts);
+            for _ in 0..12 { // (the clock has to go up first)
+                p.gemm(&lin, Input::f16(at(0)), m, at(y), n, TALL).for_each(|op| op.record(&cmd));
+            }
+            cmd.timestamp(&ts, 0);
+            p.gemm(&lin, Input::f16(at(0)), m, at(y), n, TALL).for_each(|op| op.record(&cmd));
+            cmd.timestamp(&ts, 1);
+            p.to_i8_rows(input, k, m).record(&cmd);
+            cmd.timestamp(&ts, 2);
+            p.unpack(&lin.parts[0], k, at(w8)).record(&cmd);
+            cmd.timestamp(&ts, 3);
+            p.gemm_i8(at(w8), (n, k), input, m, at(y + 4 * m * n), n, 0).record(&cmd);
+            cmd.timestamp(&ts, 4);
+            cmd.transfer_barrier().copy(&b, 0, &out, 0, b.size).host_barrier().end()?;
+            cmd.submit_wait()?;
+            let t = ts.read_ns(5)?;
+            let (a, b) = (out.read::<f32>(y, m * n), out.read::<f32>(y + 4 * m * n, m * n));
+            let (err, all) = a.iter().zip(&b).fold((0f64, 0f64), |(e, s), (a, b)| (e + (a - b).powi(2) as f64, s + a.powi(2) as f64));
+            let rate = |ns: f64| (2 * m * n * k) as f64 / ns / 1e3;
+            eprintln!("  {ty:?} [{n}]: f16 {:.3} ms ({:.0} TFLOPS), to int8 {:.3}, unpack {:.3}, int8 {:.3} ({:.0}); apart {:.2e}", (t[1] - t[0]) / 1e6, rate(t[1] - t[0]), (t[2] - t[1]) / 1e6, (t[3] - t[2]) / 1e6, (t[4] - t[3]) / 1e6, rate(t[4] - t[3]), (err / all).sqrt());
+            assert!(err < 9e-4 * all, "{ty:?}");
         }
         Ok(())
     }
