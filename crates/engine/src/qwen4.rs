@@ -1323,7 +1323,7 @@ impl Engine {
         }
         let c = Cmd::new(&self.ctx)?;
         c.begin(false)?;
-        let r = Rec { cmds: std::slice::from_ref(&c), cur: Default::default(), p: &self.p, prof: None, labels: Default::default(), side: Default::default(), tn: 1 };
+        let r = Rec { cmds: std::slice::from_ref(&c), cur: Default::default(), p: &self.p, prof: None, labels: Default::default(), tn: 1 };
         for l in &self.g.layers {
             if let MixA::Delta { state, ck, .. } = &l.mix {
                 copy(&r, ck + ((self.from as usize - 1) * 32 * 128 * 128 * 4) as u64, *state, 32 * 128 * 128, false);
@@ -1760,7 +1760,7 @@ impl Graph {
     /// (`cold.rs`): from that layer's routed experts on (for one use: `begin(false)`).
     fn record_from(&self, cmd: &Cmd, p: &Pipes, prof: Option<&Timestamps>, nt: usize, from: Option<usize>) -> Result<Vec<String>> {
         let cmds = std::slice::from_ref(cmd);
-        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), side: Default::default(), tn: nt };
+        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn: nt };
         cmd.begin(from.is_none())?;
         if let Some(ts) = prof {
             cmd.reset_timestamps(ts).timestamp(ts, 0);
@@ -1799,7 +1799,7 @@ impl Graph {
     /// in s.h): its last row's logits go to `dlogits`.
     fn record_mtp(&self, cmd: &Cmd, p: &Pipes, nt: usize, output: bool) -> Result<()> {
         let m = self.mtp.as_ref().expect("no MTP block");
-        let r = Rec { cmds: std::slice::from_ref(cmd), cur: Default::default(), p, prof: None, labels: Default::default(), side: Default::default(), tn: nt };
+        let r = Rec { cmds: std::slice::from_ref(cmd), cur: Default::default(), p, prof: None, labels: Default::default(), tn: nt };
         let (s, io) = (&self.s, self.io);
         cmd.begin(true)?;
         let push = Push::new().u64(io + (256 + 8 * D * NT) as u64).u64(s.proj).u64(s.h).u64(m.norms).u64(s.h + (HC * D * 4) as u64);
@@ -1951,7 +1951,7 @@ impl Graph {
         pio: u64,
         group: usize,
     ) -> Result<(Vec<String>, usize, Vec<usize>)> {
-        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), side: Default::default(), tn };
+        let r = Rec { cmds, cur: Default::default(), p, prof, labels: Default::default(), tn };
         let gates = std::cell::RefCell::new(Vec::new());
         r.cmd().begin(false)?;
         if let Some(ts) = prof {
@@ -2219,7 +2219,7 @@ pub fn gemm_test(t: &Tensor, r0: usize, n: usize, x: &[f32], i8: bool) -> Result
     let ps = PScratch::new(sb.addr, m, 256, 1).0;
     let cmd = Cmd::new(&ctx)?;
     cmd.begin(false)?;
-    let r = Rec { cmds: std::slice::from_ref(&cmd), cur: Default::default(), p: &p, prof: None, labels: Default::default(), side: Default::default(), tn: m };
+    let r = Rec { cmds: std::slice::from_ref(&cmd), cur: Default::default(), p: &p, prof: None, labels: Default::default(), tn: m };
     let push = Push::new().u64(xb.addr).u64(x16.addr).u64(0).u64(0).u64(0).f32(0.0);
     assert!(m * k % D == 0);
     r.go("to_f16", &p.bat[TO_F16], [(m * k / D) as u32, 1, 1], push, true);

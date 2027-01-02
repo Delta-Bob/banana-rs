@@ -89,11 +89,7 @@ struct Rec<'a, P> {
     prof: Option<&'a Timestamps>,
     labels: std::cell::RefCell<Vec<String>>,
     tn: usize,
-    /// Steps of something that nothing here needs: each runs next to a barrier's last dispatch, in turn. With what is set once it is done.
-    side: std::cell::RefCell<std::collections::VecDeque<SideOp<'a>>>,
 }
-
-type SideOp<'a> = (Box<dyn Fn(&Cmd) + 'a>, Option<&'a vk::HostEvent>);
 
 impl<P> Rec<'_, P> {
     fn cmd(&self) -> &Cmd {
@@ -103,16 +99,9 @@ impl<P> Rec<'_, P> {
         self.go(label, &op.pl, op.groups, op.push, barrier);
     }
     fn go(&self, label: &str, pl: &Pipeline, groups: [u32; 3], push: Push, barrier: bool) {
-        let side = if barrier { self.side.borrow_mut().pop_front() } else { None };
-        if let Some((f, _)) = &side {
-            f(self.cmd());
-        }
         self.cmd().dispatch(pl, groups, &push.0);
         if barrier {
             self.cmd().barrier();
-            if let Some((_, Some(e))) = side {
-                self.cmd().set_host(e);
-            }
         }
         if let Some(ts) = self.prof {
             let mut l = self.labels.borrow_mut();

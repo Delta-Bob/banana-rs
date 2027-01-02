@@ -792,7 +792,7 @@ impl Engine {
             }
         }
         let (mut chose, mut served) = (Vec::new(), 0);
-        let r = Rec { cmds: &self.cmds, cur: Default::default(), p: &self.p, prof: self.prof.as_ref(), labels: Default::default(), tn, side: Default::default() };
+        let r = Rec { cmds: &self.cmds, cur: Default::default(), p: &self.p, prof: self.prof.as_ref(), labels: Default::default(), tn };
         let (s, p, t32) = (&self.s, &self.p, tn as u32);
         self.routed[0].reset()?;
         r.cmd().begin(false)?.barrier();

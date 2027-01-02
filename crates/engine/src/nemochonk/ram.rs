@@ -17,8 +17,6 @@ use vk::{Buffer, Cmd, Context, Mem};
 
 use crate::lin::mxfp4;
 
-/// Experts per command buffer of the copy engine.
-const BATCH: usize = 1; // (a fetch waits for those before it)
 /// How long a save lets fetches go first.
 const YIELD: Duration = Duration::from_micros(300);
 /// Memory of the driver's, in buffers of a GiB.
@@ -161,11 +159,11 @@ impl Ram {
         let queues = [if ctx.dma2 == ctx.dma.0 { queue.clone() } else { Arc::default() }, queue.clone()];
         let (saves, jobs) = channel::<Move>();
         let (tell, done) = channel();
-        let halves = [0, 1].map(|_| Ok::<_, anyhow::Error>((Cmd::dma2(ctx)?, Buffer::new(ctx, (BATCH * max) as u64, Mem::Readback)?)));
+        let halves = [0, 1].map(|_| Ok::<_, anyhow::Error>((Cmd::dma2(ctx)?, Buffer::new(ctx, max as u64, Mem::Readback)?)));
         let [a, b] = halves;
         let flying = Arc::new(AtomicUsize::new(0));
         let (halves, v, p, q, f, t) = ([a?, b?], vram.clone(), places.clone(), queue.clone(), flying.clone(), tell.clone());
-        let saver = std::thread::spawn(move || save(&halves, &v, max, &p, (&q, &f), &jobs, &t));
+        let saver = std::thread::spawn(move || save(&halves, &v, &p, (&q, &f), &jobs, &t));
         let fetches = (0..2 * FETCHES).map(|i| Ok((if i < FETCHES { Cmd::dma(ctx)? } else { Cmd::dma2(ctx)? }, false))).collect::<Result<_>>()?;
         let marks = Buffer::new(ctx, (2 * FETCHES * PARTS * 4) as u64, Mem::Readback)?;
         Ok(Self { fetches, marks, vram, places, gtt, map, queues, flying, quit: Arc::default(), saves: Some(saves), done, tell, threads: vec![saver] })
@@ -278,23 +276,20 @@ impl Drop for Ram {
     }
 }
 
-/// From VRAM to memory the CPU reads fast, and from there to the slots: one half does the first while the other does the second.
-fn save(halves: &[(Cmd, Buffer); 2], vram: &Buffer, max: usize, places: &[Place], (queue, flying): (&Mutex<()>, &AtomicUsize), jobs: &Receiver<Move>, tell: &Sender<(usize, bool)>) {
-    let (mut before, mut k): (Vec<Move>, usize) = (Vec::new(), 0);
+/// From VRAM to memory the CPU reads fast, and from there to the slot: one half does the first while the other does the second.
+/// An expert at a time: a fetch waits for the copies before it.
+fn save(halves: &[(Cmd, Buffer); 2], vram: &Buffer, places: &[Place], (queue, flying): (&Mutex<()>, &AtomicUsize), jobs: &Receiver<Move>, tell: &Sender<(usize, bool)>) {
+    let (mut before, mut k): (Option<Move>, usize) = (None, 0);
     loop {
-        let mut batch: Vec<Move> = Vec::new();
-        if before.is_empty() {
+        let mut next = if before.is_some() {
+            jobs.try_recv().ok()
+        } else {
             let Ok(m) = jobs.recv() else { return };
-            batch.push(m);
-        }
-        batch.extend(jobs.try_iter().take(BATCH - batch.len()));
+            Some(m)
+        };
         let (cmd, buf) = &halves[k];
-        let start = || -> Result<()> {
-            cmd.begin(false)?;
-            for (i, m) in batch.iter().enumerate() {
-                cmd.copy(vram, m.from, buf, (i * max) as u64, m.size as u64);
-            }
-            cmd.end()?;
+        let start = |m: &Move| -> Result<()> {
+            cmd.begin(false)?.copy(vram, m.from, buf, 0, m.size as u64).end()?;
             let t = Instant::now();
             while flying.load(Acquire) > 0 && t.elapsed() < YIELD {
                 std::thread::sleep(Duration::from_micros(10));
@@ -302,21 +297,19 @@ fn save(halves: &[(Cmd, Buffer); 2], vram: &Buffer, max: usize, places: &[Place]
             let _one = queue.lock().unwrap();
             cmd.submit()
         };
-        if !batch.is_empty() && start().is_err() {
-            for m in batch.drain(..) {
-                let _ = tell.send((m.slot, false));
-            }
+        if let Some(m) = next.take_if(|m| start(m).is_err()) {
+            let _ = tell.send((m.slot, false));
         }
-        let (cmd, buf) = &halves[k ^ 1];
-        let ok = before.is_empty() || cmd.wait().is_ok();
-        for (i, m) in before.iter().enumerate() {
+        if let Some(m) = before {
+            let (cmd, buf) = &halves[k ^ 1];
+            let ok = cmd.wait().is_ok();
             if ok {
                 // SAFETY: the GPU is done with this half, and the slot is this job's until it is told of
-                unsafe { std::ptr::copy_nonoverlapping(buf.ptr().add(i * max), places[m.slot].ptr as *mut u8, m.size) };
+                unsafe { std::ptr::copy_nonoverlapping(buf.ptr(), places[m.slot].ptr as *mut u8, m.size) };
             }
             let _ = tell.send((m.slot, ok));
         }
-        before = batch;
+        before = next;
         k ^= 1;
     }
 }

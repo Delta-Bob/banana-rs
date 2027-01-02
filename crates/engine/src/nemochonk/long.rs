@@ -97,7 +97,7 @@ impl Engine {
         KEPT.iter().enumerate().for_each(|(i, k)| ends[i + 1] = ends[i] + (4 * k * t) as u64);
         let outs = base + ends[5];
         let pass = at + ends[6];
-        let r = Rec { cmds: &long.cmds, cur: Default::default(), p: &self.p, prof: self.prof.as_ref(), labels: Default::default(), tn: n, side: Default::default() };
+        let r = Rec { cmds: &long.cmds, cur: Default::default(), p: &self.p, prof: self.prof.as_ref(), labels: Default::default(), tn: n };
         let steps: Vec<(Step, u64)> = (0..n.div_ceil(CHUNK)).map(|j| {
             let of = |i: usize| base + ends[i] + (4 * KEPT[i] * CHUNK * j) as u64;
             let s = Scratch { streams: of(0), x: of(1), short: of(2), latent: of(3), wts: of(4), ..self.s };
@@ -257,5 +257,71 @@ impl Engine {
             st.mixer(&m.layer, true);
         }
         keep(hidden(st.tn - 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long prompt read a layer at a time leaves the bits that reading it CHUNK tokens at a time does: the logits, the states and
+    /// KV that later tokens read, and the MTP block's. (A last chunk of up to FEW tokens has the decode kernels, whose bits are others:
+    /// then the probabilities are about the same.) Set NEMOCHONK_GGUF, and NEMOCHONK_MTP for the last.
+    #[test]
+    fn long_prompts_match_chunks() -> Result<()> {
+        let Ok(path) = std::env::var("NEMOCHONK_GGUF") else { return Ok(()) };
+        let tok = text::Tokenizer::from_gguf(&Gguf::open(&path)?)?;
+        let text = tok.encode(concat!(include_str!("../nemochonk.rs"), include_str!("experts.rs")), false);
+        const CTX: usize = 262144;
+        let ids: Vec<u32> = text.into_iter().cycle().take(CTX).collect();
+        let mtp = std::env::var_os("NEMOCHONK_MTP");
+        let mut e = Engine::load_with(path, CTX, "q4r", mtp.as_ref().map(|p| p.as_ref()))?;
+        ensure!(e.x.streams(), "too little free RAM: long prompts are read in chunks");
+        let bits = |l: &[f32]| l.iter().map(|l| l.to_bits()).collect::<Vec<_>>();
+        // KL of b from a, and whether their best tokens are the same
+        let apart = |a: &[u32], b: &[u32]| {
+            let logp = |l: &[u32]| {
+                let l: Vec<f64> = l.iter().map(|&l| f32::from_bits(l) as f64).collect();
+                let max = l.iter().cloned().fold(f64::MIN, f64::max);
+                let z = max + l.iter().map(|l| (l - max).exp()).sum::<f64>().ln();
+                l.into_iter().map(|l| l - z).collect::<Vec<_>>()
+            };
+            let (a, b) = (logp(a), logp(b));
+            let best = |l: &[f64]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j]));
+            (a.iter().zip(&b).map(|(a, b)| a.exp() * (a - b)).sum::<f64>(), best(&a) == best(&b))
+        };
+        // (a part and a bit from the start; less than one after a few tokens; one that ends with a whole chunk; and with few tokens)
+        for (before, n) in [(0, LONG + CHUNK + 700), (100, 2 * CHUNK + FEW + 1), (300, 2 * CHUNK), (0, 2 * CHUNK + 1), (100, 2 * CHUNK + FEW)] {
+            let (first, prompt) = ids[..before + n].split_at(before);
+            let after = &ids[before + n..][..4];
+            let mut all = Vec::new();
+            for step in [CHUNK, n] {
+                e.reset()?;
+                e.long = None;
+                e.prefill(first)?;
+                let mut out = Vec::new();
+                for c in prompt.chunks(step) {
+                    out = vec![bits(&e.prefill(c)?)];
+                }
+                assert_eq!(e.long.is_some(), step > CHUNK, "the path");
+                for &t in after {
+                    if e.has_mtp() {
+                        out.push(bits(e.draft(&[t])?.0));
+                    }
+                    out.push(bits(e.verify_view(&[t])?));
+                }
+                all.push(out);
+            }
+            if (1..=FEW).contains(&(n % CHUNK)) {
+                let apart: Vec<_> = all[0].iter().zip(&all[1]).map(|(a, b)| apart(a, b)).collect();
+                eprintln!("  {n} tokens after {before}: KL, same best token: {apart:.4?}");
+                assert!(apart.iter().map(|a| a.0).sum::<f64>() < 0.05 * apart.len() as f64, "{n} tokens after {before}");
+                continue;
+            }
+            let same: Vec<bool> = all[0].iter().zip(&all[1]).map(|(a, b)| a == b).collect();
+            eprintln!("  {n} tokens after {before}: the same bits: {same:?}");
+            assert!(same.iter().all(|&s| s), "{n} tokens after {before}: {same:?}");
+        }
+        Ok(())
     }
 }
