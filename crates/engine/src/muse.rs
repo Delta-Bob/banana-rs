@@ -44,8 +44,6 @@ pub const NT: usize = 32;
 pub const ROWS: usize = FEW;
 /// Slots of a local layer's KV ring: the window, and the tokens a dropped draft may have overwritten.
 const RING: usize = 2048 + 64;
-/// Prefill snapshots about every this many tokens.
-const SNAP_EVERY: usize = 16384;
 /// Granularity in which a global layer's KV cache takes VRAM. What does not fit goes to system RAM, page by page.
 const KV_PAGE: u64 = 2 << 20;
 /// Key-range splits of prefill attention in global layers: 2 KV heads x 64 token blocks x 3 is a multiple of ~7 x 56 CUs.
@@ -909,10 +907,9 @@ impl Engine {
         self.prefill_with(tokens, &mut |_| true)
     }
 
-    /// Whether a prompt whose last `n` tokens just ran should leave a snapshot, a place to go back to if a later one changes
-    /// something after it.
+    /// See `convo::snap_due`.
     pub fn snap_due(&self, n: usize) -> bool {
-        self.on().pos % SNAP_EVERY < n
+        convo::snap_due(self.on().pos, n)
     }
 
     /// `progress` gets the tokens done after each chunk; false stops there (and returns no logits).

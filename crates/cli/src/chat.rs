@@ -218,6 +218,10 @@ impl Engine {
     fn save(&mut self) -> Result<()> {
         match self { Engine::Qwen4(e, _) => e.save(), Engine::Muse(e, _) => e.save(), Engine::NemoChonk(e, _) => e.save() }
     }
+    /// `save`, in the middle of a prompt.
+    fn mark(&mut self) -> Result<()> {
+        match self { Engine::Qwen4(e, _) => e.mark(), e => e.save() }
+    }
     fn room(&self) -> usize {
         match self { Engine::Qwen4(e, _) => e.room(), Engine::Muse(e, _) => e.room(), Engine::NemoChonk(e, _) => e.max_ctx - e.tokens.len() }
     }
@@ -262,6 +266,8 @@ pub struct Model {
     tpl: text::ChatTemplate,
     markup: Markup,
     eos: Vec<u32>,
+    /// What ends the system prompt, which conversations often share, and what then follows if there is more of it.
+    system_end: (Option<u32>, Vec<u32>),
     pad: u32,
     image_bounds: [Option<u32>; 2],
     video: Option<prompt::VideoTokens>,
@@ -278,8 +284,7 @@ pub struct Model {
 }
 
 impl Model {
-    /// `draft`: Qwen4: a GGUF whose MTP block drafts instead of the model's own (see `Engine::load_drafting`);
-    /// Muse: its DFlash-2 drafter
+    /// `draft`: the drafter of Muse (DFlash-2) or NemoChonk (MTP); Qwen4 has its own inside.
     pub fn load(
         g: &model::gguf::Gguf, path: &Path, mmproj: Option<&Path>, draft: Option<&Path>,
         ctx: usize, kv: &str, spec: bool, (sessions, pool): (usize, usize),
@@ -297,6 +302,9 @@ impl Model {
             Arch::Qwen4 => &["<|im_end|>", "<|endoftext|>"],
             Arch::NemoChonk => &["</s>"],
         }.iter().filter_map(|s| tok.special(s)).collect();
+        // (Qwen4's template has the tools and the reasoning effort in one of their own)
+        let (end, more) = match arch { Arch::Muse => ("<|eot|>", ""), Arch::Qwen4 => ("<|im_end|>", "\n<|im_start|>system"), Arch::NemoChonk => ("[/SYSTEM_PROMPT]", "") };
+        let system_end = (tok.special(end), tok.encode(more, true));
         let f = |k: &str, d: f32| g.f32(&format!("general.sampling.{k}")).unwrap_or(d);
         let (dt, dk, dp) = match arch {
             Arch::Muse => (1.0, 64, 0.95),
@@ -342,11 +350,7 @@ impl Model {
             }
             Arch::Qwen4 => {
                 let vision = mmproj.map(engine::qwen4::vision::Vision::load).transpose()?;
-                let load = || match draft {
-                    Some(d) if spec => engine::qwen4::Engine::load_drafting(path, d, ctx, kv),
-                    _ => engine::qwen4::Engine::load_with(path, ctx, spec, kv),
-                };
-                let e = match load() {
+                let e = match engine::qwen4::Engine::load_with(path, ctx, spec, kv) {
                     Err(e) if spec && e.is::<engine::qwen4::NoFit>() => {
                         let fit = e.downcast_ref::<engine::qwen4::NoFit>().map_or(0, |n| n.fit);
                         eprintln!("  note      MTP speculative decoding off: VRAM is short at {ctx} tokens (with it, -c {fit} fits)");
@@ -363,6 +367,6 @@ impl Model {
         };
         let spec = spec && e.can_draft();
         video::expect(match arch { Arch::Muse => Some(video::Kind::Muse), Arch::Qwen4 => Some(video::Kind::Qwen4), Arch::NemoChonk => None });
-        Ok(Self { name, ctx, e, tok, tpl, markup, eos, pad, image_bounds, video, bos, sampling, spec, dates: Vec::new(), grammars: Default::default(), seats: sessions, turn: Default::default() })
+        Ok(Self { name, ctx, e, tok, tpl, markup, eos, system_end, pad, image_bounds, video, bos, sampling, spec, dates: Vec::new(), grammars: Default::default(), seats: sessions, turn: Default::default() })
     }
 }

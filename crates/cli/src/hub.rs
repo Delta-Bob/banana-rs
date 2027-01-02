@@ -1,4 +1,4 @@
-//! The models banana runs, by name (`gsq:IQ3_XXS`), in the Hugging Face cache layout (HF_HUB_CACHE, HF_HOME/hub or
+//! The models banana runs, by name (`muse:Q4_K`), in the Hugging Face cache layout (HF_HUB_CACHE, HF_HOME/hub or
 //! ~/.cache/huggingface/hub): loaded from whichever snapshot holds a build's files, else downloaded from the repo's
 //! latest revision (so re-uploaded quants still load). Downloads go through curl (HF_TOKEN, HF_ENDPOINT honoured),
 //! checked against the repo's SHA-256 and resumable.
@@ -19,10 +19,6 @@ pub struct Build {
     /// Additional shards or a bundled drafter, required even with vision disabled.
     required: &'static [&'static str],
     mmproj: Option<&'static str>,
-    /// (snapshot path, repo path) linked too: GSQ's split part 2 is the repo's shared n-gram table
-    alias: Option<(&'static str, &'static str)>,
-    /// a build whose MTP block drafts for this one when it is cached (never downloaded for it)
-    draft: Option<&'static str>,
 }
 
 /// Every build banana has been run with (the first cached is the default). Another goes here once tested.
@@ -34,22 +30,6 @@ pub const BUILDS: &[Build] = &[
         model: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         required: &["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
         mmproj: Some("mmproj-BF16.gguf"),
-        alias: None,
-        draft: None,
-    },
-    Build {
-        name: "gsq:IQ3_XXS",
-        about: "ISTA-DASLab GSQ-RCO 3-bit (15.5 GB + 21.8 GB n-gram table): all experts in VRAM, fastest",
-        repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-        // the n-gram table in Q8_0, not the repo's BF16 one (41 GB): a 4-bit copy of it already costs only 0.4%
-        // perplexity
-        model: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-        required: &["ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
-        mmproj: Some("mmproj-Qwen4-35B-A3B-BF16.gguf"),
-        alias: Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")),
-        // GSQ keeps the MTP block at Q4_K, unsloth at Q5_K: with unsloth's, 75-81% of the drafts verify instead
-        // of 64-71% (RX 9070, 16.8k-token prompt, reasoning xhigh), +6% decode
-        draft: Some("unsloth:UD-Q4_K_M"),
     },
     Build {
         name: "muse:Q4_K",
@@ -58,8 +38,6 @@ pub const BUILDS: &[Build] = &[
         model: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
         required: &["dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
         mmproj: Some("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"),
-        alias: None,
-        draft: None,
     },
     Build {
         name: "nemochonk:IQ2_S",
@@ -68,8 +46,6 @@ pub const BUILDS: &[Build] = &[
         model: "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
         required: &["mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"],
         mmproj: Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
-        alias: None,
-        draft: None,
     },
 ];
 
@@ -105,13 +81,8 @@ impl Build {
         let main = std::fs::read_to_string(root.join("refs/main")).unwrap_or_default();
         let mut snaps: Vec<PathBuf> = std::fs::read_dir(root.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
         snaps.sort_by_key(|s| s.file_name().is_none_or(|n| n != main.trim()));
-        let all = |s: &Path| self.files(vision).chain(self.alias.map(|a| a.0)).all(|f| s.join(f).exists());
+        let all = |s: &Path| self.files(vision).all(|f| s.join(f).exists());
         snaps.into_iter().find(|s| all(s)).map(|s| s.join(self.model))
-    }
-
-    /// The model file whose MTP block drafts for this build, if it has a `draft` build and that is cached.
-    pub fn draft_from(&self) -> Option<PathBuf> {
-        find(self.draft?).ok()?.cached(false)
     }
 
     /// The first model file, downloaded first (with the mmproj if `vision`) if no snapshot has the build.
@@ -157,9 +128,6 @@ impl Build {
             }
             link(&snap, f, &format!("{}blobs/{oid}", "../".repeat(f.matches('/').count() + 2)))?;
         }
-        if let Some((name, target)) = self.alias {
-            link(&snap, name, target)?;
-        }
         std::fs::create_dir_all(root.join("refs"))?;
         std::fs::write(root.join("refs/main"), &sha)?;
         Ok(snap.join(self.model))
@@ -169,7 +137,7 @@ impl Build {
 fn link(snap: &Path, name: &str, target: &str) -> Result<()> {
     let l = snap.join(name);
     std::fs::create_dir_all(l.parent().unwrap())?;
-    // a link to elsewhere (a build that changed files, as GSQ's BF16 n-gram table to Q8_0) is replaced
+    // a link to elsewhere is replaced
     match std::fs::read_link(&l) {
         Ok(t) if t == Path::new(target) => return Ok(()),
         Ok(_) => std::fs::remove_file(&l)?,

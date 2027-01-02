@@ -269,6 +269,8 @@ pub struct Engine {
     /// first position the 4-bit KV ring still holds (a multiple of 4; the shaders' params[2])
     kv_hot: usize,
     snap_at: Option<usize>,
+    /// earlier ones, in ordinary memory (`mark`)
+    marks: convo::Snaps,
     /// other conversations, the most recent last
     parked: Vec<park::Parked>,
     /// bytes of one KV page (KV_PAGE positions of every attention layer; the buffer is the cache's)
@@ -352,22 +354,7 @@ impl Engine {
     /// layer outputs against the CPU reference on small machines); QWEN4_DEBUG=1 (or QWEN4_LAYERS) keeps every
     /// layer's residual of the last token (`layer_res`).
     pub fn load_with(path: impl AsRef<Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        Self::load_inner(path, None, max_ctx, mtp, kv)
-    }
-
-    /// `load_with` with MTP, its block taken from the GGUF at `draft`: another quant of the same model, whose
-    /// better-kept block drafts more tokens that verify (drafts change the speed of speculative decoding, never
-    /// what it samples).
-    pub fn load_drafting(path: impl AsRef<Path>, draft: &Path, max_ctx: usize, kv: &str) -> Result<Self> {
-        Self::load_inner(path, Some(draft), max_ctx, true, kv)
-    }
-
-    fn load_inner(path: impl AsRef<Path>, draft: Option<&Path>, max_ctx: usize, mtp: bool, kv: &str) -> Result<Self> {
-        let mut w = Weights::load(path)?;
-        if let Some(d) = draft {
-            w.mtp = Weights::load(d)?.mtp;
-            ensure!(w.mtp.is_some(), "{}: no MTP block", d.display());
-        }
+        let w = Weights::load(path)?;
         let cfg = &w.cfg;
         ensure!(cfg.n_embd == D && cfg.hc == HC && cfg.kpool == 4 && cfg.idx_heads == 4 && cfg.idx_dim == 128, "unexpected model shape");
         ensure!(cfg.n_head == 16 && cfg.n_head_kv == 2 && cfg.head_dim == 256 && cfg.n_rot == 64, "unexpected attention shape");
@@ -926,6 +913,7 @@ impl Engine {
             snap_keys,
             kv_hot: 0,
             snap_at: None,
+            marks: Vec::new(),
             parked: Vec::new(),
             kv_page,
             io,
@@ -989,6 +977,7 @@ impl Engine {
         self.tokens.clear();
         self.imgs.clear();
         self.snap_at = None;
+        self.marks.clear();
         self.routes_seen.clear();
         self.pre = None;
         if let Some(d) = &mut self.dvocab {
@@ -1029,6 +1018,7 @@ impl Engine {
         self.dvocab.iter_mut().for_each(|d| d.back(at));
         self.tokens.truncate(at);
         self.imgs.retain(|i| i.start < at);
+        self.marks.retain(|m| m.0 <= at);
         Ok(())
     }
 
@@ -1394,7 +1384,8 @@ impl Engine {
             return Ok(Vec::new());
         }
         if tokens.len() == 1 {
-            return self.step(tokens[0]);
+            let logits = self.step(tokens[0])?;
+            return Ok(if progress(1) { logits } else { Vec::new() });
         }
         self.settle()?;
         self.catch_up()?;
@@ -1502,6 +1493,9 @@ impl Engine {
             self.pos += chunk.len();
             (self.begun, self.mtp_at) = (self.pos - 1, self.pos);
             logits = self.read_logits(0);
+            if done < tokens.len() && convo::snap_due(self.pos, chunk.len()) {
+                self.mark()?;
+            }
             if !progress(done) {
                 logits.clear();
                 break;

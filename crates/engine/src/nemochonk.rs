@@ -802,13 +802,16 @@ impl Engine {
         Ok(self.mtp.is_none() || self.mtp_at == n)
     }
 
-    /// Takes a snapshot of the delta nets' states, which cannot go back otherwise; the oldest makes room.
+    /// Takes a snapshot of the delta nets' states, which cannot go back otherwise.
     pub fn save(&mut self) -> Result<()> {
         let at = self.tokens.len();
         if at == 0 || self.back > 0 || self.snaps.iter().any(|s| s.0 == at) {
             return Ok(());
         }
-        let b = if self.snaps.len() == SNAPS { self.snaps.remove(0).1 } else { Buffer::new(&self.ctx, self.bufs[1].size, Mem::Upload)? };
+        let b = if self.snaps.len() == SNAPS {
+            let at: Vec<usize> = self.snaps.iter().map(|s| s.0).collect();
+            self.snaps.remove(convo::least(&at, usize::MAX).unwrap()).1
+        } else { Buffer::new(&self.ctx, self.bufs[1].size, Mem::Upload)? };
         self.keep_tails()?;
         self.copy_state(&self.bufs[1], &b)?;
         self.snaps.push((at, b));
@@ -920,6 +923,9 @@ impl Engine {
             done += c.len();
             self.run(c, self.tokens.len(), Do::Read(done == tokens.len()))?;
             self.tokens.extend_from_slice(c);
+            if done < tokens.len() && convo::snap_due(self.tokens.len(), c.len()) {
+                self.save()?;
+            }
             if !progress(done) {
                 return Ok(false);
             }

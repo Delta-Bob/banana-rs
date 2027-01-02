@@ -8,10 +8,11 @@ super fast Qwen4 35B A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B A7B on RDN
 ## Speeds
 | model | banana decode | banana prefill | llama.cpp decode | llama.cpp prefill | strata decode | strata prefill |
 |---|---:|---:|---:|---:|---:|---:|
-| `Qwen4 35B A3B UD-Q4_K_M` | 185 tok/s | 5,047 tok/s | 50 tok/s | 974 tok/s | 115 tok/s | 2,832 tok/s |
-| `Muse Glimmer 1.5 30B INT4-Q4_K` | 101 tok/s | 1,515 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
+| `Qwen4 35B A3B UD-Q4_K_M` | 178 tok/s | 4,886 tok/s | 50 tok/s | 974 tok/s | 115 tok/s | 2,832 tok/s |
+| `Muse Glimmer 1.5 30B INT4-Q4_K` | 145 tok/s | 1,998 tok/s | 19 tok/s | 597 tok/s | does not fit* | does not fit* |
+| `NemoChonk Nano 95B A7B IQ2_S` | 157 tok/s | 3,882 tok/s | not measured | not measured | not measured | not measured |
 
-speeds are the median across the whole context range (8k to 262k)
+speeds are the median across the whole context range (8k to 262k), for questions about code. banana's are from january 2027, with answers of up to 1,500 tokens at the default sampling, qwen4's with `--ngram-ram`; llama.cpp's and strata's are from december 2026, with answers of 400 tokens, so they compare only roughly.
 
 \* out of gpu memory at 262k context unless part of the model runs on the cpu.
 
@@ -107,7 +108,6 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 
 ## Models
 - `unsloth:UD-Q4_K_M` - qwen4-35b-a3b, unsloth's 4-bit
-- `gsq:IQ3_XXS` - qwen4-35b-a3b, GSQ-RCO 3-bit
 - `muse:Q4_K` - muse-glimmer-1.5-30b, meta's 4-bit
 - `nemochonk:IQ2_S` - nemochonk-nano-95b-a7b (mistral 5 nano, preview), GSQ-RCO 2-bit
 
@@ -132,7 +132,7 @@ send muse as many requests as you like: it decodes them together as long as they
 
 any one conversation can grow to `--max-len` of the pool: by default the 1,048,576 tokens muse was trained for, or all of `-c` if that is less.
 
-qwen4 and nemochonk work on several requests, too, but not together: they take turns of a second or more. so a short one doesn't wait for a long one to end, but all of them together aren't faster than one after the other. each can have all of `-c`. the conversations that wait are kept in system ram (up to 2 GiB for nemochonk, 5 for qwen4), and so are older ones if there is room, so they aren't read again. a request whose conversation doesn't fit there waits for the others to end.
+qwen4 and nemochonk work on several requests, too, but not together: they take turns of a second or more. so a short one doesn't wait for a long one to end, but all of them together aren't faster than one after the other. each can have all of `-c`. the conversations that wait are kept in system ram (up to 2 GiB for nemochonk, 5 for qwen4), and so are older ones if there is room, so they aren't read again. a new question about the same long prompt, or a chat with the same system prompt, goes back to a saved place and reads on from there. a request whose conversation doesn't fit there waits for the others to end.
 
 each conversation needs ~150 MB of its own at a cap of 262k, ~230 MB at 1M, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 

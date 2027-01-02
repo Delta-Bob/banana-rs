@@ -1,13 +1,13 @@
 //! Conversations other ones replaced, parked in host memory (ordinary memory: the experts take almost all the GPU may map).
 
 use super::*;
-use crate::convo::{WORTH, fits, mem_available, reusable};
+use crate::convo::{Snaps, WORTH, fits, loses, mem_available, reusable, shed};
 
 /// What parked conversations may take (a full 262k one with q4r KV: 1.3 GiB), and what they leave to other programs.
 const PARKED: usize = 2 << 30;
 const LEFT: usize = 2 << 30;
 const STAGE: usize = 64 << 20;
-/// The latest snapshots that go along, beside the state at the end.
+/// The latest snapshots that always go along, beside the state at the end; the others if there is room.
 const KEPT: usize = 2;
 
 pub(super) struct Parked {
@@ -19,7 +19,7 @@ pub(super) struct Parked {
     ring: Vec<u8>,
     hot: usize,
     /// `Engine::snaps`, and the state at the end, if that is no snapshot.
-    snaps: Vec<(usize, Vec<u8>)>,
+    snaps: Snaps,
     end: bool,
 }
 
@@ -53,10 +53,9 @@ impl Engine {
         let best = self.parked.iter().map(there).enumerate().max_by_key(|p| p.1).filter(|p| p.1 > here);
         let back = best.map(|(i, at)| {
             let p = &self.parked[i];
-            (if keep && at < p.tokens.len() { p.head(at, self.kv_bytes(at)) } else { self.parked.remove(i) }, at)
+            (if loses(at, p.snaps.iter().map(|s| s.0), p.tokens.len(), keep) { p.head(at, self.kv_bytes(at)) } else { self.parked.remove(i) }, at)
         });
-        // (a turn that only loses its end, its reasoning for one, is still the same conversation)
-        if back.is_some() || here < if keep { len } else { len / 2 } {
+        if back.is_some() || loses(here, self.snaps.iter().map(|s| s.0), len, keep) {
             if let Err(e) = self.park(back.as_ref().map_or(0, |b| b.0.bytes()), keep) {
                 eprintln!("  note      the last conversation is not kept: {e:#}");
             }
@@ -95,15 +94,21 @@ impl Engine {
         let need = kv + self.ring() + (KEPT + 1) * state;
         let free = || mem_available().is_none_or(|m| m as usize >= need + LEFT);
         while need <= PARKED && !self.parked.is_empty() && (held + need + self.parked.iter().map(Parked::bytes).sum::<usize>() > PARKED || !free()) {
-            self.parked.remove(0);
+            if !self.parked.iter_mut().any(|p| shed(&mut p.snaps, KEPT + 1)) {
+                self.parked.remove(0);
+            }
         }
         if need > PARKED || !free() {
             eprintln!("  note      no memory to keep the last conversation ({:.1} GiB): it will be read again", need as f64 / (1u64 << 30) as f64);
             return Ok(());
         }
         let stage = Buffer::new(&self.ctx, STAGE as u64, Mem::Readback)?;
+        let room = (PARKED - (held + need + self.parked.iter().map(Parked::bytes).sum::<usize>()).min(PARKED))
+            .min(mem_available().map_or(0, |m| (m as usize).saturating_sub(need + LEFT)));
+        let mut take: Snaps = self.snaps.iter().map(|s| (s.0, Vec::new())).collect();
+        while take.len() > KEPT + room / state && shed(&mut take, KEPT) {}
         let mut snaps = Vec::new();
-        for (at, b) in &self.snaps[self.snaps.len().saturating_sub(KEPT)..] {
+        for (at, b) in self.snaps.iter().filter(|s| take.iter().any(|t| t.0 == s.0)) {
             snaps.push((*at, self.fetch(&stage, b, state)?));
         }
         let end = whole && snaps.last().is_none_or(|s| s.0 < n);

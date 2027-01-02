@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use vk::{Buffer, Mem};
 
 use super::{Engine, KV_PAGE, Session};
-use crate::convo::{Image, PARKED_BYTES, WORTH, reusable};
+use crate::convo::{Image, PARKED_BYTES, WORTH, least, reusable};
 
 /// Snapshots per conversation (~70 MB each, ~90 with a half-size cache).
 const SNAPS: usize = 16;
@@ -46,10 +46,10 @@ fn ends(snaps: &[Snap], n: usize) -> impl Iterator<Item = usize> {
     snaps.iter().map(|s| s.at).chain([n])
 }
 
-/// Drops the snapshot closest to its neighbours: never the first (the system prompt's), the last or the one at `keep`.
+/// Drops one of at least 4 snapshots, not the one at `keep`.
 fn thin(snaps: &mut Vec<Snap>, keep: usize) -> Snap {
-    let i = (1..snaps.len() - 1).filter(|&i| snaps[i].at != keep).min_by_key(|&i| snaps[i + 1].at - snaps[i - 1].at).unwrap();
-    snaps.remove(i)
+    let at: Vec<usize> = snaps.iter().map(|s| s.at).collect();
+    snaps.remove(least(&at, keep).expect("enough snapshots"))
 }
 
 impl Session {

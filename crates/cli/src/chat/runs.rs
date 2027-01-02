@@ -13,7 +13,7 @@ use super::choose::{Chooser, Drawn, Prob};
 use super::parser::Parser;
 use super::prompt::Prompt;
 use super::sampling::{dice, initial_seed, sample_capped};
-use super::{Clients, Counts, Done, Engine, Ev, Finish, Gen, Id, Markup, Model, MuseTokens};
+use super::{Clients, Counts, Done, Engine, Ev, Finish, Gen, Id, Model};
 use crate::log::Doing;
 use crate::repeats::Repeats;
 
@@ -361,10 +361,15 @@ impl Model {
             runs[i].shared.push(to);
             (runs[i].id, to)
         });
-        let Markup::Muse(MuseTokens { eot, .. }) = self.markup else { unreachable!("runs are Muse's") };
-        // the system prompt's end
-        r.shared = r.p.ids.iter().position(|&t| t == eot).map(|i| i + 1).filter(|&i| i >= at + WORTH && i < n - 1).into_iter().collect();
+        r.shared = self.shared(&r.p.ids, at).into_iter().collect();
         Ok(true)
+    }
+
+    /// The system prompt's end, if it is worth a snapshot when `ids` are read from `at` on.
+    pub(super) fn shared(&self, ids: &[u32], at: usize) -> Option<usize> {
+        let (end, more) = &self.system_end;
+        let ends = |i: usize| Some(ids[i]) == *end && (more.is_empty() || !ids[i + 1..].starts_with(more));
+        (0..ids.len()).find(|&i| ends(i)).map(|i| i + 1).filter(|&i| i >= at + WORTH && i < ids.len() - 1)
     }
 
     /// Whether the pool has room for what `runs` do next. If not, one of them has to `pause`.

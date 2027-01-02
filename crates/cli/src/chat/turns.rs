@@ -121,7 +121,8 @@ impl Model {
         let (read, ms) = (r.read, r.prompt_ms);
         self.bring_images(&r.p, from, end)?;
         let ids = r.p.ids[from..end].to_vec();
-        let alive = Cell::new(true);
+        let shared = self.shared(&r.p.ids, from);
+        let (alive, going, done) = (Cell::new(true), Cell::new(true), Cell::new(0));
         let turn = &self.turn;
         let mut progress = |n: usize| {
             (r.at, r.read) = (from + n, read + n);
@@ -129,10 +130,19 @@ impl Model {
                 r.prompt_ms = ms + start.elapsed().as_secs_f64() * 1e3;
             }
             alive.set(clients.event(r.id, Ev::Progress(r.doing(std::iter::empty()), r.counts())));
-            alive.get() && !(turn.over() && (live > 1 || clients.waiting()))
+            going.set(alive.get() && !(turn.over() && (live > 1 || clients.waiting())));
+            done.set(n);
+            going.get()
         };
-        if progress(0) || alive.get() {
-            self.e.prefill_with(&ids, &mut progress)?;
+        progress(0);
+        going.set(alive.get());
+        while going.get() && done.get() < ids.len() {
+            let at = done.get();
+            let to = shared.map(|s| s - from).filter(|&to| to > at).unwrap_or(ids.len());
+            self.e.prefill_with(&ids[at..to], &mut |n| progress(at + n))?;
+            if done.get() == to && to < ids.len() {
+                self.e.mark()?; // (for conversations with the same system prompt)
+            }
         }
         if !alive.get() {
             self.turn.id = None;

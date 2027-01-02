@@ -75,9 +75,12 @@ impl Engine {
         let mut result = Ok(true);
         for c in tokens.chunks(LONG) {
             done += c.len();
-            result = self.run_long(&long, at, t, c, done == tokens.len()).map(|()| {
+            result = self.run_long(&long, at, t, c, done == tokens.len()).and_then(|()| {
                 self.tokens.extend_from_slice(c);
-                progress(done)
+                if done < tokens.len() && convo::snap_due(self.tokens.len(), c.len()) {
+                    self.save()?;
+                }
+                Ok(progress(done))
             });
             if !matches!(result, Ok(true)) {
                 break;

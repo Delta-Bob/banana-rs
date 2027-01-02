@@ -37,7 +37,7 @@ enum Cmd {
         /// The model loaded at start: one of `banana models` (downloaded to the Hugging Face cache if not there), or a
         /// .gguf (first part of a split file) or a folder holding one. Default: the first of `banana models` in the
         /// cache, else the first of them (downloaded). Given, it is the only model served; without it, a request
-        /// naming another downloaded one of `banana models` (as in "model": "gsq") swaps it for that one, loaded with
+        /// naming another downloaded one of `banana models` (as in "model": "muse") swaps it for that one, loaded with
         /// the same flags. Vision loads from an mmproj*.gguf next to the model or one folder up.
         #[arg(short, long)]
         model: Option<String>,
@@ -232,7 +232,7 @@ impl Router {
         let (drafter, draft) = match arch {
             "muse-glimmer" => ("DFlash-2", find_beside(path, "dflash")),
             "nemochonk" => ("MTP", find_beside(path, "mtp")),
-            _ => ("MTP", self.build.and_then(|b| b.draft_from())),
+            _ => ("MTP", None), // (in the model)
         };
         let draft = draft.filter(|_| s.spec);
         if let Some(d) = &draft {
