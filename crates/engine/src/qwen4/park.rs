@@ -51,6 +51,7 @@ impl Engine {
         } else if at < self.pos {
             self.restore()?;
         }
+        self.imgs.retain(|im| im.start < at); // (not those of a prompt that was given up)
         Ok(at)
     }
 

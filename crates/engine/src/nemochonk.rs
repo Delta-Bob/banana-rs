@@ -8,6 +8,7 @@
 mod experts;
 mod head;
 mod long;
+mod park;
 mod ram;
 pub mod vision;
 
@@ -89,6 +90,8 @@ struct Mix {
     par: u64,
     norms: [u64; 2],
     reads: usize,
+    /// `set_ablation`'s directions for the write (0: none).
+    dir: u64,
 }
 
 /// Bytes of the logits in `Engine::hints`.
@@ -132,7 +135,7 @@ struct Mtp {
 
 struct Pipes {
     lin: Kernels,
-    /// [streams start | plain | two inputs][reads - 1]
+    /// [streams start | plain | two inputs | plain, ablated | two inputs, ablated][reads - 1]
     mix: Vec<[Pipeline; 2]>,
     ops: Vec<Pipeline>,
     delta_prep: Pipeline,
@@ -163,12 +166,15 @@ fn pipelines(ctx: &Arc<Context>, kvf: u32) -> Result<Pipes> {
         let spec = [&[s[0], s[1], s[2], 0, 0, 0, 0, WAVE], shape].concat();
         Pipeline::new(ctx, name, spv, &PipelineOptions { spec, subgroup_size: Some(WAVE) })
     };
-    let mix = |s: [u32; 2]| Ok::<_, anyhow::Error>([p("nc_mix", shaders::NC_MIX, [s[0], s[1], 1], &[])?, p("nc_mix", shaders::NC_MIX, [s[0], s[1], 2], &[])?]);
+    let mix = |init: u32, two: u32, ablate: u32| {
+        let of = |reads: u32| Pipeline::new(ctx, "nc_mix", shaders::NC_MIX, &PipelineOptions { spec: vec![init, two, reads, ablate], subgroup_size: Some(WAVE) });
+        Ok::<_, anyhow::Error>([of(1)?, of(2)?])
+    };
     let delta = |tn: u32| p("nc_delta", shaders::NC_DELTA, [tn, 0, 0], &[]);
     let merge = |splits: u32| p("nc_attn_merge", shaders::NC_ATTN_MERGE, [splits, 0, 0], &[]);
     Ok(Pipes {
         lin: Kernels::new(ctx)?,
-        mix: vec![mix([1, 0])?, mix([0, 0])?, mix([0, 1])?],
+        mix: vec![mix(1, 0, 0)?, mix(0, 0, 0)?, mix(0, 1, 0)?, mix(0, 0, 1)?, mix(0, 1, 1)?],
         ops: [256, 32, 512, 384, 256, 512].iter().enumerate().map(|(m, &wg)| p("nc_ops", shaders::NC_OPS, [m as u32, wg, 0], &[])).collect::<Result<_>>()?,
         delta_prep: p("q4_delta_prep", shaders::Q4_DELTA_PREP, [0; 3], &[QKV as u32, 96, DELTA as u32, 72, 24])?,
         delta_scan: p("q4_delta_scan", shaders::Q4_DELTA_SCAN, [0; 3], &[24, 24, 64, 3])?,
@@ -245,7 +251,8 @@ impl Step<'_, '_> {
 
     fn mix(&self, kind: usize, m: &Mix, u: u64, x: u64) {
         let s = &self.s;
-        let push = Push::new().u64(s.streams).u64(u).u64(s.y2).u64(m.par).u64(m.norms[0]).u64(m.norms[1]).u64(x).u64(s.short).f32(EPS);
+        let push = Push::new().u64(s.streams).u64(u).u64(s.y2).u64(m.par).u64(m.norms[0]).u64(m.norms[1]).u64(x).u64(s.short).u64(m.dir).f32(EPS);
+        let kind = if m.dir == 0 { kind } else { kind + 2 };
         self.r.go("mix", &self.p.mix[kind][m.reads - 1], [self.tn as u32, 1, 1], push, true);
     }
 
@@ -381,6 +388,8 @@ pub struct Engine {
     images: Vec<Image>,
     /// The delta nets' states after so many of the tokens, in order.
     snaps: Vec<(usize, Buffer)>,
+    /// The latest last.
+    parked: Vec<park::Parked>,
     pub max_ctx: usize,
     pub vocab: usize,
     /// Seconds spent waiting for routes and fetching experts.
@@ -399,8 +408,9 @@ impl Engine {
             _ => bail!("KV format {kv}: NemoChonk has q4r and f16"),
         };
         ensure!((1..=262144).contains(&max_ctx), "NemoChonk runs with up to 262144 tokens of context here");
-        ensure!(crate::ABLATION.lock().unwrap().is_none(), "no ablation for NemoChonk");
         let w = Weights::load(path)?;
+        let ablate: Vec<f32> = crate::ABLATION.lock().unwrap().iter().flatten().copied().collect::<Vec<u8>>().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        ensure!(ablate.is_empty() || ablate.len() == w.layers.len() * 3 * D, "ablation: NemoChonk wants 3 rows of {D} f32 for each of its {} layers", w.layers.len());
         let ctx = Arc::new(Context::new(false)?);
         let mut pk = Pack::default();
         let lin = |pk: &mut Pack, w: &Weights, i: usize, names: &[&str]| -> Result<Lin> {
@@ -423,7 +433,7 @@ impl Engine {
             r.extend([0.0; 3]);
             Ok((r, [norm, norm], 1))
         };
-        let mix = |pk: &mut Pack, write: Vec<f32>, (r, norms, reads): (Vec<f32>, [u64; 2], usize)| Mix { par: pk.f32(&[write, r].concat()), norms, reads };
+        let mix = |pk: &mut Pack, write: Vec<f32>, (r, norms, reads): (Vec<f32>, [u64; 2], usize)| Mix { par: pk.f32(&[write, r].concat()), norms, reads, dir: 0 };
         let r0 = reads(&mut pk, 0)?;
         let mut start = mix(&mut pk, vec![0.0; 12], r0);
         let (n_attn, n_delta) = (w.layers.iter().filter(|l| l.0).count() + mtp.is_some() as usize, w.layers.iter().filter(|l| !l.0).count());
@@ -481,7 +491,7 @@ impl Engine {
             };
             let next = reads(&mut pk, i + 1)?;
             let attn_write = w.f32s(i, &["hc_attn_mix.weight", "hc_attn_write.weight"])?;
-            let mixes = if let Ffn::None = ffn {
+            let mut mixes = if let Ffn::None = ffn {
                 [mix(&mut pk, attn_write, next), Mix::default()]
             } else {
                 let norm = pk.f32(&w.f32s(i, &["ffn_norm.weight"])?);
@@ -494,6 +504,10 @@ impl Engine {
                 let read = [w.f32s(i, &["hc_ffn_read.weight"])?, next_read].concat();
                 [mix(&mut pk, attn_write, (read, [norm, next_norm], 1 + ahead.is_some() as usize)), mix(&mut pk, w.f32s(i, &["hc_ffn_mix.weight", "hc_ffn_write.weight"])?, next)]
             };
+            if let Some(rows) = ablate.chunks_exact(3 * D).nth(i).filter(|r| r.iter().any(|&v| v != 0.0)) {
+                let dir = pk.f32(rows);
+                mixes.iter_mut().filter(|m| m.reads > 0).for_each(|m| m.dir = dir);
+            }
             layers.push(LayerA { mixer, mlp, mix: mixes });
         }
         let mut mtp = mtp.map(|p| -> Result<Mtp> {
@@ -502,7 +516,7 @@ impl Engine {
             // one stream: S = u, then S += u
             let par = pk.f32(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1., 1., 0., 0., 1., 0., 0.]);
             let (ffn, out) = (f(&mut pk, "ffn_norm.weight")?, f(&mut pk, "nextn.shared_head_norm.weight")?);
-            let to = |a: u64, b: u64, reads: usize| Mix { par, norms: [a, b], reads };
+            let to = |a: u64, b: u64, reads: usize| Mix { par, norms: [a, b], reads, dir: 0 };
             Ok(Mtp {
                 norms: pk.f32(&w.f32s(i, &["nextn.enorm.weight", "nextn.hnorm.weight"])?),
                 proj: lin(&mut pk, &w, i, &["nextn.eh_proj"])?,
@@ -520,7 +534,13 @@ impl Engine {
         drop(pk); // (before `Experts` looks how much RAM there is)
         head.rebase(base);
         signs.iter_mut().for_each(|s| (s.at, s.scales) = (s.at + base, s.scales + base));
-        let fix = |m: &mut Mix| { m.par += base; m.norms.iter_mut().for_each(|a| *a += base); };
+        let fix = |m: &mut Mix| {
+            m.par += base;
+            m.norms.iter_mut().for_each(|a| *a += base);
+            if m.dir != 0 {
+                m.dir += base;
+            }
+        };
         fix(&mut start);
         if let Some(m) = &mut mtp {
             fix(&mut m.start);
@@ -591,7 +611,7 @@ impl Engine {
             routed: [HostEvent::new(&ctx)?, HostEvent::new(&ctx)?],
             events: x.layers.iter().map(|_| Ok([HostEvent::new(&ctx)?, HostEvent::new(&ctx)?])).collect::<Result<_>>()?,
             ctx, w, bufs: [weights, state, scratch, mid], p, layers, start, guess, hints, long: None, head, signs, short, mtp, back: 0, begun: 0, mtp_at: 0, chain: None, s, x, embd, input, routes, logits, lists, prof,
-            labels: Vec::new(), pg: (n_attn as u64 * own) as u32, kvf, tokens: Vec::new(), images: Vec::new(), snaps: Vec::new(), max_ctx, vocab, waits: [0.0; 2],
+            labels: Vec::new(), pg: (n_attn as u64 * own) as u32, kvf, tokens: Vec::new(), images: Vec::new(), snaps: Vec::new(), parked: Vec::new(), max_ctx, vocab, waits: [0.0; 2],
         };
         e.reset()?;
         Ok(e)
@@ -603,6 +623,7 @@ impl Engine {
         self.images.clear();
         self.snaps.clear();
         (self.back, self.mtp_at) = (0, 0);
+        self.short.iter_mut().for_each(|s| s.seen = 0);
         let c = &self.cmds[0];
         c.begin(false)?.fill(&self.bufs[1], 0, self.bufs[1].size, 0).end()?;
         c.submit_wait()
@@ -610,17 +631,13 @@ impl Engine {
 
     /// Keeps what it can of the context for the prompt `ids` with `images` (first slot, content key): all of it, or up to a
     /// snapshot (`save`); returns how many tokens.
-    pub fn resume(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
+    fn keep(&mut self, ids: &[u32], images: &[(usize, u64)]) -> Result<usize> {
         let same = self.tokens.len();
         let ends = self.snaps.iter().map(|s| s.0);
         let at = convo::reusable(&self.tokens, &self.images, ends.clone(), ids, images);
         if convo::reusable(&self.tokens, &self.images, ends.chain([same]), ids, images) == same {
             self.images.retain(|im| im.start < same); // (not those of a prompt that was given up)
-            // (drafts that were accepted have no rows in the MTP block's KV yet)
-            if self.mtp.is_some() && (self.begun + 1..same).contains(&self.mtp_at) && self.mtp_at + NT > same {
-                self.run(&ids[self.mtp_at..same], self.mtp_at, Do::Row)?;
-            }
-            if self.mtp.is_none() || self.mtp_at == same {
+            if self.catch_up()? {
                 return Ok(same);
             }
         }
@@ -635,6 +652,16 @@ impl Engine {
         self.images.retain(|im| im.start < at);
         (self.back, self.mtp_at) = (0, at);
         Ok(at)
+    }
+
+    /// Gives the MTP block's KV the rows it lacks, those of accepted drafts; whether it has all of them then.
+    fn catch_up(&mut self) -> Result<bool> {
+        let n = self.tokens.len();
+        if self.mtp.is_some() && (self.begun + 1..n).contains(&self.mtp_at) && self.mtp_at + NT > n {
+            let rows = self.tokens[self.mtp_at..].to_vec();
+            self.run(&rows, self.mtp_at, Do::Row)?;
+        }
+        Ok(self.mtp.is_none() || self.mtp_at == n)
     }
 
     /// Takes a snapshot of the delta nets' states, which cannot go back otherwise; the oldest makes room.
@@ -729,15 +756,17 @@ impl Engine {
 
     /// Runs `tokens`; the logits of the last.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_with(tokens, &mut |_| {})
+        self.prefill_with(tokens, &mut |_| true)
     }
 
-    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        self.advance(tokens, progress)?;
-        Ok(if tokens.is_empty() { Vec::new() } else { self.logits.read(0, self.vocab) })
+    /// `prefill`, calling `progress` with the tokens done after each chunk; false stops there, without logits.
+    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
+        let all = self.advance(tokens, progress)?;
+        Ok(if tokens.is_empty() || !all { Vec::new() } else { self.logits.read(0, self.vocab) })
     }
 
-    fn advance(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<()> {
+    /// Whether it got to the end.
+    fn advance(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<bool> {
         ensure!(self.tokens.len() + tokens.len() <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
         if tokens.len() > CHUNK && self.x.streams() {
             return self.advance_long(tokens, progress);
@@ -747,9 +776,11 @@ impl Engine {
             done += c.len();
             self.run(c, self.tokens.len(), Do::Read(done == tokens.len()))?;
             self.tokens.extend_from_slice(c);
-            progress(done);
+            if !progress(done) {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The embeddings of tokens at position `at` on, or of the images there.
@@ -1077,6 +1108,44 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// An ablated write is a plain one of what the directions leave of it (no model needed).
+    #[test]
+    fn ablated_mix() -> Result<()> {
+        let ctx = Arc::new(Context::new(false)?);
+        let p = pipelines(&ctx, 2)?;
+        let rnd = |n: usize, seed: usize| -> Vec<f32> { (0..n).map(|i| ((i + seed).wrapping_mul(2654435761) >> 7 & 0xffff) as f32 / 32768.0 - 1.0).collect() };
+        const T: usize = 5;
+        let (u, u2, dir) = (rnd(T * D, 1), rnd(T * D, 2), rnd(3 * D, 3).iter().map(|v| v / 40.0).collect::<Vec<_>>());
+        let left: Vec<f32> = u.chunks(D).zip(u2.chunks(D)).flat_map(|(a, b)| {
+            let u: Vec<f32> = a.iter().zip(b).map(|(a, b)| a + b).collect();
+            let along: Vec<f32> = dir.chunks(D).map(|d| d.iter().zip(&u).map(|(d, u)| d * u).sum()).collect();
+            (0..D).map(|i| u[i] - (0..3).map(|k| along[k] * dir[k * D + i]).sum::<f32>()).collect::<Vec<_>>()
+        }).collect();
+        let mut a = Arena { base: 0, off: 0 };
+        let [s, ua, u2a, par, norm, o, short, dira] = [T * 3 * D, T * D, T * D, 18, D, T * D / 2, T * D / 2, 3 * D].map(|n| a.f32s(n));
+        let run = |kind: usize, u: &[f32], dir_at: u64| -> Result<(Vec<f32>, Vec<u16>)> {
+            let b = Buffer::new(&ctx, a.off, Mem::Readback)?;
+            for (at, v) in [(s, &rnd(T * 3 * D, 4)[..]), (ua, u), (u2a, &u2), (par, &rnd(18, 5)), (norm, &rnd(D, 6)), (dira, &dir)] {
+                b.write(at as usize, v);
+            }
+            let at = |v: u64| b.addr + v;
+            let push = Push::new().u64(at(s)).u64(at(ua)).u64(at(u2a)).u64(at(par)).u64(at(norm)).u64(at(norm)).u64(at(o)).u64(at(short)).u64(if dir_at > 0 { at(dir_at) } else { 0 }).f32(EPS);
+            let c = Cmd::new(&ctx)?;
+            c.begin(false)?.barrier();
+            c.dispatch(&p.mix[kind][1], [T as u32, 1, 1], &push.0).host_barrier().end()?;
+            c.submit_wait()?;
+            Ok((b.read(s as usize, T * 3 * D), b.read(o as usize, T * D)))
+        };
+        let (want, got, off) = (run(1, &left, 0)?, run(4, &u, dira)?, run(2, &u, 0)?);
+        let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let f = |v: &[u16]| v.iter().map(|&v| model::quant::f16_to_f32(v)).collect::<Vec<_>>();
+        let (s, o) = (far(&want.0, &got.0), far(&f(&want.1), &f(&got.1)));
+        let (s0, o0) = (far(&want.0, &off.0), far(&f(&want.1), &f(&off.1)));
+        eprintln!("  streams apart {s:.1e}, reads {o:.1e}; without ablation {s0:.1e}, {o0:.1e}");
+        assert!(s < 1e-4 && o < 2e-3 && s0 > 1e-2 && o0 > 1e-2);
         Ok(())
     }
 }

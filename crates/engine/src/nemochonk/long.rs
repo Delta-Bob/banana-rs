@@ -58,7 +58,7 @@ struct Batch {
 }
 
 impl Engine {
-    pub(super) fn advance_long(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<()> {
+    pub(super) fn advance_long(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<bool> {
         let long = match self.long.take() {
             Some(l) => l,
             None => Long::new(&self.ctx)?,
@@ -68,15 +68,16 @@ impl Engine {
         let kept = 4 * KEPT.iter().sum::<usize>() * t;
         let at = self.x.pass(kv, (kept + PARTS * PART) as u64)?;
         let mut done = 0;
-        let mut result = Ok(());
+        let mut result = Ok(true);
         for c in tokens.chunks(LONG) {
             done += c.len();
-            result = self.run_long(&long, at, t, c, done == tokens.len());
-            if result.is_err() {
+            result = self.run_long(&long, at, t, c, done == tokens.len()).map(|()| {
+                self.tokens.extend_from_slice(c);
+                progress(done)
+            });
+            if !matches!(result, Ok(true)) {
                 break;
             }
-            self.tokens.extend_from_slice(c);
-            progress(done);
         }
         self.x.passed(kv);
         self.long = Some(long);

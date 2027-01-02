@@ -2,16 +2,19 @@
 // NemoChonk: a write to the 3 residual streams S [t][3][3072] of token t (the workgroup) and up to READS reads of them.
 // par [18] = mix [3][3] | write [3] | read [2][3]:
 //  S = mix S + write (u + u2)  (u2 with TWO; INIT: S = u in every stream)
+//  (ABLATE: u loses what it has along the 3 rows of dir [3][3072], whatever their length adds to that)
 //  o[r] = f16 rms_norm(sum_s read[r][s] S[s]) * norm[r]
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(constant_id = 0) const uint INIT = 0u;
 layout(constant_id = 1) const uint TWO = 0u;
 layout(constant_id = 2) const uint READS = 1u;
+layout(constant_id = 3) const uint ABLATE = 0u;
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { uint64_t s; uint64_t u; uint64_t u2; uint64_t par; uint64_t norm[2]; uint64_t o[2]; float eps; } p;
+layout(push_constant) uniform P { uint64_t s; uint64_t u; uint64_t u2; uint64_t par; uint64_t norm[2]; uint64_t o[2]; uint64_t dir; float eps; } p;
 const uint DV = 768u;   // vec4 per row
 shared float sums[2][8];
+shared vec3 along[8];
 
 void main() {
     uint t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x;
@@ -19,7 +22,7 @@ void main() {
     V4 st = V4(p.s + uint64_t(tok * 3u * DV + t) * 16ul);
     // (all loads first: one wait for memory)
     float m[18];
-    vec4 b[3][3], u[3], norm[2][3], x[2][3];
+    vec4 b[3][3], u[3], norm[2][3], x[2][3], dir[3][3];
     [[unroll]] for (uint i = 0u; i < 12u + 3u * READS; i++) m[i] = par.v[i];
     [[unroll]] for (uint j = 0u; j < 3u; j++) {
         uint i = t + 256u * j;
@@ -27,6 +30,17 @@ void main() {
         u[j] = V4(p.u).v[tok * DV + i];
         if (TWO != 0u) u[j] += V4(p.u2).v[tok * DV + i];
         [[unroll]] for (uint r = 0u; r < READS; r++) norm[r][j] = V4(p.norm[r]).v[i];
+        if (ABLATE != 0u) [[unroll]] for (uint k = 0u; k < 3u; k++) dir[k][j] = V4(p.dir).v[k * DV + i];
+    }
+    if (ABLATE != 0u) {
+        vec3 d = vec3(0.0);
+        [[unroll]] for (uint j = 0u; j < 3u; j++) d += vec3(dot(u[j], dir[0][j]), dot(u[j], dir[1][j]), dot(u[j], dir[2][j]));
+        d = subgroupAdd(d);
+        if (subgroupElect()) along[gl_SubgroupID] = d;
+        barrier();
+        d = vec3(0.0);
+        [[unroll]] for (uint i = 0u; i < 8u; i++) d += along[i];
+        [[unroll]] for (uint j = 0u; j < 3u; j++) u[j] -= d.x * dir[0][j] + d.y * dir[1][j] + d.z * dir[2][j];
     }
     float ss[2] = float[](0.0, 0.0);
     [[unroll]] for (uint j = 0u; j < 3u; j++) {

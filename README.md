@@ -118,6 +118,8 @@ send muse as many requests as you like: it decodes them together as long as they
 
 any one conversation can grow to `--max-len` of the pool: by default the 1,048,576 tokens muse was trained for, or all of `-c` if that is less.
 
+qwen4 and nemochonk take one request after the other. agents can still take turns: the conversation that another one replaces is kept in system ram if there is room (up to 2 GiB for nemochonk, 5 for qwen4), so it isn't read again.
+
 each conversation needs ~150 MB of its own at a cap of 262k, ~230 MB at 1M, in system ram when vram is full: that costs a little speed, but none has to wait for it. the `conversations at once` line at the start says how many fit. with too little vram free, one agent alone gets slower, too.
 
 ```bash
@@ -140,5 +142,7 @@ prompts are read one after another, a bit under 3 minutes for each 254k.
 the subspace was recovered from the weight edits in [Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF](https://huggingface.co/Qwara/Qwen4-35B-A3B-Unsloth-abliterated-GGUF) (Apache-2.0, from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)): its abliterated tensors differ from unsloth's by an exact rank 3 projection, shared by every layer, which an SVD of the difference gives back.
 
 for muse it's 1 direction instead of 3, taken from [OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) (Apache-2.0).
+
+for nemochonk it's 3 directions in each of the layers 8 to 35, from [OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) ([Mistral 5 ecosystem open-weight licence](crates/cli/src/refusal-nemochonk-nano-95b-a7b.LICENSE.md), 2026 Mistral).
 
 the end

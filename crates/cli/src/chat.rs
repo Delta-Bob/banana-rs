@@ -166,8 +166,8 @@ impl Engine {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         match self { Engine::Qwen4(e, _) => e.prefill(tokens), Engine::Muse(e, _) => e.prefill(tokens), Engine::NemoChonk(e, _) => e.prefill(tokens) }
     }
-    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, &mut |n| { progress(n); true }), Engine::NemoChonk(e, _) => e.prefill_with(tokens, progress) }
+    fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
+        match self { Engine::Qwen4(e, _) => e.prefill_with(tokens, progress), Engine::Muse(e, _) => e.prefill_with(tokens, progress), Engine::NemoChonk(e, _) => e.prefill_with(tokens, progress) }
     }
     fn verify_view(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         match self { Engine::Qwen4(e, _) => e.verify_view(tokens), Engine::Muse(e, _) => e.verify_view(tokens), Engine::NemoChonk(e, _) => e.verify_view(tokens) }
@@ -288,12 +288,19 @@ impl Model {
         let n = ids.len();
         let mut c = Counts { prompt: n, cached: from, ..Counts::default() };
         if from < n - 1 {
+            let mut alive = true;
             let mut reading = |read| {
                 let time = t0.elapsed();
-                out(Ev::Progress(Doing::Reading { from, at: from + read, of: n, time }, Counts { read, prompt_ms: time.as_secs_f64() * 1e3, ..c }));
+                (c.read, c.prompt_ms) = (read, time.as_secs_f64() * 1e3);
+                alive = out(Ev::Progress(Doing::Reading { from, at: from + read, of: n, time }, c));
+                alive
             };
-            reading(0);
-            self.e.prefill_with(&ids[from..n - 1], &mut reading)?;
+            if reading(0) {
+                self.e.prefill_with(&ids[from..n - 1], &mut reading)?;
+            }
+            if !alive {
+                return Ok(Done { finish: Finish::Gone, n: c });
+            }
         }
         self.e.save()?;
         if self.spec && let Engine::Qwen4(e, _) = &mut self.e {

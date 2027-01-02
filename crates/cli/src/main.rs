@@ -43,7 +43,7 @@ enum Cmd {
         #[arg(short, long)]
         model: Option<String>,
         /// Context, in tokens: a pool that all conversations share, the only thing that sizes the KV cache. Each one can
-        /// grow to --max-len of it; when it is full, the newest one pauses until there is room. Qwen4 has one at a time.
+        /// grow to --max-len of it; when it is full, the newest one pauses until there is room. Qwen4 and NemoChonk have one at a time.
         #[arg(short = 'c', long, default_value_t = 262144)]
         ctx_size: usize,
         /// The most tokens one conversation can have, never more than -c. Default: the length the model was trained for
@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
         kv: String,
         /// The most requests to work on at once. By default as many as the context pool and memory allow, up to 16; others wait.
-        /// Muse only: Qwen4 takes one after the other.
+        /// Muse only: Qwen4 and NemoChonk take one after the other.
         #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=16))]
         parallel: u32,
         #[arg(long, default_value = "127.0.0.1")]
@@ -75,8 +75,9 @@ enum Cmd {
         #[arg(long)]
         ngram_ram: bool,
         /// Directions to remove from the residual stream: a file of 1 to 4 orthonormal rows of 2048 f32
-        /// for Qwen4, or one row of 6656 f32 for Muse (e.g. a refusal subspace, for abliteration without editing the
-        /// weights). Bare --ablate: the built-in refusal subspace of Qwen4-35B-A3B (any quant) or Muse Glimmer 1.5.
+        /// for Qwen4, one row of 6656 f32 for Muse, or 3 rows of 3072 f32 for each of NemoChonk's 40 layers (e.g. a refusal
+        /// subspace, for abliteration without editing the weights). Bare --ablate: the built-in refusal subspace of
+        /// Qwen4-35B-A3B (any quant), Muse Glimmer 1.5 or NemoChonk Nano.
         #[arg(long, num_args = 0..=1)]
         ablate: Option<Option<PathBuf>>,
     },
@@ -118,6 +119,9 @@ const REFUSAL: &[(&str, &[u8])] = &[
     ("Qwen4-35B-A3B", include_bytes!("refusal-qwen4-35b-a3b.f32")),
     // `direction` of OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored's abliteration_edit.safetensors (Apache-2.0)
     ("Muse-Glimmer-1.5", include_bytes!("refusal-muse-glimmer-1.5-30b.f32")),
+    // `B` (3 directions for each of the layers 8 to 35) of OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored's
+    // abliteration_edit.safetensors, times the square root of its strength `s` (Mistral 5 ecosystem open-weight licence)
+    ("NemoChonk-Nano-95B-A7B-Preview", include_bytes!("refusal-nemochonk-nano-95b-a7b.f32")),
 ];
 
 /// The base model a GGUF says it is (general.basename, else general.name).

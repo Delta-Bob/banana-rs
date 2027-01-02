@@ -1339,11 +1339,11 @@ impl Engine {
     /// QWEN4_LAYERS). The chunk scratch is borrowed from the expert cache (or allocated if the cache is too small)
     /// and the cache refilled after.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_with(tokens, &mut |_| {})
+        self.prefill_with(tokens, &mut |_| true)
     }
 
-    /// `prefill`, calling `progress` with the tokens done after each chunk.
-    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
+    /// `prefill`, calling `progress` with the tokens done after each chunk; false stops there, without logits.
+    pub fn prefill_with(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
         ensure!(tokens.len() <= self.max_ctx - self.tokens.len(), "context full ({} tokens)", self.max_ctx);
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -1386,7 +1386,10 @@ impl Engine {
             done += chunk.len();
             if chunk.len() == 1 {
                 logits = self.step(chunk[0])?;
-                progress(done);
+                if !progress(done) {
+                    logits.clear();
+                    break;
+                }
                 continue;
             }
             let pos0 = self.tokens.len();
@@ -1452,7 +1455,10 @@ impl Engine {
             }
             self.pos += chunk.len();
             logits = self.read_logits(0);
-            progress(done);
+            if !progress(done) {
+                logits.clear();
+                break;
+            }
         }
         if borrowed {
             self.cache.give_back(self.kv_bytes(self.pos + NT + 1))?;
@@ -2242,8 +2248,8 @@ pub(crate) struct DraftVocab {
     slot: Vec<u32>,
     used: Vec<bool>,
     hand: usize,
-    /// history tokens already added
-    seen: usize,
+    /// history tokens already added (0 for another history)
+    pub seen: usize,
 }
 
 const DRAFT_VOCAB: usize = 32768;
