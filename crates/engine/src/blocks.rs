@@ -17,7 +17,6 @@ pub const SCANNED: usize = 4;
 const MAX_SPLITS: usize = 48;
 
 pub const KV_F16: u32 = 0;
-pub const KV_Q8: u32 = 1;
 pub const KV_Q4: u32 = 2;
 
 /// Bytes of a K or V head in 4 positions of the half-size cache, and of its parameters (kv_half.glsl).
@@ -58,7 +57,6 @@ impl Tree {
 pub fn head_bytes(fmt: u32) -> usize {
     match fmt {
         KV_F16 => 256,
-        KV_Q8 => 144,
         _ => 72,
     }
 }

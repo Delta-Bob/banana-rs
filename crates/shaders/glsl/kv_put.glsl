@@ -1,8 +1,8 @@
-// Writes K and V rows of 256 values in the q8_0 and 4-bit formats (workgroups of 256 threads).
+// Writes K and V rows of 256 values in the 4-bit format (workgroups of 256 threads).
 shared float xs[256];
-shared float q8s[16], cerr[256], csc[256];
+shared float scales[16], cerr[256], csc[256];
 
-// xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): q8_0 KV stores rotated K
+// xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): 4-bit KV stores rotated K
 // and V, which spreads outlier channels over the 32-value scale blocks; q is rotated alike (q·k is unchanged) and
 // the attention output rotated back. Call with xs written and a barrier behind; ends with one.
 void fwht(uint t) {
@@ -16,24 +16,6 @@ void fwht(uint t) {
     }
     xs[t] *= 0.0625;
     barrier();
-}
-
-// q8_0 KV record of the 256 values in xs at word o of r: 8 f16 scales (amax / 127 per 32, as words of 2), then
-// 256 int8 (round to nearest even of x / scale, the scale rounded to f16 first)
-void q8_put(RwU32 r, uint o, uint t) {
-    if (t < 8u) {
-        float m = 0.0;
-        for (uint i = 0u; i < 32u; i++) m = max(m, abs(xs[32u * t + i]));
-        q8s[t] = unpackHalf2x16(pack16(m / 127.0, 0.0)).x;
-    }
-    barrier();
-    if (t < 4u) r.v[o + t] = pack16(q8s[2u * t], q8s[2u * t + 1u]);
-    if (t < 64u) {
-        float sc = q8s[t / 8u], inv = sc > 0.0 ? 1.0 / sc : 0.0;
-        uint w = 0u;
-        for (uint i = 0u; i < 4u; i++) w |= (uint(int(clamp(roundEven(xs[4u * t + i] * inv), -127.0, 127.0))) & 255u) << (8u * i);
-        r.v[o + 4u + t] = w;
-    }
 }
 
 // 4-bit KV record (a scale per 32 values, 144 bytes) of the 256 rotated values in
@@ -64,13 +46,13 @@ void q4_put(RwU32 r, uint o, uint t, uint bs) {
     if (t < nb) {
         uint k = 16u * t;
         for (uint c = 1u; c < 16u; c++) if (cerr[16u * t + c] < cerr[k]) k = 16u * t + c;
-        q8s[t] = unpackHalf2x16(pack16(csc[k], 0.0)).x;
+        scales[t] = unpackHalf2x16(pack16(csc[k], 0.0)).x;
     }
     barrier();
     uint nsw = nb / 2u;
-    if (t < nsw) r.v[o + t] = pack16(q8s[2u * t], q8s[2u * t + 1u]);
+    if (t < nsw) r.v[o + t] = pack16(scales[2u * t], scales[2u * t + 1u]);
     if (t < 32u) {
-        float sc = q8s[8u * t / bs], inv = sc > 0.0 ? 1.0 / sc : 0.0;
+        float sc = scales[8u * t / bs], inv = sc > 0.0 ? 1.0 / sc : 0.0;
         uint w = 0u;
         for (uint i = 0u; i < 8u; i++) w |= q4_code(xs[8u * t + i], inv) << (4u * i);
         r.v[o + nsw + t] = w;

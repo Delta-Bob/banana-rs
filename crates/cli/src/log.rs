@@ -297,7 +297,8 @@ pub fn done(Done { n: d, .. }: &Done, all: f64) -> String {
     // of a client that left before it wrote, that is not known
     let wait = if wrote > 0.0 { all - read - wrote } else { 0.0 };
     let [wait, read, write] = [wait, read, wrote].map(|s| if s < 0.1 { "-".into() } else { time(s) });
-    let new = d.prompt - d.cached;
+    // (a prompt whose client left is not read to its end)
+    let new = if d.generated == 0 { d.read } else { d.prompt - d.cached };
     format!("{:>7} {:>6} {:>6} {:>6} {:>6} {:>8} {wait:>7} {read:>7} {write:>7}",
         count(d.prompt + d.generated), count(new), speed(new, d.prompt_ms / 1e3), count(d.generated), speed(d.generated, wrote), time(all))
 }

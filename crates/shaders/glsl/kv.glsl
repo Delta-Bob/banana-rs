@@ -11,13 +11,12 @@ uint tree_path(uint64_t parents[3], uint i) {
 }
 
 const uint MKV_F16 = 0u;
-const uint MKV_Q8 = 1u;
 const uint MKV_Q4 = 2u;
 
-// Bytes of one K-or-V head vector (128 values) in the cache format: 4 blocks of 32 values, q8 = f32 scale + int8,
+// Bytes of one K-or-V head vector (128 values) in the cache format: 4 blocks of 32 values,
 // q4 = the blocks' headers (16 bits: `q4_range`), then all their nibbles.
 uint kv_head_bytes(uint fmt) {
-    return fmt == MKV_F16 ? 256u : fmt == MKV_Q8 ? 144u : 72u;
+    return fmt == MKV_F16 ? 256u : 72u;
 }
 // A q4 block's (scale, minimum) by its header: the scale's upper 9 bits as f16, and how many eighths of it the minimum is
 // below zero.
@@ -49,32 +48,20 @@ void kv_store4(uint64_t base, uint fmt, uint lane, vec4 v) {
         mx = max(mx, subgroupShuffleXor(mx, m));
         mn = min(mn, subgroupShuffleXor(mn, m));
     }
-    if (fmt == MKV_Q4) {
-        // a value out of range by the rounding of these is off by a fraction of a step
-        float lo = min(mn, 0.0);
-        uint h = min(((packHalf2x16(vec2(max((mx - lo) / 15.0, 6.2e-5), 0.0)) + 32u) & 0x7FC0u) << 1, 0xF700u);
-        h |= uint(clamp(round(lo * -8.0 / q4_range(h).x), 0.0, 127.0));
-        vec2 u = q4_range(h);
-        uvec4 q = uvec4(clamp(round((v - vec4(u.y)) / u.x), vec4(0.0), vec4(15.0)));
-        uint packed = q.x | (q.y << 4u) | (q.z << 8u) | (q.w << 12u);
-        uint hs = h | (subgroupShuffleXor(h, 8u) << 16);
-        if (sub == 0u && (block & 1u) == 0u) RwU32(base + uint64_t(2u * block)).v[0] = hs;
-        uint nb = subgroupShuffleXor(packed, 1u);
-        if ((sub & 1u) == 0u) RwU32(base + 8ul + uint64_t(16u * block + 2u * sub)).v[0] = packed | (nb << 16u);
-    } else {
-        float amax = max(abs(mn), abs(mx));
-        float scale = max(amax / 127.0, 5.9604644775390625e-8);
-        float inv = 1.0 / scale;
-        ivec4 q = ivec4(clamp(round(v * inv), vec4(-127.0), vec4(127.0)));
-        uvec4 b = uvec4(q) & 0xFFu;
-        uint packed = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
-        uint64_t hb = base + uint64_t(block) * 36ul;
-        if (sub == 0u) F32(hb).v[0] = scale;
-        RwU32(hb + 4ul + uint64_t(sub) * 4ul).v[0] = packed;
-    }
+    // a value out of range by the rounding of these is off by a fraction of a step
+    float lo = min(mn, 0.0);
+    uint h = min(((packHalf2x16(vec2(max((mx - lo) / 15.0, 6.2e-5), 0.0)) + 32u) & 0x7FC0u) << 1, 0xF700u);
+    h |= uint(clamp(round(lo * -8.0 / q4_range(h).x), 0.0, 127.0));
+    vec2 u = q4_range(h);
+    uvec4 q = uvec4(clamp(round((v - vec4(u.y)) / u.x), vec4(0.0), vec4(15.0)));
+    uint packed = q.x | (q.y << 4u) | (q.z << 8u) | (q.w << 12u);
+    uint hs = h | (subgroupShuffleXor(h, 8u) << 16);
+    if (sub == 0u && (block & 1u) == 0u) RwU32(base + uint64_t(2u * block)).v[0] = hs;
+    uint nb = subgroupShuffleXor(packed, 1u);
+    if ((sub & 1u) == 0u) RwU32(base + 8ul + uint64_t(16u * block + 2u * sub)).v[0] = packed | (nb << 16u);
 }
 
-// 32-value block `b` of the cached head at `at`: load_raw reads it (q4: the header and 4 words, q8: 9 words, f16: 16).
+// 32-value block `b` of the cached head at `at`: load_raw reads it (q4: the header and 4 words, f16: 16).
 struct Raw { uvec4 a, b, c, d; };
 Raw load_raw(uint64_t at, uint b, uint fmt) {
     Raw r;
@@ -86,13 +73,12 @@ Raw load_raw(uint64_t at, uint b, uint fmt) {
         return r;
     }
     RwU32 q = RwU32(at + uint64_t(b * (kv_head_bytes(fmt) >> 2)));
-    r.a = uvec4(q.v[0], q.v[1], q.v[2], q.v[3]); r.b = uvec4(q.v[4], q.v[5], q.v[6], q.v[7]); r.c.x = q.v[8];
-    if (fmt == MKV_F16) { r.c.yzw = uvec3(q.v[9], q.v[10], q.v[11]); r.d = uvec4(q.v[12], q.v[13], q.v[14], q.v[15]); }
+    r.a = uvec4(q.v[0], q.v[1], q.v[2], q.v[3]); r.b = uvec4(q.v[4], q.v[5], q.v[6], q.v[7]);
+    r.c = uvec4(q.v[8], q.v[9], q.v[10], q.v[11]); r.d = uvec4(q.v[12], q.v[13], q.v[14], q.v[15]);
     return r;
 }
 // Its largest magnitude.
 float raw_max(Raw r, uint fmt) {
-    if (fmt == MKV_Q8) return uintBitsToFloat(r.a.x) * 127.0;
     if (fmt == MKV_Q4) {
         vec2 u = q4_range(r.b.x);
         return max(-u.y, u.y + 15.0 * u.x);
@@ -125,17 +111,8 @@ uint[8] unpack_raw8(Raw r, uint fmt, float inv) {
     }
     uvec4 q[4] = uvec4[](r.a, r.b, r.c, r.d);
     [[unroll]] for (uint i = 0u; i < 8u; i += 2u) {
-        vec4 a, b;
-        if (fmt == MKV_Q8) {
-            uint n = i + 1u;
-            float s = uintBitsToFloat(r.a.x) * 127.0;
-            a = unpackSnorm4x8(q[n >> 2][n & 3u]) * s;
-            b = unpackSnorm4x8(q[(n + 1u) >> 2][(n + 1u) & 3u]) * s;
-        } else {
-            uvec4 v = q[i >> 1];
-            a = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
-            b = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));
-        }
+        uvec4 v = q[i >> 1];
+        vec4 a = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), b = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));
         uvec2 x = pack8_group(a, b, inv);
         o[i] = x.x; o[i + 1u] = x.y;
     }

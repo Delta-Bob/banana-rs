@@ -3,7 +3,7 @@
 // sel [t][top], part [t][16][splits][258]) runs an online softmax over its share of the token's
 // cells and writes (max, sum, unnormalized output [256]) to part. The cells: all positions 0..pos while there are
 // at most `top` complete blocks of 4, else the selected blocks' cells (sel, see q4_select) and the incomplete
-// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16, q8_0 records (kvf 1: 8 f16 scales, 256 int8) in pages of 1024 positions, pg x 4 KiB apart, as are 4-bit ones (kvf 2: see q4_attn_prep's q4_put); kvf 3 (q2r): q4_kv.glsl); qr is pre-scaled. A lane holds 256 / SG
+// tail 4 nv .. pos. Head h reads KV head h / 8 (K, V [pos][2][256] as f16 in pages of 1024 positions, pg x 4 KiB apart, as are 4-bit ones (kvf 2: see q4_attn_prep's q4_put); kvf 3 (q2r): q4_kv.glsl); qr is pre-scaled. A lane holds 256 / SG
 // dims (8 in wave32); the NW subgroups take every NW-th cell (q2r: block of 4) and are merged at the end.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -18,7 +18,6 @@ layout(push_constant) uniform P { uint64_t qr; uint64_t kc; uint64_t vc; uint64_
 shared float wm[NW], wl[NW], wacc[NW][256], lut[16], tcq[448];
 
 vec4 h4(uint a, uint b) { return vec4(unpackHalf2x16(a), unpackHalf2x16(b)); }
-vec4 i8x4(uint w) { return vec4(ivec4(int(w) << 24, int(w) << 16, int(w) << 8, int(w)) >> 24); }
 
 void main() {
     uint h = gl_WorkGroupID.x * GROUP, sp = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, t = gl_LocalInvocationID.x;
@@ -75,7 +74,7 @@ void main() {
             }
         } else if (cold) {
             [[unroll]] for (uint j = 0u; j < V4L; j++) { kv[j] = kb[e][j]; vv[j] = vb[e][j]; }
-        } else if (p.kvf >= 2u) {
+        } else {
             const uint bs = 32u, nsw = 4u;
             bool ring = p.kvf == 3u;
             uint64_t off = ring ? uint64_t(((c & (KV_RING - 1u)) * 4u + kvh) * KV_HOT) * 4ul : page + uint64_t(((c & 1023u) * 2u + kvh) * KV_HOT) * 4ul;
@@ -85,14 +84,6 @@ void main() {
                 uint kn = kr.v[nsw + d0 / 8u] >> nb, vn = vr.v[nsw + d0 / 8u] >> nb;
                 kv[j] = vec4(lut[kn & 15u], lut[(kn >> 4) & 15u], lut[(kn >> 8) & 15u], lut[(kn >> 12) & 15u]) * unpackHalf2x16(kr.v[si / 2u] >> sh).x;
                 vv[j] = vec4(lut[vn & 15u], lut[(vn >> 4) & 15u], lut[(vn >> 8) & 15u], lut[(vn >> 12) & 15u]) * unpackHalf2x16(vr.v[si / 2u] >> sh).x;
-            }
-        } else {
-            uint64_t off = page + uint64_t(((c & 1023u) * 2u + kvh) * 272u);
-            RwU32 kr = RwU32(p.kc + off), vr = RwU32(p.vc + off);
-            [[unroll]] for (uint j = 0u; j < V4L; j++) {
-                uint d0 = lane * DPL + 4u * j, sw = d0 / 64u, sh = 16u * ((d0 / 32u) & 1u);
-                kv[j] = i8x4(kr.v[4u + d0 / 4u]) * unpackHalf2x16(kr.v[sw] >> sh).x;
-                vv[j] = i8x4(vr.v[4u + d0 / 4u]) * unpackHalf2x16(vr.v[sw] >> sh).x;
             }
         }
         [[unroll]] for (uint a = 0u; a < GROUP; a++) {

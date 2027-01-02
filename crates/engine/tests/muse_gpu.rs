@@ -1,5 +1,5 @@
 //! Muse Glimmer GPU tests. Set MUSE_GGUF to a Muse GGUF to run them.
-//! `muse_gpu_matches_cpu` also needs MUSE_CPU=1 and optionally MUSE_DECODE=1 / MUSE_SPLIT=1 / MUSE_KV=f16|q8|q4r /
+//! `muse_gpu_matches_cpu` also needs MUSE_CPU=1 and optionally MUSE_DECODE=1 / MUSE_SPLIT=1 / MUSE_KV=f16|q4r /
 //! MUSE_LONG=<tokens> (e.g. 2500: past the 2048-position sliding-window ring).
 //! `muse_vision_smoke` needs MUSE_MMPROJ and optionally MUSE_VISION_CPU=1.
 //! `muse_sliding_window_wrap` needs MUSE_WRAP=1 (it prefills ~2100 tokens twice).
@@ -46,7 +46,7 @@ fn muse_default_prefill_decode() -> anyhow::Result<()> {
 fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
     let Ok(path) = std::env::var("MUSE_GGUF") else { return Ok(()) };
     if std::env::var_os("MUSE_CPU").is_none() { return Ok(()); }
-    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q8".into());
+    let kv = std::env::var("MUSE_KV").unwrap_or_else(|_| "q4r".into());
     cpu_ref::ops::EMULATE_F16_MM.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut gpu = engine::muse::Engine::load_with(&path, 4096, None, &kv)?;
     let cpu = cpu_ref::muse::Model::new(model::muse::Weights::load(&path)?);
@@ -80,7 +80,7 @@ fn muse_gpu_matches_cpu() -> anyhow::Result<()> {
     let rel = (n / d.max(1e-30)).sqrt();
     eprintln!("logits rel {rel:.3e}; gpu top {:?}; cpu top {:?}", top(&gl, 5), top(&cl, 5));
     // the int8 GEMMs alone differ by 3 to 6e-2 (muse-gate judges the quality)
-    let tol = if matches!(kv.as_str(), "q4r" | "q2r") { 2e-1 } else { 8e-2 };
+    let tol = if kv == "f16" { 8e-2 } else { 2e-1 };
     assert!(rel < tol, "logits relative error {rel:.3e} exceeds {tol} for {kv}");
     Ok(())
 }
@@ -304,7 +304,7 @@ fn muse_sliding_window_wrap() -> anyhow::Result<()> {
     }
     let rel = (num / den.max(1e-30)).sqrt();
     eprintln!("wrap logits rel {rel:.3e}");
-    let tol = match kv.as_str() { "f16" => 5e-3, "q8" => 2e-2, _ => 2e-1 };
+    let tol = match kv.as_str() { "f16" => 5e-3, _ => 2e-1 };
     assert!(rel < tol, "wrapped/chunked logits relative error {rel:.3e} exceeds {tol} for {kv}");
     let l = e.step(123)?;
     assert!(l.iter().all(|v| v.is_finite()), "non-finite logits after wrapped decode step");

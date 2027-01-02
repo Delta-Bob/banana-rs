@@ -1,7 +1,7 @@
 #version 460
 // Qwen4: merges q4_attn's split partials for head h and applies the output gate: out[h] = softmax-weighted V *
 // sigmoid(gate_h), gate_h = proj[h * 512 + 256 ..]. Workgroup (h, token t): part [t][16][splits][258], proj [t][12352],
-// out [t][4096], f32 (decode) or f16 (half != 0, a prefill GEMM input). A thread per dim. With q8_0 or 4-bit KV (kvf) V is
+// out [t][4096], f32 (decode) or f16 (half != 0, a prefill GEMM input). A thread per dim. With 4-bit KV (kvf) V is
 // stored Hadamard-rotated: the merged output is rotated back (see q4_attn_prep's fwht). NemoChonk's has no gate.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require

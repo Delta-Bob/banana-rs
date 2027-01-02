@@ -3,9 +3,8 @@
 //! Dense 52-layer GQA transformer. The weights are repacked from Q4_K to the INT4 scheme they were trained in (see
 //! `pack`; token embeddings stay on the host). Linears are int8 GEMMs (`lin`), decode and
 //! verifying the drafts of `draft` up to 16 tokens at once. The 39 local layers keep a ring KV cache of the 2048
-//! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16, q8 (per-32 f32
-//! scale) or q4 (per-32 f16 scale/offset); the global ones' may
-//! also be half of that (`half`). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
+//! window plus slack for dropped drafts, the 13 global layers a full-context cache; K/V may be f16 or
+//! q4 (per-32 f16 scale/offset); the global ones' may also be half of that (`half`). The kernels around the linears are `blocks`'. The math is `cpu_ref::muse`'s.
 
 mod cache;
 pub mod draft;
@@ -22,7 +21,7 @@ use model::muse::{Drafter, POST_NORM_EPS, Weights};
 use vk::{Buffer, Cmd, Context, Mem, Pipeline, PipelineOptions, Push, SparseBuffer};
 
 pub use super::blocks::{CHAIN, Tree};
-use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, KV_Q8, Keys, SCANNED, Shape, Step};
+use super::blocks::{A8, Blocks, HALF_ROW, HD, KV_F16, KV_Q4, Keys, SCANNED, Shape, Step};
 use super::convo::{self, Image, image_row};
 use super::lin::{FEW, HALF, Input, Kernels, Lin, scale_bytes};
 use super::pack::Packer;
@@ -316,9 +315,8 @@ impl Engine {
         ensure!(max_ctx <= MOST_KEYS, "Muse takes at most {MOST_KEYS} tokens in a conversation, not {max_ctx}");
         let kv_fmt = match kv {
             "f16" => KV_F16,
-            "q8" => KV_Q8,
             "q4r" | "q4" | "q2r" => KV_Q4,
-            v => bail!("KV format {v}: use f16, q8, q4r or q2r"),
+            v => bail!("KV format {v}: use f16, q4r or q2r"),
         };
         let w = Weights::load(path)?;
         let c = w.cfg.clone();

@@ -54,7 +54,7 @@ enum Cmd {
         #[arg(long)]
         max_len_override: bool,
         /// KV cache format.
-        #[arg(long, default_value = "q4r", value_parser = ["f16", "q8", "q4r", "q2r"])]
+        #[arg(long, default_value = "q4r", value_parser = ["f16", "q4r", "q2r"])]
         kv: String,
         /// The most requests to work on at once. By default as many as the context pool and memory allow, up to 16; others wait.
         /// Muse only: Qwen4 and NemoChonk take one after the other.

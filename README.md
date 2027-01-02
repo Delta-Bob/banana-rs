@@ -96,7 +96,7 @@ time      req    state   context    new  tok/s  wrote  tok/s    total    wait   
 | `--max-len <n>` | trained length | the most tokens one conversation can have: 1048576 for muse, 262144 for qwen4 and nemochonk. never more than `-c`; longer prompts are rejected |
 | `--max-len-override` | off | lets `--max-len` go past the trained length, where answers are untested |
 | `--parallel <n>` | `16` | the most conversations muse decodes at the same time, if they fit in memory. 16 is the maximum |
-| `--kv <format>` | `q4r` | KV cache format: `f16`, `q8`, `q4r` or `q2r` (half the size of `q4r`) |
+| `--kv <format>` | `q4r` | KV cache format: `f16`, `q4r` or `q2r` (half the size of `q4r`) |
 | `--host <host>` | `127.0.0.1` | address to listen on |
 | `--port <port>` | `8080` | port |
 | `--spec-off` | off | turns off speculative decoding |

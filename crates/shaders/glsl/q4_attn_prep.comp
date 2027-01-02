@@ -1,7 +1,7 @@
 #version 460
 // Qwen4 attention inputs for token t (workgroup y) at pos = params[0] + t, from proj [t][12352] = [q|gate 16 x 512 | k 512 | v 512 | iq 4 x 128 | ik 128]:
 //  workgroups 0..15:  q head: RMS norm * q_norm, RoPE -> qr[h] (pre-scaled by 1/16)
-//  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both [pos][2][256] as f16 (kvf 0), q8_0 (kvf 1: see q8_put)
+//  16, 17:            k head: RMS norm * k_norm, RoPE -> K cache; v head -> V cache (both [pos][2][256] as f16 (kvf 0)
 //                     or 4-bit (kvf 2: see q4_put); K, V and pooled
 //                     keys sit in pages of 1024 positions, pg x 4 KiB apart)
 //  18..21:            indexer q head: RMS norm * iq_norm, RoPE -> iqr[h]
@@ -67,14 +67,14 @@ void main() {
             if (t < 128u) RwU32(p.vc + pa).v[o] = pack16(xs[2u * t], xs[2u * t + 1u]);
         } else {
             // Keep the block size dynamic. Constant folding changed Q4R output on RADV.
-            uint bs = p.kvf == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (p.kvf == 1u ? 68u : 128u / bs + 32u);   // record words
+            uint bs = p.kvf == 2u ? 32u : 16u, o = ((pos & 1023u) * 2u + h) * (128u / bs + 32u);   // record words
             fwht(t);
-            if (p.kvf == 1u) q8_put(RwU32(p.kc + pa), o, t); else q4_put(RwU32(p.kc + pa), o, t, bs);
+            q4_put(RwU32(p.kc + pa), o, t, bs);
             barrier();
             xs[t] = pr.v[8704u + h * 256u + t];
             barrier();
             fwht(t);
-            if (p.kvf == 1u) q8_put(RwU32(p.vc + pa), o, t); else q4_put(RwU32(p.vc + pa), o, t, bs);
+            q4_put(RwU32(p.vc + pa), o, t, bs);
         }
     } else if (g < 22u) {
         uint h = g - 18u;

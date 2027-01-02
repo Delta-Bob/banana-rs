@@ -48,14 +48,12 @@ const SINGLE_CHUNK: usize = 15872; // whole GEMM tiles, under IK_RING
 /// The expert usage profile (cache.rs), in ~/.cache/banana
 const PROFILE: &str = "expert-usage-qwen4.bin";
 /// Positions per KV page (q4_attn_prep, q4_attn, q4_score). A page holds, per attention layer, K and V
-/// [KV_PAGE][2 heads] records of 512 bytes (f16), 272 (q8_0) or 144 (q4r), then the pooled keys (512
+/// [KV_PAGE][2 heads] records of 512 bytes (f16) or 144 (q4r), then the pooled keys (512
 /// bytes per block of 4); with q2r blocks of 4 positions, KV_BLOCK bytes each (q4_kv.glsl).
 const KV_PAGE: usize = 1024;
-/// KV formats (QWEN4_KV): f16, q8_0 (the default: 8 f16 scales, one per 32 values, then 256 int8 per head), or
-/// 4-bit Gaussian levels with an f16 scale per 32 values (q4r), or about 2 bits a value, the newest IK_RING
-/// positions also as q4r (q2r: q4_kv.glsl); all but f16 Hadamard-rotated
+/// KV formats: f16, or 4-bit Gaussian levels with an f16 scale per 32 values (q4r), or about 2 bits a value, the
+/// newest IK_RING positions also as q4r (q2r: q4_kv.glsl); all but f16 Hadamard-rotated. The shaders know them by number.
 const KV_F16: u32 = 0;
-const KV_Q8: u32 = 1;
 const KV_Q4R: u32 = 2;
 const KV_Q2R: u32 = 3;
 const KV_BLOCK: usize = 1128;
@@ -344,7 +342,7 @@ impl std::fmt::Display for NoFit {
 impl std::error::Error for NoFit {}
 
 impl Engine {
-    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q8 or q4r), with or
+    /// Loads the GGUF at `path` for contexts up to `max_ctx`, KV cache format `kv` (f16, q4r or q2r), with or
     /// without the MTP block (`draft`; without it, plain decoding leaves its experts' and KV's VRAM to the expert
     /// cache, and prefill skips it). QWEN4_LAYERS=n keeps only the first n layers (and no output head: for checking
     /// layer outputs against the CPU reference on small machines); QWEN4_DEBUG=1 (or QWEN4_LAYERS) keeps every
@@ -378,10 +376,9 @@ impl Engine {
         let ctx = Arc::new(Context::new(false)?);
         let kvf = match kv {
             "f16" => KV_F16,
-            "q8" => KV_Q8,
             "q4r" => KV_Q4R,
             "q2r" => KV_Q2R,
-            v => anyhow::bail!("KV format {v}: f16, q8, q4r or q2r"),
+            v => anyhow::bail!("KV format {v}: f16, q4r or q2r"),
         };
         let pipes = pipelines(&ctx, kvf)?;
 
@@ -632,11 +629,14 @@ impl Engine {
         }
         let ple_ring = sb + ple_ring;
 
-        // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (QWEN4_KV format) and
-        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 with f16 and q8), or q2r blocks; the pages past the context in use
+        // KV: pages of KV_PAGE positions, each holding every attention layer's K, V [KV_PAGE][2][256] (in the KV format) and
+        // pooled indexer keys [KV_PAGE / 4][128] (f16 with q4r, f32 with f16), or q2r blocks; the pages past the context in use
         // lend their VRAM to the expert cache. Never cleared: every position is written before it is read.
-        let rec = [512, 272, 144, 0][kvf as usize];
-        let key_bytes = [512, 512, 256, KV_BLOCK][kvf as usize];
+        let (rec, key_bytes) = match kvf {
+            KV_F16 => (512, 512),
+            KV_Q4R => (144, 256),
+            _ => (0, KV_BLOCK),
+        };
         let kv_layer = KV_PAGE * 4 * rec + KV_PAGE / 4 * key_bytes;
         let n_attn = layers.iter().filter(|l| matches!(l.mix, MixA::Attn { .. })).count();
         let kv_page = (n_attn * kv_layer).next_multiple_of(4096) as u64;
@@ -1657,7 +1657,7 @@ struct Graph {
     max_ctx: usize,
     /// KV page stride (KV_PAGE positions of every attention layer) in 4 KiB units
     pg: u32,
-    /// KV format (KV_F16, KV_Q8, KV_Q4R, KV_Q2R)
+    /// KV format (KV_F16, KV_Q4R, KV_Q2R)
     kvf: u32,
     /// with cold experts: the predicate every decode dispatch is conditional on (`cold.rs`)
     skip: Option<Arc<Buffer>>,

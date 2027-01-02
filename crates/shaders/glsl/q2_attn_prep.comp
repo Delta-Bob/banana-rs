@@ -25,7 +25,7 @@ layout(push_constant) uniform P {
 shared float xs[256];
 shared float q8s[16], cerr[256], csc[256];
 
-// xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): q8_0 KV stores rotated K
+// xs = H xs / 16, H the 256-point Walsh-Hadamard matrix (orthonormal and symmetric): 4-bit KV stores rotated K
 // and V, which spreads outlier channels over the 32-value scale blocks; q is rotated alike (q·k is unchanged) and
 // the attention output rotated back. Call with xs written and a barrier behind; ends with one.
 void fwht(uint t) {
